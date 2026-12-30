@@ -170,6 +170,31 @@ private:
     int32_t lfm2_tool_call_start_id_ = -1;
     int32_t lfm2_tool_call_end_id_ = -1;
 
+    // Tencent Hy4.1-flash special tokens (auto-detected via <｜hy_start:opensource｜> + <｜hy_middle:opensource｜>)
+    bool    is_hy_v4_flash_ = false;
+    int32_t hy_start_id_ = -1;
+    int32_t hy_middle_id_ = -1;
+    int32_t hy_end_id_ = -1;
+    int32_t hy_think_start_id_ = -1;
+    int32_t hy_think_end_id_ = -1;
+    int32_t hy_toolcalls_start_id_ = -1;
+    int32_t hy_toolcalls_end_id_ = -1;
+    int32_t hy_toolcall_start_id_ = -1;
+    int32_t hy_toolcall_end_id_ = -1;
+    int32_t hy_argkey_start_id_ = -1;
+    int32_t hy_argkey_end_id_ = -1;
+    int32_t hy_argval_start_id_ = -1;
+    int32_t hy_argval_end_id_ = -1;
+    int32_t hy_toolresp_start_id_ = -1;
+    int32_t hy_toolresp_end_id_ = -1;
+    int32_t hy_reasoning_mode_id_ = -1;
+    int32_t hy_img_start_id_ = 120118;
+    int32_t hy_img_end_id_ = 120119;
+    int32_t hy_img_pad_id_ = 120120;
+    int32_t hy_vid_start_id_ = 120122;
+    int32_t hy_vid_end_id_ = 120123;
+    int32_t hy_vid_pad_id_ = 120124;
+
     void init_byte_tables();
     void encode_bpe_piece(const std::string& piece, std::vector<int32_t>& out) const;
     void append_text_sanitized(const std::string& text, std::vector<int32_t>& out, bool allow_vision_tags = false) const;

@@ -301,6 +301,29 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_json_path) {
                         else if (content == "<image>")                       lfm2_image_id_ = id;
                         else if (content == "<|tool_call_start|>")           lfm2_tool_call_start_id_ = id;
                         else if (content == "<|tool_call_end|>")             lfm2_tool_call_end_id_ = id;
+                        // Tencent Hy4.1-flash special tokens
+                        else if (content == "<｜hy_start:opensource｜>")       hy_start_id_ = id;
+                        else if (content == "<｜hy_middle:opensource｜>")      hy_middle_id_ = id;
+                        else if (content == "<｜hy_end:opensource｜>")         hy_end_id_ = id;
+                        else if (content == "<think:opensource>")             hy_think_start_id_ = id;
+                        else if (content == "</think:opensource>")            hy_think_end_id_ = id;
+                        else if (content == "<tool_calls:opensource>")        hy_toolcalls_start_id_ = id;
+                        else if (content == "</tool_calls:opensource>")       hy_toolcalls_end_id_ = id;
+                        else if (content == "<tool_call:opensource>")         hy_toolcall_start_id_ = id;
+                        else if (content == "</tool_call:opensource>")        hy_toolcall_end_id_ = id;
+                        else if (content == "<arg_key:opensource>")           hy_argkey_start_id_ = id;
+                        else if (content == "</arg_key:opensource>")          hy_argkey_end_id_ = id;
+                        else if (content == "<arg_value:opensource>")         hy_argval_start_id_ = id;
+                        else if (content == "</arg_value:opensource>")        hy_argval_end_id_ = id;
+                        else if (content == "<tool_response:opensource>")     hy_toolresp_start_id_ = id;
+                        else if (content == "</tool_response:opensource>")    hy_toolresp_end_id_ = id;
+                        else if (content == "<｜reasoning_mode:opensource｜>") hy_reasoning_mode_id_ = id;
+                        else if (content == "<｜hy_image▁start:opensource｜>") hy_img_start_id_ = id;
+                        else if (content == "<｜hy_image▁end:opensource｜>")   hy_img_end_id_ = id;
+                        else if (content == "<｜hy_image▁pad:opensource｜>")   hy_img_pad_id_ = id;
+                        else if (content == "<｜hy_video▁start:opensource｜>") hy_vid_start_id_ = id;
+                        else if (content == "<｜hy_video▁end:opensource｜>")   hy_vid_end_id_ = id;
+                        else if (content == "<｜hy_video▁pad:opensource｜>")   hy_vid_pad_id_ = id;
                     }
                     pos = obj_end + 1;
                 } else {
@@ -333,6 +356,12 @@ bool Qwen4Tokenizer::load(const std::string& tokenizer_json_path) {
             is_lfm2_ = true;
         }
         eos_id_ = im_end_id_;
+    }
+    if (!is_inkling2_ && !is_muse_glimmer_ && !is_deepseek_v4_ && !is_lfm3_ && !is_lfm2_ &&
+        hy_start_id_ >= 0 && hy_middle_id_ >= 0 && hy_end_id_ >= 0) {
+        is_hy_v4_flash_ = true;
+        eos_id_ = hy_end_id_;
+        im_end_id_ = hy_end_id_;
     }
     special_sorted_.assign(special_to_id_.begin(), special_to_id_.end());
     std::sort(special_sorted_.begin(), special_sorted_.end(),
@@ -459,7 +488,7 @@ std::vector<int32_t> Qwen4Tokenizer::encode(const std::string& text, bool allow_
     const size_t n = text.size();
 
     while (pos < n) {
-        if (allow_special && (text[pos] == '<' || (is_deepseek_v4_ && static_cast<unsigned char>(text[pos]) == 0xEF))) {
+        if (allow_special && (text[pos] == '<' || ((is_deepseek_v4_ || is_hy_v4_flash_) && static_cast<unsigned char>(text[pos]) == 0xEF))) {
             bool matched = false;
             for (const auto& kv : special_sorted_) {
                 if (pos + kv.first.size() <= n && text.compare(pos, kv.first.size(), kv.first) == 0) {
@@ -474,7 +503,7 @@ std::vector<int32_t> Qwen4Tokenizer::encode(const std::string& text, bool allow_
 
         const size_t start = pos;
 
-        if (is_deepseek_v4_) {
+        if (is_deepseek_v4_ || is_hy_v4_flash_) {
             // Exact DeepSeek-V4.1 Sequence pre-tokenizer:
             //  1) \p{N}{1,3}
             //  2) [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+ (CJK / Kana)
@@ -1116,6 +1145,175 @@ std::vector<int32_t> Qwen4Tokenizer::apply_chat_template(
                 if (think_start_id_ >= 0) out.push_back(think_start_id_);
                 if (!want_think && think_end_id_ >= 0) out.push_back(think_end_id_);
             }
+        }
+        return out;
+    }
+
+    if (is_hy_v4_flash_) {
+        // Exact Tencent Hy4.1-flash chat_template.jinja encoding!
+        std::vector<int32_t> out;
+        auto push_text = [&](const std::string& s, bool allow_spec = false) {
+            if (s.empty()) return;
+            auto ids = encode(s, allow_spec);
+            out.insert(out.end(), ids.begin(), ids.end());
+        };
+        auto push_vision_text = [&](const std::string& s) {
+            const std::string img_tag = "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>";
+            const std::string vid_tag = "<｜hy_video▁start:opensource｜><｜hy_video▁pad:opensource｜><｜hy_video▁end:opensource｜>";
+            size_t p = 0;
+            while (p < s.size()) {
+                size_t fi = s.find(img_tag, p);
+                size_t fv = s.find(vid_tag, p);
+                size_t fn = std::min(fi, fv);
+                if (fn == std::string::npos) { push_text(s.substr(p), false); break; }
+                if (fn > p) push_text(s.substr(p, fn - p), false);
+                if (fn == fi) {
+                    out.push_back(hy_img_start_id_); out.push_back(hy_img_pad_id_); out.push_back(hy_img_end_id_);
+                    p = fn + img_tag.size();
+                } else {
+                    out.push_back(hy_vid_start_id_); out.push_back(hy_vid_pad_id_); out.push_back(hy_vid_end_id_);
+                    p = fn + vid_tag.size();
+                }
+            }
+        };
+
+        bool thinking = opts.enable_thinking;
+        if (opts.reasoning_effort == "off" || opts.reasoning_effort == "none" || opts.reasoning_effort == "no_think") {
+            thinking = false;
+        } else if (!opts.reasoning_effort.empty()) {
+            thinking = true;
+        }
+        std::string re_str = thinking ? "high" : "no_think";
+
+        bool has_tools = !opts.tools.empty();
+        bool preserved = has_tools ? true : opts.preserve_thinking;
+        int last_user = -1;
+        for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
+            if (messages[i].role == "user") last_user = i;
+        }
+
+        auto emit_tools_prompt = [&]() {
+            push_text("# Tools\n\nYou may call one or more functions to assist with the user query."
+                      "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false);
+            for (size_t ti = 0; ti < opts.tools.size(); ++ti) {
+                if (ti > 0) push_text("\n", false);
+                Json parsed;
+                if (Json::try_parse(opts.tools[ti].raw_json, parsed) && parsed.is_object() &&
+                    parsed.contains("function") && parsed.get("function").is_object()) {
+                    push_text(parsed.get("function").dump(), false);
+                } else {
+                    push_text(opts.tools[ti].raw_json, false);
+                }
+            }
+            push_text("\n</tools>\n\nFor function call returns, you should first print ", false);
+            out.push_back(hy_toolcalls_start_id_);
+            push_text("\nFor each function call, you should return object like:\n", false);
+            out.push_back(hy_toolcall_start_id_);
+            push_text("{function-name}", false);
+            out.push_back(hy_argkey_start_id_); push_text("{arg-key-1}", false); out.push_back(hy_argkey_end_id_);
+            out.push_back(hy_argval_start_id_); push_text("{arg-value-1}", false); out.push_back(hy_argval_end_id_);
+            out.push_back(hy_argkey_start_id_); push_text("{arg-key-2}", false); out.push_back(hy_argkey_end_id_);
+            out.push_back(hy_argval_start_id_); push_text("{arg-value-2}", false); out.push_back(hy_argval_end_id_);
+            push_text("...", false);
+            out.push_back(hy_toolcall_end_id_);
+            push_text("\nAt the end of function call returns, you should print ", false);
+            out.push_back(hy_toolcalls_end_id_);
+        };
+
+        bool has_leading_sys = (!messages.empty() && (messages[0].role == "system" || messages[0].role == "developer"));
+        if (!has_leading_sys) {
+            out.push_back(hy_start_id_);
+            push_text("system", false);
+            out.push_back(hy_middle_id_);
+            if (has_tools) emit_tools_prompt();
+            out.push_back(hy_reasoning_mode_id_);
+            push_text("reasoning_effort:" + re_str, false);
+            out.push_back(hy_end_id_);
+        }
+
+        bool last_is_assistant = false;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            std::string role = (m.role == "developer") ? "system" : m.role;
+            if (role == "system") {
+                out.push_back(hy_start_id_);
+                push_text("system", false);
+                out.push_back(hy_middle_id_);
+                if (i == 0) {
+                    if (has_tools) emit_tools_prompt();
+                    if (has_tools && !m.content.empty()) push_text("\n\n", false);
+                    push_text(m.content, false);
+                    out.push_back(hy_reasoning_mode_id_);
+                    push_text("reasoning_effort:" + re_str, false);
+                } else {
+                    push_text(m.content, false);
+                }
+                out.push_back(hy_end_id_);
+            } else if (role == "user") {
+                out.push_back(hy_start_id_);
+                push_text("user", false);
+                out.push_back(hy_middle_id_);
+                push_vision_text(m.content);
+                out.push_back(hy_end_id_);
+            } else if (role == "assistant") {
+                out.push_back(hy_start_id_);
+                push_text("assistant", false);
+                out.push_back(hy_middle_id_);
+                out.push_back(hy_think_start_id_);
+                if (thinking && (preserved || static_cast<int>(i) > last_user) && !m.reasoning_content.empty()) {
+                    push_text(m.reasoning_content, false);
+                }
+                out.push_back(hy_think_end_id_);
+                push_text(m.content, false);
+                if (!m.tool_calls.empty()) {
+                    out.push_back(hy_toolcalls_start_id_);
+                    for (const auto& tc : m.tool_calls) {
+                        out.push_back(hy_toolcall_start_id_);
+                        push_text(tc.name, false);
+                        Json args_obj;
+                        if (!tc.arguments_json.empty() && Json::try_parse(tc.arguments_json, args_obj) && args_obj.is_object()) {
+                            for (const auto& kv : args_obj.as_object()) {
+                                out.push_back(hy_argkey_start_id_);
+                                push_text(kv.first, false);
+                                out.push_back(hy_argkey_end_id_);
+                                out.push_back(hy_argval_start_id_);
+                                push_text(kv.second.is_string() ? kv.second.as_string() : kv.second.dump(), false);
+                                out.push_back(hy_argval_end_id_);
+                            }
+                        }
+                        out.push_back(hy_toolcall_end_id_);
+                    }
+                    out.push_back(hy_toolcalls_end_id_);
+                }
+                out.push_back(hy_end_id_);
+            } else if (role == "tool") {
+                out.push_back(hy_start_id_);
+                push_text("tool", false);
+                out.push_back(hy_middle_id_);
+                while (true) {
+                    out.push_back(hy_toolresp_start_id_);
+                    push_vision_text(messages[i].content);
+                    out.push_back(hy_toolresp_end_id_);
+                    if (i + 1 < messages.size() && messages[i + 1].role == "tool") ++i;
+                    else break;
+                }
+                out.push_back(hy_end_id_);
+            } else {
+                out.push_back(hy_start_id_);
+                push_text(role, false);
+                out.push_back(hy_middle_id_);
+                push_text(m.content, false);
+                out.push_back(hy_end_id_);
+            }
+            last_is_assistant = (i + 1 == messages.size() && role == "assistant");
+        }
+
+        if (opts.add_generation_prompt && !last_is_assistant) {
+            out.push_back(hy_start_id_);
+            push_text("assistant", false);
+            out.push_back(hy_middle_id_);
+            out.push_back(hy_think_start_id_);
+            if (!thinking) out.push_back(hy_think_end_id_);
         }
         return out;
     }
@@ -1933,6 +2131,95 @@ ParsedAssistantResponse Qwen4Tokenizer::parse_assistant_response(
             if (mm == std::string::npos) break;
         }
         res.content = trim_ws(res.content);
+        return res;
+    }
+
+    if (is_hy_v4_flash_) {
+        ParsedAssistantResponse res;
+        std::string body = raw_text;
+
+        const std::string kHyEnd = "<｜hy_end:opensource｜>";
+        size_t ep = body.find(kHyEnd);
+        if (ep != std::string::npos) body = body.substr(0, ep);
+
+        const std::string kThOpen  = "<think:opensource>";
+        const std::string kThClose = "</think:opensource>";
+        size_t close_t = body.find(kThClose);
+        if (close_t != std::string::npos) {
+            size_t open_t = body.find(kThOpen);
+            size_t r0 = (open_t != std::string::npos && open_t < close_t) ? (open_t + kThOpen.size()) : 0;
+            res.reasoning_content = trim_ws(body.substr(r0, close_t - r0));
+            body = body.substr(close_t + kThClose.size());
+        }
+
+        const std::string kTcsOpen  = "<tool_calls:opensource>";
+        const std::string kTcsClose = "</tool_calls:opensource>";
+        const std::string kTcOpen   = "<tool_call:opensource>";
+        const std::string kTcClose  = "</tool_call:opensource>";
+        const std::string kAkOpen   = "<arg_key:opensource>";
+        const std::string kAkClose  = "</arg_key:opensource>";
+        const std::string kAvOpen   = "<arg_value:opensource>";
+        const std::string kAvClose  = "</arg_value:opensource>";
+
+        size_t tcs_p = body.find(kTcsOpen);
+        size_t tc_p  = body.find(kTcOpen);
+        size_t first_tc = std::min(tcs_p, tc_p);
+        if (first_tc == std::string::npos) {
+            res.content = trim_ws(body);
+            return res;
+        }
+        res.content = trim_ws(body.substr(0, first_tc));
+        std::string blk = body.substr(first_tc);
+        size_t tcs_end = blk.find(kTcsClose);
+        if (tcs_end != std::string::npos) blk = blk.substr(0, tcs_end);
+
+        size_t scan = 0;
+        int call_idx = 0;
+        while (scan < blk.size()) {
+            size_t c0 = blk.find(kTcOpen, scan);
+            if (c0 == std::string::npos) break;
+            size_t c1 = blk.find(kTcClose, c0 + kTcOpen.size());
+            std::string call_str = (c1 != std::string::npos)
+                ? blk.substr(c0 + kTcOpen.size(), c1 - (c0 + kTcOpen.size()))
+                : blk.substr(c0 + kTcOpen.size());
+            scan = (c1 != std::string::npos) ? (c1 + kTcClose.size()) : blk.size();
+
+            size_t first_ak = call_str.find(kAkOpen);
+            std::string fn_name = trim_ws((first_ak != std::string::npos) ? call_str.substr(0, first_ak) : call_str);
+            if (fn_name.empty()) continue;
+
+            const std::unordered_map<std::string, std::string>* ptypes = nullptr;
+            for (const auto& td : tools) {
+                if (td.name == fn_name) { ptypes = &td.param_types; break; }
+            }
+
+            Json args = Json::object();
+            size_t ascan = (first_ak != std::string::npos) ? first_ak : call_str.size();
+            while (ascan < call_str.size()) {
+                size_t k0 = call_str.find(kAkOpen, ascan);
+                if (k0 == std::string::npos) break;
+                size_t k1 = call_str.find(kAkClose, k0 + kAkOpen.size());
+                if (k1 == std::string::npos) break;
+                std::string kname = trim_ws(call_str.substr(k0 + kAkOpen.size(), k1 - (k0 + kAkOpen.size())));
+                size_t v0 = call_str.find(kAvOpen, k1 + kAkClose.size());
+                if (v0 == std::string::npos) break;
+                size_t v1 = call_str.find(kAvClose, v0 + kAvOpen.size());
+                if (v1 == std::string::npos) break;
+                std::string raw_v = call_str.substr(v0 + kAvOpen.size(), v1 - (v0 + kAvOpen.size()));
+                ascan = v1 + kAvClose.size();
+                std::string kind;
+                if (ptypes) {
+                    auto it = ptypes->find(kname);
+                    if (it != ptypes->end()) kind = it->second;
+                }
+                args.set(kname, coerce_tool_param_value(raw_v, kind));
+            }
+            ToolCall tc;
+            tc.id = "call_roq_" + std::to_string(++call_idx);
+            tc.name = fn_name;
+            tc.arguments_json = args.dump();
+            res.tool_calls.push_back(std::move(tc));
+        }
         return res;
     }
 

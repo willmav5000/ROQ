@@ -51,6 +51,9 @@ int run_deepseek_v4_quantize(const std::string& input_dir, const std::string& ou
 int run_lfm_quantize(const std::string& input_dir, const std::string& output_dir,
                      const std::string& tiers_arg, int num_gpus,
                      bool include_vision = true);
+int run_hy_v4_flash_quantize(const std::string& input_dir, const std::string& output_dir,
+                             const std::string& tiers_arg, int num_gpus,
+                             bool include_vision = true);
 }
 
 using namespace roq;
@@ -241,6 +244,9 @@ int main(int argc, char** argv) {
         }
         if (txt.find("deepseek_v4") != std::string::npos || txt.find("deepseek-v4") != std::string::npos) {
             return run_deepseek_v4_quantize(input_dir, output_dir, tiers_arg, num_gpus, include_vision);
+        }
+        if (txt.find("hy_v4_flash") != std::string::npos || txt.find("HYV4Flash") != std::string::npos) {
+            return run_hy_v4_flash_quantize(input_dir, output_dir, tiers_arg, num_gpus, include_vision);
         }
         if (txt.find("lfm3") != std::string::npos || txt.find("lfm2") != std::string::npos) {
             return run_lfm_quantize(input_dir, output_dir, tiers_arg, num_gpus, include_vision);

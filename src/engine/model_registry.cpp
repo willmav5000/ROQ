@@ -3,6 +3,7 @@
 
 #include "roq/model_registry.h"
 #include "roq/deepseek_v4_runtime.h"
+#include "roq/hy_v4_flash_runtime.h"
 #include "roq/inkling2_runtime.h"
 #include "roq/lfm_runtime.h"
 #include "roq/mistral5_runtime.h"
@@ -45,6 +46,7 @@ const char* model_arch_name(ModelArch arch) {
         case ModelArch::DEEPSEEK_V4:  return "deepseek_v4";
         case ModelArch::LFM3:         return "lfm3";
         case ModelArch::LFM2:         return "lfm2";
+        case ModelArch::HY_V4_FLASH:  return "hy_v4_flash";
         default:                      return "unknown";
     }
 }
@@ -58,6 +60,7 @@ ModelArch parse_model_arch(const std::string& name) {
     if (k == "deepseek_v4" || k == "deepseek-v4" || k == "intellect4" || k == "intellect-4") return ModelArch::DEEPSEEK_V4;
     if (k == "lfm3" || k == "lfm3_omni" || k == "lfm3_vl" || k == "lfm3_audio" || k == "lfm3-omni") return ModelArch::LFM3;
     if (k == "lfm2" || k == "lfm2_moe" || k == "lfm2_vl" || k == "lfm2.5" || k == "lfm25") return ModelArch::LFM2;
+    if (k == "hy_v4_flash" || k == "hy4.1-flash" || k == "hy41-flash" || k == "hy4-flash" || k == "hyv4flash") return ModelArch::HY_V4_FLASH;
     return ModelArch::UNKNOWN;
 }
 
@@ -104,6 +107,13 @@ std::vector<ArchDescriptor> ModelRegistry::list() const {
 ModelArch ModelRegistry::detect_arch_from_json(const std::string& json_text) {
     if (json_text.empty()) return ModelArch::UNKNOWN;
     std::string low = to_lower(json_text);
+
+    // 0. Tencent Hy4.1-flash (check BEFORE Qwen4/DeepSeek-V4 to avoid ple_layer_ids/engram overlap!)
+    if (low.find("hy_v4_flash") != std::string::npos ||
+        low.find("hyv4flash") != std::string::npos ||
+        low.find("hy4.1-flash") != std::string::npos) {
+        return ModelArch::HY_V4_FLASH;
+    }
 
     // 1. Qwen4 (Qwen4Exp / Qwen4-35B-A3B: GDN + QSA + HC + PLE)
     if (low.find("qwen4") != std::string::npos ||
@@ -288,6 +298,16 @@ void register_builtin_architectures(ModelRegistry& reg) {
         "Production gfx1201 plug-in: ShortConv-3 + QK-RMSNorm GQA + 32E/64E sigmoid-biased SwiGLU MoE + SigLIP2 ViT + 1M dynamic KV",
         true,
         []() -> std::unique_ptr<IModelEngine> { return std::make_unique<LfmEngine>(false); }
+    });
+
+    // 8. Tencent Hy4.1-flash (42L iHC + Hybrid Gated MLA DSA/SWA + 512E LatentMoE + Engram + 27L SigLIP2 ViT)
+    reg.register_arch({
+        ModelArch::HY_V4_FLASH,
+        "hy_v4_flash",
+        "Tencent Hy4.1-flash (220B-A12B: iHC + Hybrid MLA DSA/SWA + 512E LatentMoE + Engram + 27L ViT)",
+        "Production gfx1201 plug-in: 4-stream iHC, 12 DSA + 30 SWA-512 absorbed MLA 1M ctx, 512E LatentMoE, zero-VRAM mmap Engram, 27L ViT",
+        true,
+        []() -> std::unique_ptr<IModelEngine> { return std::make_unique<HyV4FlashEngine>(); }
     });
 }
 

@@ -53,6 +53,7 @@ enum class ModelArch : uint32_t {
     DEEPSEEK_V4   = 5, // deepseek-ai/DeepSeek-V4.1-Flash-1214 (CSA2 + mHC + Engram + 384E MoE + ViT)
     LFM3          = 6, // LiquidAI/LFM3-{Omni-2B,VL-2B,Audio-2B,1.7B} (Tri-Hybrid ShortConv-7 + SWA/GQA + Vision/Video + Audio I/O)
     LFM2          = 7, // LiquidAI/LFM2 & LFM2.5 (Dense, 32E/64E MoE, SigLIP2 VL — ShortConv-3 + GQA)
+    HY_V4_FLASH   = 8, // tencent/Hy4.1-flash (42L iHC + Hybrid Gated MLA DSA/SWA + 512E LatentMoE + Engram + 27L ViT)
 };
 
 const char* model_arch_name(ModelArch arch);

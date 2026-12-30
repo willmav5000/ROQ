@@ -1040,8 +1040,9 @@ int main(int argc, char** argv) {
             return;
         }
 
+        const std::string kThinkClose = (meta.arch == ModelArch::HY_V4_FLASH) ? "</think:opensource>" : "</think>";
         if (r.in_thinking) {
-            size_t close_pos = r.stream_buf.find("</think>");
+            size_t close_pos = r.stream_buf.find(kThinkClose);
             if (close_pos != std::string::npos) {
                 std::string rpart = r.stream_buf.substr(0, close_pos);
                 if (!rpart.empty()) {
@@ -1049,10 +1050,10 @@ int main(int argc, char** argv) {
                     d.set("reasoning_content", rpart);
                     send_sse_delta(r, std::move(d));
                 }
-                r.stream_buf.erase(0, close_pos + 8);
+                r.stream_buf.erase(0, close_pos + kThinkClose.size());
                 r.in_thinking = false;
             } else {
-                size_t keep = is_final ? 0 : partial_tag_suffix(r.stream_buf, "</think>");
+                size_t keep = is_final ? 0 : partial_tag_suffix(r.stream_buf, kThinkClose);
                 if (r.stream_buf.size() > keep) {
                     std::string emit = r.stream_buf.substr(0, r.stream_buf.size() - keep);
                     r.stream_buf.erase(0, emit.size());
@@ -1064,9 +1065,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. Handle normal text + <tool_call>...</tool_call> detection
-        const std::string kOpen = "<tool_call>";
-        const std::string kClose = "</tool_call>";
+        // 2. Handle normal text + <tool_call>...</tool_call> (or Hy4.1 <tool_calls:opensource>...) detection
+        const std::string kOpen  = (meta.arch == ModelArch::HY_V4_FLASH) ? "<tool_calls:opensource>" : "<tool_call>";
+        const std::string kClose = (meta.arch == ModelArch::HY_V4_FLASH) ? "</tool_calls:opensource>" : "</tool_call>";
         while (!r.stream_buf.empty()) {
             if (!r.in_tool_call) {
                 size_t open_pos = r.stream_buf.find(kOpen);
@@ -1706,9 +1707,16 @@ int main(int argc, char** argv) {
                                req_json.get("chat_template_kwargs").contains("enable_thinking")) {
                         opts.enable_thinking = req_json.get("chat_template_kwargs").get("enable_thinking").as_bool(default_thinking);
                     }
+                    std::string raw_re;
                     if (req_json.contains("reasoning_effort") && req_json.get("reasoning_effort").is_string()) {
-                        std::string re = to_lower_ascii(req_json.get("reasoning_effort").as_string());
-                        if (re == "off" || re == "none") {
+                        raw_re = req_json.get("reasoning_effort").as_string();
+                    } else if (req_json.get("chat_template_kwargs").is_object() &&
+                               req_json.get("chat_template_kwargs").get("reasoning_effort").is_string()) {
+                        raw_re = req_json.get("chat_template_kwargs").get("reasoning_effort").as_string();
+                    }
+                    if (!raw_re.empty()) {
+                        std::string re = to_lower_ascii(raw_re);
+                        if (re == "off" || re == "none" || re == "no_think") {
                             opts.enable_thinking = false;
                             opts.reasoning_effort = "off";
                         } else if (re == "low" || re == "medium" || re == "high" || re == "max" || re == "xhigh") {

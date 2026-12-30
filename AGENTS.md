@@ -28,7 +28,7 @@ cmake -B build -S . -G Ninja \
 cmake --build build -j$(nproc)
 ```
 
-### Run All Unit Tests (12 CTest Suites)
+### Run All Unit Tests (13 CTest Suites)
 ```bash
 ctest --test-dir build --output-on-failure
 ```
@@ -54,8 +54,8 @@ Compile `.hip` to `.o` with `-c` first, then link `.o` + `build/libroq_*.a` with
 | `src/common/` | `.roq` I/O, SafeTensors mmap reader, universal/QT-v2 codebooks, per-arch config parsers |
 | `src/kernels/` | All AMD `gfx1201` HIP kernels: `roq_ft_kernels.hip` (ROQ v4 trellis GEMV/WMMA/MoE), `roq_gemv_decode.hip` (ROQ v3 GEMV + `bf16_linear_wmma_kernel`), `roq_gemm_wmma.hip`, `roq_moe_fused.hip`, `fwht_wave32.hip`, `p2p_allreduce.hip` (`DualR9700Comm`), `multimodal_vision.hip`, plus per-arch `*_ops.hip` |
 | `src/quantizer/` | Multi-GPU quantizers, Wave32 trellis/LDLQ/lattice encoders, MCKP bit allocator, Hessian/KL calibrator (`roq-calib`) |
-| `src/engine/` | `ModelRegistry`, all 7 model loaders & executors, tokenizers (BPE / Tekken v15 / `o200k_base`), `media_codec.cpp`, multimodal vision/audio, `roq-cli`, `roq-serve` |
-| `tests/` | 12 GPU/CPU unit tests covering codecs, P2P AllReduce, media, multimodal vision, registry, and every architecture's kernels |
+| `src/engine/` | `ModelRegistry`, all 8 model loaders & executors, tokenizers (BPE / Tekken v15 / `o200k_base`), `media_codec.cpp`, multimodal vision/audio, `roq-cli`, `roq-serve` |
+| `tests/` | 13 GPU/CPU unit tests covering codecs, P2P AllReduce, media, multimodal vision, registry, and every architecture's kernels |
 | `scripts/` | Portable `roq-serve` launcher scripts (resolve repo root dynamically via `BASH_SOURCE`; zero hardcoded paths) |
 | `benchmarks/` | Full per-model benchmark reports, raw logs, per-task JSONs, and SVG charts |
 | `third_party/` | Vendored third-party headers (`stb_image.h` — MIT / Public Domain; **do not alter its license header**) |
@@ -68,6 +68,7 @@ Compile `.hip` to `.o` with `-c` first, then link `.o` + `build/libroq_*.a` with
 5. `deepseek_v4` — `DeepSeek-V4.1-Flash-1214` (40L 4-stream `mHC` + CSA2 w/ 512-top-k WMMA Indexer + 384E MoE + 384M-row Engram + 32L ViT + Dual-Parity HIP Graphs)
 6. `lfm3` — `LFM3-Omni-2B` (ShortConv `K=7` + SWA-256/Global GQA + 14L ViT + 17L Audio Encoder + Depth Decoder + 24 kHz LiquidCodec)
 7. `lfm2` — `LFM2.5-1.2B` / `VL-3B` / `8B-A1B` (ShortConv `K=3` + QK-RMSNorm GQA + Dense or 32E/64E MoE + 27L SigLIP2 ViT)
+8. `hy_v4_flash` — `Tencent Hy4.1-flash` (`220B-A12B`: 4-stream `iHC` + Hybrid Absorbed Gated MLA `12 DSA / 30 SWA-512` w/ Ratio-4 Compressed Indexer + `512E` LatentMoE + 4× zero-VRAM mmap Engram + 27L SigLIP2 ViT + Static HIP Graphs)
 
 ---
 

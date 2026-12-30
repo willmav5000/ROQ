@@ -10,12 +10,12 @@
 
 Modern large Mixture-of-Experts (MoE) and long-context models (30B–544B parameters, up to 1M context) are overwhelmingly memory-bandwidth and VRAM-capacity bound on workstation GPUs. ROQ co-designs the storage container (`.roq`), quantization codecs, and Wave32 HIP kernels specifically around AMD RDNA 4 silicon:
 
-- **AMD RDNA 4 (`gfx1201`) Native Kernels (Zero-Spill `SCR=0B` Across All 7 Architectures)**:
+- **AMD RDNA 4 (`gfx1201`) Native Kernels (Zero-Spill `SCR=0B` Across All 8 Architectures)**:
   - Register-resident Wave32 **FWHT-128 / FWHT-256** Fast Walsh-Hadamard incoherence transforms, plus fused Wave32 **FWHT-128 + per-32 FP8 E4M3FN pre-quantization** feeding zero-spill `BK=64` FP8-in WMMA prefill GEMMs (`scr=0`), and native `gfx1201` **BF16 WMMA GEMM** (`bf16_linear_wmma_kernel`, `scr=0`) accelerating all BF16 projections, multimodal encoders, and `--bf16-ref` baselines.
-  - **ROQ v4 Zero-LUT Algebraic Trellis** (`ROQ-FT15..FT60` + `ROQ-PLAIN8`) with **4-tile full-cache-line burst** pipelined loads and register-only `__shfl` decoding directly into `v_dot4_i32_iu8` Split-K fused-epilogue decode GEMV (`SwiGLU+FWHT+quant`, `postnorm+res+nextnorm+quant`, and BF16-rounded soft-tanh `clamped_relu2`), cross-projection **input-FWHT/INT8 activation reuse** across all 7 architectures, single-weight-read batched `M=1..5` LM-head argmax, Cooperative-LDS zero-spill `v_wmma_i32_16x16x16_iu8` prefill GEMM, **`T=2..5` `ROQ-FT` MoE Expert Deduplication**, and **100% GPU-Resident 4-Tile Grouped INT8 WMMA MoE Prefill** (zero host sync).
-  - **Zero-Spill Native WMMA FlashAttention-2, Indexer & MoE Engines**: Native `gfx1201` **WMMA FlashAttention-2 prefill** & power-of-2 ring-masked decode across all architectures — `LFM2.5/LFM3` BF16 WMMA GQA, `Inkling-2` FP16 WMMA FA2 (fusing 16D Toeplitz `rel_bias`, Attention Sink, and Sigmoid Gate), `Muse-Glimmer` BF16 WMMA FA2 + 8-warp cooperative vectorized batch decode, `Qwen4` / Pixtral / SigLIP2 / ViT-G/14 / LFM3-Omni **ViT BF16 WMMA FA2**, `Mistral-5` Chunk-16 WY-WMMA GDP + 32-Split NoPE DSA + adaptive `BM=32/64` coalesced-slab `ROQ-QT*` v2 / `ROQ-MXFP4` Grouped WMMA MoE & `T=2..5` MTP dedup, and `DeepSeek-V4` bit-exact **BF16 WMMA Lightning Indexer** + **BF16 WMMA CSA2 Sparse Attention Prefill & Split-K Decode**.
+  - **ROQ v4 Zero-LUT Algebraic Trellis** (`ROQ-FT15..FT60` + `ROQ-PLAIN8`) with **4-tile full-cache-line burst** pipelined loads and register-only `__shfl` decoding directly into `v_dot4_i32_iu8` Split-K fused-epilogue decode GEMV (`SwiGLU+FWHT+quant`, `postnorm+res+nextnorm+quant`, and BF16-rounded soft-tanh `clamped_relu2`), cross-projection **input-FWHT/INT8 activation reuse** across all 8 architectures, single-weight-read batched `M=1..5` LM-head argmax, Cooperative-LDS zero-spill `v_wmma_i32_16x16x16_iu8` prefill GEMM, **`T=2..5` `ROQ-FT` MoE Expert Deduplication**, and **100% GPU-Resident 4-Tile Grouped INT8 WMMA MoE Prefill** (zero host sync).
+  - **Zero-Spill Native WMMA FlashAttention-2, Indexer & MoE Engines**: Native `gfx1201` **WMMA FlashAttention-2 prefill** & power-of-2 ring-masked decode across all architectures — `LFM2.5/LFM3` BF16 WMMA GQA, `Inkling-2` FP16 WMMA FA2 (fusing 16D Toeplitz `rel_bias`, Attention Sink, and Sigmoid Gate), `Muse-Glimmer` BF16 WMMA FA2 + 8-warp cooperative vectorized batch decode, `Qwen4` / Pixtral / SigLIP2 / ViT-G/14 / LFM3-Omni **ViT BF16 WMMA FA2**, `Mistral-5` Chunk-16 WY-WMMA GDP + 32-Split NoPE DSA + adaptive `BM=32/64` coalesced-slab `ROQ-QT*` v2 / `ROQ-MXFP4` Grouped WMMA MoE & `T=2..5` MTP dedup, `DeepSeek-V4` bit-exact **BF16 WMMA Lightning Indexer** + **BF16 WMMA CSA2 Sparse Attention Prefill & Split-K Decode**, and `Hy4.1-flash` **Absorbed Gated MLA** (Split-K=8 Static HIP Graphs, `12 DSA + 30 SWA-512` with ratio-4 FP32 gated Compressed Lightning Indexer, 4-stream `iHC`, `512E` LatentMoE, and zero-VRAM mmap Engram).
   - **Static HIP Graphs (including Dual-Parity DeepSeek-V4) & Fused Direct-VRAM PCIe P2P AllReduce**: Coherent `SCOPE_SYSTEM` P2P AllReduce with `2×` / `4×` BF16-packed transfer fused directly with Wide-Residual, RMSNorm, and Hyper-Connection epilogues across dual GPUs (`scr=0`), plus Static HIP Graphs for greedy, stochastic Top-K, and MTP single-stream decode (including even/odd dual-parity `ratio=2` compressor graphs on `DeepSeek-V4`).
-  - **Cross-Architecture GPU Top-64 + Online SumExp Sampling**: All 7 architectures execute exact top-K/top-P stochastic sampling on-GPU (`520 B` D2H per rank instead of full-vocabulary logit transfers and CPU softmax), including Static HIP Graphs for stochastic (`temperature > 0`) single-stream decode.
+  - **Cross-Architecture GPU Top-64 + Online SumExp Sampling**: All 8 architectures execute exact top-K/top-P stochastic sampling on-GPU (`520 B` D2H per rank instead of full-vocabulary logit transfers and CPU softmax), including Static HIP Graphs for stochastic (`temperature > 0`) single-stream decode.
 - **Full Long-Context Support (`16K → 1,048,576` Tokens)**:
   - Dynamic KV cache growth (minimum `250K`–`1M` context preserved) using **ROQ-KV** (`BF16`, `FP8`, `ROQ-KV4`, `ROQ-KV3`, `ROQ-KV2`) and architecture-native sparse/sliding-window KV caches (DSA, SWA, CSA2).
 - **3-Tier Memory Placement for 400B–544B Models**:
@@ -40,6 +40,7 @@ Run `./build/roq-cli --list-archs` to inspect all compiled plug-ins:
 | `deepseek_v4` | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | 544B · 40-layer 4-stream `mHC` + CSA2 w/ 512-top-k Lightning Indexer + 384E SwiGLU-clamped MoE + 384M-row Engram tables + 32L ViT Vision (`3×3` Aligner) | DeepSeek-V4.1 BPE · `<｜DSML｜ calls>` |
 | `lfm3` | `LiquidAI/LFM3-Omni-2B` *(+ `LFM3-VL-2B`, `LFM3-Audio-2B`, `LFM3-1.7B`)* | 24-layer ShortConv `K=7` + SWA-256 / Global zero-tail partial-RoPE GQA + sandwich RMSNorm + per-head sigmoid gate + 14L Hybrid Vision/Temporal-2 Video + 17L Audio Encoder + 3L MaskGIT Depth Decoder + 8L LiquidCodec 24 kHz Speech Out | LFM3 ChatML BPE · `<tools>` / `<tool_call>` / `<think>` |
 | `lfm2` | `LiquidAI/LFM2.5-1.2B-Instruct`, `LFM2.5-VL-3B`, `LFM2.5-8B-A1B` *(+ `2.6B`, `24B-A2B`, `VL-1.6B`)* | Hybrid ShortConv `K=3` + QK-RMSNorm GQA + Dense SwiGLU OR 32E/64E sigmoid+bias MoE + 27L SigLIP2-SO400M/16 Vision (`2×2` pixel unshuffle) + `1M` dynamic KV | LFM2 ChatML BPE · `<\|tool_call_start\|>` / `<think>` |
+| `hy_v4_flash` | `tencent/Hy4.1-flash` (`220B-A12B`) | 42-layer 4-stream `iHC` + Hybrid Absorbed Gated MLA (`12 DSA` w/ ratio-4 FP32 Compressed Lightning Indexer + `30 SWA-512` + learnable sinks + Interleaved 3D MRoPE) + `512E` top-16 clamped-SwiGLU LatentMoE + 4× zero-VRAM mmap Engram tables + 27L SigLIP2 ViT Vision/Video (`1M` dynamic KV) | Hy4.1 BPE · `<tool_calls:opensource>` / `<think:opensource>` |
 
 ---
 
@@ -73,7 +74,7 @@ ROQ organizes quantization recipes into named tiers spanning from near-lossless 
 | Tier | Design Philosophy | Per-Model Checkpoint Footprint & Effective Precision |
 |---|---|---|
 | **`v4-pro`** | High-precision ROQ v4 algebraic trellis (`FT30`–`FT60` + `PLAIN8` KV) for near-lossless distribution fidelity on dense and large MoE models. | • **Muse-Glimmer-1.5-30B**: `14.20 GB` (`13.22 GiB`) · `4.08 bpw` *(vs `59.58 GB` BF16)*<br>• **LFM3-Omni-2B**: `1.66 GB` (`1.54 GiB`, all 4 modalities bundled; vs `4.48 GB` BF16)<br>• **LFM2.5-8B-A1B / VL-3B / 1.2B**: `4.38 GB` / `2.08 GB` / `0.68 GB` |
-| **`v4-turbo`** | Recommended ROQ v4 quality/size sweet spot: MCKP-allocated `FT20`–`FT50` with L2 row-scale refit and protected edge/attention/head layers. | • **DeepSeek-V4.1-Flash-1214**: `250.14 GB` (`232.96 GiB`) · `2.11 bpw` active *(vs `510.29 GB` native)*<br>• **NemoChonk-Flash-422B**: `87.92 GB` (`81.89 GiB`, `ROQ-QT20/15` routed + `ROQ-FT40/50` dense/shared/LM-head + 30L Pixtral ViT)<br>• **Muse-Glimmer-1.5-30B**: `10.49 GB` (`9.77 GiB`) · `3.01 bpw` *(vs `59.58 GB` BF16)*<br>• **LFM3-Omni-2B**: `1.50 GB` (`1.40 GiB`, all 4 modalities bundled)<br>• **LFM2.5-8B-A1B / VL-3B / 1.2B**: `3.80 GB` / `1.85 GB` / `0.57 GB` |
+| **`v4-turbo`** | Recommended ROQ v4 quality/size sweet spot: MCKP-allocated `FT20`–`FT50` with L2 row-scale refit and protected edge/attention/head layers. | • **DeepSeek-V4.1-Flash-1214**: `250.14 GB` (`232.96 GiB`) · `2.11 bpw` active *(vs `510.29 GB` native)*<br>• **Tencent Hy4.1-flash (`220B-A12B`)**: `77.52 GB` (`72.20 GiB`) *(vs `440.54 GB` BF16; `45.30 GB` 100% pure VRAM on `2× R9700` + `33.66 GB` zero-VRAM mmap FP4 Engram + 27L SigLIP2 ViT)*<br>• **NemoChonk-Flash-422B**: `87.92 GB` (`81.89 GiB`, `ROQ-QT20/15` routed + `ROQ-FT40/50` dense/shared/LM-head + 30L Pixtral ViT)<br>• **Muse-Glimmer-1.5-30B**: `10.49 GB` (`9.77 GiB`) · `3.01 bpw` *(vs `59.58 GB` BF16)*<br>• **LFM3-Omni-2B**: `1.50 GB` (`1.40 GiB`, all 4 modalities bundled)<br>• **LFM2.5-8B-A1B / VL-3B / 1.2B**: `3.80 GB` / `1.85 GB` / `0.57 GB` |
 | **`v4-ultra`** | Maximum ROQ v4 compression & highest decode speed (`FT15`–`FT40`), sized to stay 100% resident in VRAM / zero-copy GTT with full 1M context. | • **DeepSeek-V4.1-Flash-1214**: `213.53 GB` (`198.86 GiB`) · `1.55 bpw` active *(100% VRAM+GTT, 0 staged)*<br>• **Muse-Glimmer-1.5-30B**: `8.65 GB` (`8.05 GiB`) · `2.48 bpw` *(fits 12 GB GPU + 1M ctx)*<br>• **LFM3-Omni-2B**: `1.32 GB` (`1.23 GiB`; `v4-nano`: `1.18 GB`)<br>• **LFM2.5-8B-A1B / VL-3B / 1.2B**: `2.29 GB` (`v4-nano`: `1.97 GB`) / `1.56 GB` / `0.45 GB` |
 | **`max`** | Near-lossless ROQ v3 flagship tier: preserves native FP8/FP4 experts where applicable and keeps attention, routing, and LM head at `ROQ-FP8M`. | • **Qwen4-35B-A3B**: `29.94 GB` (`27.88 GiB`) · `4.21 bpw` *(vs `113.65 GB` BF16)*<br>• **NemoChonk-Nano-95B**: `54.87 GB` (`51.11 GiB`) · `4.45 bpw` *(vs `59.98 GB` native)*<br>• **Inkling-2-Mini**: `17.43 GB` (`16.23 GiB`) · `5.35 bpw` *(vs `18.85 GB` native)*<br>• **LFM3-Omni-2B / LFM2.5-8B-A1B / VL-3B / 1.2B**: `2.44 GB` / `4.88 GB` / `3.36 GB` / `1.21 GB` |
 | **`pro`** | Balanced mixed-precision ROQ v3 tier combining Hessian-weighted asymmetric precision (`MXFP4`/`NVFP4`/`L3`/`L4-NF4`) with `FP8M` critical layers. | • **NemoChonk-Flash-422B**: `138.08 GB` (`128.60 GiB`) · `2.62 bpw` *(vs `258.26 GB` native)*<br>• **Qwen4-35B-A3B**: `25.88 GB` (`24.10 GiB`) · `3.64 bpw`<br>• **NemoChonk-Nano-95B**: `48.68 GB` (`45.34 GiB`) · `3.95 bpw`<br>• **Inkling-2-Mini**: `14.33 GB` (`13.35 GiB`) · `4.40 bpw` |
@@ -106,7 +107,7 @@ cmake -B build -S . -G Ninja \
 # Build all binaries and unit tests
 cmake --build build -j$(nproc)
 
-# Verify kernels, codecs, media auto-conversion, multimodal vision, LFM3/LFM2 ops, P2P AllReduce, and multi-arch registry (12 tests)
+# Verify kernels, codecs, media auto-conversion, multimodal vision, all 8 architecture ops, P2P AllReduce, and multi-arch registry (13 tests)
 ctest --test-dir build --output-on-failure
 ```
 
@@ -130,6 +131,12 @@ ctest --test-dir build --output-on-failure
 ### 1. Direct Single-Command Quantization
 
 ```bash
+# Tencent Hy4.1-flash (220B-A12B: Wave32 ROQ v4 trellis + absorbed MLA FP8 + 27L ViT + O(1)-RAM Engram streaming)
+./build/roq-quantize \
+  --input /mnt/models/Hy4.1-flash \
+  --output-dir /mnt/models/roq \
+  --tiers v4-turbo
+
 # DeepSeek-V4.1-Flash-1214 (ROQ v4 Wave32 trellis + L2 row-scale refit + Engram FP4 + dead-neuron audit)
 ./build/roq-quantize \
   --input /mnt/models/DeepSeek-V4.1-Flash-1214 \
@@ -301,6 +308,9 @@ Key `roq-serve` flags: `--model <file.roq>`, `--bf16-ref <dir>`, `--tokenizer <p
 Ready-to-use launcher scripts automatically resolve `build/roq-serve` relative to the repository root (with zero hardcoded local paths; override with `BIN`, `ROQ_DIR`, `MODEL`, or `TOKENIZER`) and wrap `roq-serve` with per-model defaults (full `1,048,576` context, optimal KV codec, and model IDs):
 
 ```bash
+# Tencent Hy4.1-flash (220B-A12B · 100% Pure VRAM on 2x R9700 + zero-VRAM mmap Engram + 27L ViT · 1M ctx)
+./scripts/run-roq-hy4.1-flash.sh [v4-turbo|v4-pro|v4-ultra]
+
 # DeepSeek-V4.1-Flash-1214 (544B · VRAM + Zero-Copy Pinned GTT · 1M ctx)
 ./scripts/run-roq-deepseek-v4-flash.sh --tier v4-turbo --port 8080   # recommended quality (250.14 GB)
 ./scripts/run-roq-deepseek-v4-flash.sh --tier v4-ultra --port 8080   # fastest, 100% VRAM+GTT (213.53 GB)
@@ -362,7 +372,7 @@ To reproduce benchmarks locally on your own hardware, see the commands in [bench
 │   └── bench/                 # roq-bench (KL/PPL, 1M context stress, batching) & kernel microbenchmarks
 ├── scripts/                   # Turnkey OpenAI API server launcher scripts per model family
 ├── tools/                     # Capability benchmark runner (eval_suite.py) & SVG chart generator
-├── tests/                     # 12 CTest GPU/CPU unit tests (codecs, media, multimodal vision, LFM3/LFM2 ops, per-arch ops, P2P, registry)
+├── tests/                     # 13 CTest GPU/CPU unit tests (codecs, media, multimodal vision, all 8 architecture ops, P2P, registry)
 ├── third_party/               # Vendored third-party headers (with original licenses preserved)
 ├── benchmarks/                # Full per-model benchmark reports, raw logs, JSONs, and SVG charts
 ├── LICENSE                    # Apache License, Version 2.0

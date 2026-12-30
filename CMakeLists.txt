@@ -39,6 +39,7 @@ add_library(roq_common STATIC
     src/common/inkling2_config.cpp
     src/common/deepseek_v4_config.cpp
     src/common/lfm_config.cpp
+    src/common/hy_v4_flash_config.cpp
     src/common/safetensors_reader.cpp
     src/quantizer/calib_io.cpp
     src/quantizer/bit_allocator.cpp
@@ -63,6 +64,7 @@ add_library(roq_kernels STATIC
     src/kernels/muse_glimmer_ops.hip
     src/kernels/deepseek_v4_ops.hip
     src/kernels/lfm_ops.hip
+    src/kernels/hy_v4_flash_ops.hip
     src/kernels/p2p_allreduce.hip
     src/kernels/roq_persistent_decode.hip
     src/kernels/roq_persistent_verify.hip
@@ -90,6 +92,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/quantizer/main_quantize.cpp")
         src/quantizer/muse_glimmer_quantize.cpp
         src/quantizer/deepseek_v4_quantize.cpp
         src/quantizer/lfm_quantize.cpp
+        src/quantizer/hy_v4_flash_quantize.cpp
         src/quantizer/vision_quantize.cpp
         src/quantizer/main_quantize.cpp
     )
@@ -114,6 +117,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/tp2_executor.cpp")
         src/engine/deepseek_v4_executor.cpp
         src/engine/lfm_multimodal.cpp
         src/engine/lfm_engine.cpp
+        src/engine/hy_v4_flash_loader.cpp
+        src/engine/hy_v4_flash_executor.cpp
         src/engine/tokenizer.cpp
         src/engine/tekken_tokenizer.cpp
         src/engine/media_codec.cpp
@@ -214,4 +219,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lfm_ops.hip")
     set_target_properties(test_lfm_ops PROPERTIES HIP_ARCHITECTURES "gfx1201")
     target_link_libraries(test_lfm_ops PRIVATE roq_engine)
     add_test(NAME test_lfm_ops COMMAND test_lfm_ops)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hy_v4_flash_ops.hip")
+    add_executable(test_hy_v4_flash_ops tests/test_hy_v4_flash_ops.hip)
+    set_target_properties(test_hy_v4_flash_ops PROPERTIES HIP_ARCHITECTURES "gfx1201")
+    target_link_libraries(test_hy_v4_flash_ops PRIVATE roq_engine)
+    add_test(NAME test_hy_v4_flash_ops COMMAND test_hy_v4_flash_ops)
 endif()

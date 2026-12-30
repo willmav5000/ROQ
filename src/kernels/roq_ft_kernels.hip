@@ -96,12 +96,12 @@ struct FtActScratch {
     size_t   cap_moe_meta  = 0;
 };
 
-static std::mutex g_ft_scratch_mtx;
+static std::mutex g_ft_scratch_mtx[8];
 static FtActScratch g_ft_scratch[8];
 
 FtActScratch& get_ft_act_scratch(int dev, size_t need_elems, size_t need_rows, size_t need_split = 0) {
     if (dev < 0 || dev >= 8) dev = 0;
-    std::lock_guard<std::mutex> lk(g_ft_scratch_mtx);
+    std::lock_guard<std::mutex> lk(g_ft_scratch_mtx[dev]);
     auto& sc = g_ft_scratch[dev];
     if (need_elems > sc.cap_elems) {
         ROQ_HIP_CHECK(hipSetDevice(dev));
@@ -135,12 +135,12 @@ FtActScratch& get_ft_act_scratch(int dev, size_t need_elems, size_t need_rows, s
 FtActScratch& get_ft_moe_grouped_scratch(int dev, size_t need_i8, size_t need_rows,
                                          size_t need_gu, size_t need_meta) {
     if (dev < 0 || dev >= 8) dev = 0;
-    std::lock_guard<std::mutex> lk(g_ft_scratch_mtx);
+    std::lock_guard<std::mutex> lk(g_ft_scratch_mtx[dev]);
     auto& sc = g_ft_scratch[dev];
     if (need_i8 > sc.cap_moe_i8) {
         ROQ_HIP_CHECK(hipSetDevice(dev));
         if (sc.d_moe_x_i8) (void)hipFree(sc.d_moe_x_i8);
-        size_t a = std::max<size_t>(need_i8, std::max<size_t>(sc.cap_moe_i8 * 2, 16ull * 1024ull * 1024ull));
+        size_t a = std::max<size_t>(need_i8, std::max<size_t>(sc.cap_moe_i8 * 2, 32ull * 1024ull * 1024ull));
         ROQ_HIP_CHECK(hipMalloc(&sc.d_moe_x_i8, a));
         sc.cap_moe_i8 = a;
     }
@@ -148,7 +148,7 @@ FtActScratch& get_ft_moe_grouped_scratch(int dev, size_t need_i8, size_t need_ro
         ROQ_HIP_CHECK(hipSetDevice(dev));
         if (sc.d_moe_x_scale) (void)hipFree(sc.d_moe_x_scale);
         if (sc.d_moe_x_sum)   (void)hipFree(sc.d_moe_x_sum);
-        size_t a = std::max<size_t>(need_rows, std::max<size_t>(sc.cap_moe_rows * 2, 16384));
+        size_t a = std::max<size_t>(need_rows, std::max<size_t>(sc.cap_moe_rows * 2, 32768));
         ROQ_HIP_CHECK(hipMalloc(&sc.d_moe_x_scale, a * sizeof(float)));
         ROQ_HIP_CHECK(hipMalloc(&sc.d_moe_x_sum,   a * sizeof(float)));
         sc.cap_moe_rows = a;
@@ -156,7 +156,8 @@ FtActScratch& get_ft_moe_grouped_scratch(int dev, size_t need_i8, size_t need_ro
     if (need_gu > sc.cap_moe_gu) {
         ROQ_HIP_CHECK(hipSetDevice(dev));
         if (sc.d_moe_gu) (void)hipFree(sc.d_moe_gu);
-        size_t a = std::max<size_t>(need_gu, std::max<size_t>(sc.cap_moe_gu * 2, 8ull * 1024ull * 1024ull));
+        // Allocate full 32M-float chunk ceiling upfront so hipFree never fires mid-TP2 P2P!
+        size_t a = std::max<size_t>(need_gu, std::max<size_t>(sc.cap_moe_gu * 2, 32ull * 1024ull * 1024ull));
         ROQ_HIP_CHECK(hipMalloc(&sc.d_moe_gu, a * sizeof(float)));
         sc.cap_moe_gu = a;
     }

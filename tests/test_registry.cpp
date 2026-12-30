@@ -37,6 +37,7 @@ int main() {
     check(reg.find("inkling2") != nullptr && reg.find("inkling2")->engine_ready, "inkling2 registered and READY");
     check(reg.find("muse_glimmer") != nullptr && reg.find("muse_glimmer")->engine_ready, "muse_glimmer registered and READY");
     check(reg.find("deepseek_v4") != nullptr && reg.find("deepseek_v4")->engine_ready, "deepseek_v4 registered and READY");
+    check(reg.find("hy_v4_flash") != nullptr && reg.find("hy_v4_flash")->engine_ready, "hy_v4_flash registered and READY");
 
     // Name parsing round-trip
     check(parse_model_arch("qwen4") == ModelArch::QWEN4, "parse_model_arch(qwen4)");
@@ -46,6 +47,8 @@ int main() {
     check(parse_model_arch("inkling2") == ModelArch::INKLING2, "parse_model_arch(inkling2)");
     check(parse_model_arch("muse_glimmer") == ModelArch::MUSE_GLIMMER, "parse_model_arch(muse_glimmer)");
     check(parse_model_arch("deepseek_v4") == ModelArch::DEEPSEEK_V4, "parse_model_arch(deepseek_v4)");
+    check(parse_model_arch("hy_v4_flash") == ModelArch::HY_V4_FLASH &&
+          parse_model_arch("hy4.1-flash") == ModelArch::HY_V4_FLASH, "parse_model_arch(hy_v4_flash / hy4.1-flash)");
 
     // Synthetic JSON auto-detection
     check(ModelRegistry::detect_arch_from_json(R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForCausalLM"]})") == ModelArch::QWEN4,
@@ -58,6 +61,8 @@ int main() {
           "detect_arch_from_json(muse_glimmer)");
     check(ModelRegistry::detect_arch_from_json(R"({"model_type":"deepseek_v4","architectures":["DeepseekV4ForCausalLM"]})") == ModelArch::DEEPSEEK_V4,
           "detect_arch_from_json(deepseek_v4)");
+    check(ModelRegistry::detect_arch_from_json(R"({"model_type":"hy_v4_flash","architectures":["HYV4FlashForConditionalGeneration"]})") == ModelArch::HY_V4_FLASH,
+          "detect_arch_from_json(hy_v4_flash)");
 
     // Real on-disk model checkpoints / directories (tested when present)
     if (fs::exists("/mnt/models/roq/qwen4-35b-a3b-turbo.roq")) {
@@ -89,6 +94,8 @@ int main() {
 
     auto ds4_eng = reg.create_engine(ModelArch::DEEPSEEK_V4);
     check(ds4_eng != nullptr, "create_engine(DEEPSEEK_V4) returns valid IModelEngine");
+    auto hy4_eng = reg.create_engine(ModelArch::HY_V4_FLASH);
+    check(hy4_eng != nullptr, "create_engine(HY_V4_FLASH) returns valid IModelEngine");
 
     // Shared gfx1201 matrix sharding helper round-trip on synthetic ROQ_L4_NF4 [4, 256]
     {
@@ -319,6 +326,30 @@ int main() {
               parsed.tool_calls[0].name == "bash" &&
               parsed.tool_calls[0].arguments_json.find("\"timeout\":30") != std::string::npos,
               "DeepSeek-V4.1 parses <think> + <｜DSML｜ calls> tool calls cleanly");
+    }
+
+    // Tencent Hy4.1-flash tokenizer & chat/tool-call template verification
+    if (fs::exists("/mnt/models/Hy4.1-flash/tokenizer.json")) {
+        auto htok = TokenizerRegistry::open("/mnt/models/Hy4.1-flash");
+        check(htok != nullptr && htok->eos_id() == 120025,
+              "TokenizerRegistry::open loads Tencent Hy4.1-flash tokenizer (eos=120025)");
+        ChatTemplateOptions opts;
+        opts.add_generation_prompt = true;
+        opts.enable_thinking = false;
+        auto hids = htok->apply_chat_template({{"user", "Hello"}}, opts);
+        check(!hids.empty() && hids[0] == 120000 && hids.back() == 120030,
+              "Hy4.1-flash no_think prompt starts with <｜hy_start:opensource｜> and ends with </think:opensource>");
+        auto hp = htok->parse_assistant_response(
+            "Checking workspace.</think:opensource>Running command."
+            "<tool_calls:opensource><tool_call:opensource>bash"
+            "<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>ls -la</arg_value:opensource>"
+            "<arg_key:opensource>timeout</arg_key:opensource><arg_value:opensource>30</arg_value:opensource>"
+            "</tool_call:opensource></tool_calls:opensource>");
+        check(hp.reasoning_content == "Checking workspace." &&
+              hp.content == "Running command." &&
+              hp.tool_calls.size() == 1 && hp.tool_calls[0].name == "bash" &&
+              hp.tool_calls[0].arguments_json.find("\"command\":\"ls -la\"") != std::string::npos,
+              "Hy4.1-flash parses <think:opensource> + <tool_calls:opensource> tool calls cleanly");
     }
 
     printf("\nAll ModelRegistry & engine_common tests PASSED!\n");
