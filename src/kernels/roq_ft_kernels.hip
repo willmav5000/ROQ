@@ -1156,6 +1156,27 @@ void roq_ft_qkvg_fused_m1_kernel(const int8_t* __restrict__ x_i8,
     }
 }
 
+template <Codec C, int KSPLIT>
+__global__ __launch_bounds__(256 * KSPLIT)
+void roq_ft_3proj_fused_m1_kernel(const int8_t* __restrict__ x_i8,
+                                  const float* __restrict__ x_scale,
+                                  const float* __restrict__ x_sum,
+                                  const void* __restrict__ w0, int n0, uint32_t o0, float* __restrict__ y0,
+                                  const void* __restrict__ w1, int n1, uint32_t o1, float* __restrict__ y1,
+                                  const void* __restrict__ w2, int n2, uint32_t o2, float* __restrict__ y2,
+                                  int K) {
+    const int b0 = (n0 + 127) >> 7;
+    const int b1 = (n1 + 127) >> 7;
+    const int bx = blockIdx.x;
+    if (bx < b0) {
+        roq_ft_gemv_m1_body<C, KSPLIT>(x_i8, x_scale, x_sum, w0, y0, bx, n0, K, o0);
+    } else if (bx < b0 + b1) {
+        roq_ft_gemv_m1_body<C, KSPLIT>(x_i8, x_scale, x_sum, w1, y1, bx - b0, n1, K, o1);
+    } else {
+        roq_ft_gemv_m1_body<C, KSPLIT>(x_i8, x_scale, x_sum, w2, y2, bx - b0 - b1, n2, K, o2);
+    }
+}
+
 // ============================================================================
 // 2b. Fused ROQ-FT lm_head + Argmax (Single-Weight-Read Batched MT=1..5 for MTP!)
 //     - Reads the entire LM head ONCE across MT=1..5 MTP draft tokens (4x faster MTP verify!)
@@ -1834,8 +1855,9 @@ void launch_roq_ft_gemm_wmma_i8(const int8_t* x_i8, const float* x_scale, const 
                                 int y_stride) {
     const int ld_y = (y_stride > 0) ? y_stride : N;
     const uint32_t gx = static_cast<uint32_t>((N + 127) / 128);
-    // Low-TTFT short prompt dispatch: keep all 64 CUs saturated when M & N are both small!
-    if (M <= 12 || (M <= 32 && gx <= 24)) {
+    // Use native gfx1201 INT8 WMMA for M >= 5 whenever gx >= 16 (N >= 2048 -> single weight read + 128 MACs/cyc!),
+    // falling back to MT=4 KS=4 GEMV only for tiny M <= 4 or narrow N < 2048!
+    if (M <= 4 || (M <= 12 && gx < 16)) {
         launch_roq_ft_gemv_i8(x_i8, x_scale, x_sum, w_payload, y, M, N, K, codec, stream,
                               accumulate, out_fwht_seed, epilogue_silu_scale, ld_y);
         return;
@@ -1866,7 +1888,7 @@ void launch_roq_ft_linear(const void* x, const void* w_payload, float* y,
     auto& sc = get_ft_act_scratch(dev, static_cast<size_t>(M) * K, static_cast<size_t>(M));
     launch_ft_quantize_act_i8(x, sc.d_x_i8, sc.d_x_scale, sc.d_x_sum,
                               M, K, in_fwht_seed, x_is_fp16, stream);
-    if (M <= 8) {
+    if (M <= 4) {
         launch_roq_ft_gemv_i8(sc.d_x_i8, sc.d_x_scale, sc.d_x_sum, w_payload, y,
                               M, N, K, codec, stream, accumulate, out_fwht_seed, epilogue_silu_scale, y_stride);
     } else {
@@ -1891,7 +1913,7 @@ void launch_roq_ft_linear_reuse(const void* x, int M, int K, uint32_t in_fwht_se
     launch_ft_quantize_act_i8(x, sc.d_x_i8, sc.d_x_scale, sc.d_x_sum,
                               M, K, in_fwht_seed, false, stream);
     for (int i = 0; i < num_projs; ++i) {
-        if (M <= 8) {
+        if (M <= 4) {
             launch_roq_ft_gemv_i8(sc.d_x_i8, sc.d_x_scale, sc.d_x_sum, w_payloads[i], y_outs[i],
                                   M, N_outs[i], K, codecs[i], stream, false, out_fwht_seeds[i], 0.0f, y_stride);
         } else {
@@ -1936,6 +1958,41 @@ void launch_roq_ft_qkvg_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
     });
 }
 
+void launch_roq_ft_3proj_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
+                                  const void* w0, int n0, Codec c0, uint32_t o0, float* y0,
+                                  const void* w1, int n1, Codec c1, uint32_t o1, float* y1,
+                                  const void* w2, int n2, Codec c2, uint32_t o2, float* y2,
+                                  hipStream_t stream) {
+    if (c0 != c1 || c0 != c2 || !is_ft_codec(c0) || (K & 63) != 0) {
+        const void* ws[3] = {w0, w1, w2};
+        float* ys[3]      = {y0, y1, y2};
+        const int ns[3]   = {n0, n1, n2};
+        const Codec cs[3] = {c0, c1, c2};
+        const uint32_t os[3] = {o0, o1, o2};
+        launch_roq_ft_linear_reuse(x, 1, K, in_fwht_seed, 3, ws, ys, ns, cs, os, stream);
+        return;
+    }
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    auto& sc = get_ft_act_scratch(dev, static_cast<size_t>(K), 1);
+    launch_ft_quantize_act_i8(x, sc.d_x_i8, sc.d_x_scale, sc.d_x_sum, 1, K, in_fwht_seed, false, stream);
+    const uint32_t tot_blks = static_cast<uint32_t>(((n0 + 127) >> 7) + ((n1 + 127) >> 7) + ((n2 + 127) >> 7));
+    dispatch_ft_codec(c0, [&](auto c_tag) {
+        constexpr Codec C = decltype(c_tag)::value;
+        if (tot_blks <= 96) {
+            hipLaunchKernelGGL((roq_ft_3proj_fused_m1_kernel<C, 4>),
+                               dim3(tot_blks), dim3(1024), 0, stream,
+                               sc.d_x_i8, sc.d_x_scale, sc.d_x_sum,
+                               w0, n0, o0, y0, w1, n1, o1, y1, w2, n2, o2, y2, K);
+        } else {
+            hipLaunchKernelGGL((roq_ft_3proj_fused_m1_kernel<C, 2>),
+                               dim3(tot_blks), dim3(512), 0, stream,
+                               sc.d_x_i8, sc.d_x_scale, sc.d_x_sum,
+                               w0, n0, o0, y0, w1, n1, o1, y1, w2, n2, o2, y2, K);
+        }
+    });
+}
+
 void launch_roq_ft_lm_head_argmax(const float* x, const void* w_payload, Codec codec,
                                   uint32_t in_fwht_seed, uint32_t out_fwht_seed,
                                   int M, int V, int K,
@@ -1961,7 +2018,7 @@ void launch_roq_ft_lm_head_argmax(const float* x, const void* w_payload, Codec c
         if (M == 1)      run_mt(std::integral_constant<int, 1>{});
         else if (M == 2) run_mt(std::integral_constant<int, 2>{});
         else if (M == 3) run_mt(std::integral_constant<int, 3>{});
-        else if (M == 4) run_mt(std::integral_constant<int, 4>{});
+        else if (M == 4 || M == 8) run_mt(std::integral_constant<int, 4>{});
         else             run_mt(std::integral_constant<int, 5>{});
     });
     hipLaunchKernelGGL(roq_ft_argmax_stage2_kernel, dim3(static_cast<uint32_t>(M)), dim3(256), 0, stream,
@@ -3407,11 +3464,14 @@ void launch_roq_ft_moe_forward_i8(const int8_t* d_x_i8,
     int dev = 0;
     (void)hipGetDevice(&dev);
 
-    // 1. Batched T=2..5 MTP / Continuous-Batch Expert Deduplication (reads each unique expert ONCE!)
-    if (T >= 2 && T <= 5 && top_k <= 16 && T * top_k <= 80 &&
-        local_experts > 0 && local_experts <= 1024 &&
+    // 1. Batched T=2..5 (or T=6..8 on 128+ local experts like Hy4.1 DFly verify!) Expert Deduplication
+    const bool use_dedup =
+        ((T >= 2 && T <= 5 && T * top_k <= 80) ||
+         (T >= 6 && T <= 8 && local_experts >= 128 && T * top_k <= 128)) &&
+        top_k <= 16 && local_experts > 0 && local_experts <= 1024 &&
         w1_codec != Codec::EXPERT_MIXED && w2_codec != Codec::EXPERT_MIXED &&
-        (K & 15) == 0 && (I & 15) == 0 && (N_out & 15) == 0) {
+        (K & 15) == 0 && (I & 15) == 0 && (N_out & 15) == 0;
+    if (use_dedup) {
         const int n_tk = T * top_k;
         const size_t need_e = std::max(static_cast<size_t>(T) * K, static_cast<size_t>(n_tk) * I);
         const size_t need_r = static_cast<size_t>(std::max(T, n_tk));

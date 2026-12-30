@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
     int max_batch = 16;
     int default_max_tokens = 32768;
     bool use_mtp = false;
-    int mtp_steps = 3;
+    int mtp_steps = -1;
     int prefix_cache_slots = -1; // -1 = auto (1 slot if VRAM > 45 GB else 4 slots), 0 = disabled
     bool default_thinking = false;
     KVCodec kvc = KVCodec::FP8;
@@ -451,7 +451,7 @@ int main(int argc, char** argv) {
                 ++i;
             } else {
                 use_mtp = true;
-                if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '5' && argv[i + 1][1] == '\0') {
+                if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' && argv[i + 1][1] == '\0') {
                     mtp_steps = std::stoi(argv[++i]);
                 }
             }
@@ -505,6 +505,18 @@ int main(int argc, char** argv) {
         }
         if (!vdir.empty()) engine->attach_vision_from_dir(vdir);
     }
+    // Auto-attach MTP / DFly2.1 draft weights from SafeTensors dir if .roq omits them!
+    if (use_mtp && !engine->has_mtp()) {
+        std::string mdir = vision_from_dir;
+        if (mdir.empty()) {
+            std::error_code ec;
+            std::filesystem::path tp_p(tok_path);
+            if (std::filesystem::is_directory(tp_p, ec)) mdir = tp_p.string();
+            else if (tp_p.has_parent_path()) mdir = tp_p.parent_path().string();
+        }
+        if (!mdir.empty()) engine->attach_mtp_from_dir(mdir);
+    }
+    if (mtp_steps <= 0) mtp_steps = engine->default_mtp_steps();
     // Re-install signal handlers AFTER ROCm/HSA init in case runtime modified signal dispositions,
     // and abort cleanly if Ctrl+C arrived during model loading!
     install_signal_handlers();

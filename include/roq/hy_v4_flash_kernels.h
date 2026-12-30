@@ -41,9 +41,12 @@ struct Hy4IndexerKCache {
     int       head_dim = 128;
     int       group_size = 4;
 
-    uint16_t* d_k_groups  = nullptr; // [capacity_groups, 128] BF16
-    float*    d_tail_keys = nullptr; // [4, 128] FP32 (incomplete group token keys)
-    int32_t*  d_tail_pos3 = nullptr; // [3] int32 (pos_t, pos_h, pos_w of group's 1st token)
+    uint16_t* d_k_groups    = nullptr; // [capacity_groups, 128] BF16
+    float*    d_tail_keys   = nullptr; // [4, 128] FP32 (incomplete group token keys)
+    int32_t*  d_tail_pos3   = nullptr; // [3] int32 (pos_t, pos_h, pos_w of group's 1st token)
+    // 16-slot ring of recent token keys & 3D positions for O(1) DFly2.1 rollback!
+    float*    d_recent_keys = nullptr; // [16, 128] FP32 (optional, allocated by SequenceState)
+    int32_t*  d_recent_pos3 = nullptr; // [16, 3]   int32
 };
 
 // 1. Token embedding lookup (BF16 or ROQ-FT) -> repeat across hc_mult=4 streams [T, 4, H]
@@ -65,7 +68,8 @@ void launch_hy4_ihc_pre(const float* d_hc_streams, const float* d_hc_fn,
                         const float* d_norm_w,
                         float* d_post_out, float* d_sub_in_out,
                         int T, int H, int hc_mult, float hc_mag,
-                        float rms_eps, float hc_eps, hipStream_t stream);
+                        float rms_eps, float hc_eps, hipStream_t stream,
+                        float* d_partials = nullptr);
 
 // 4. Identity Hyper-Connection Post Residual Add (fused with optional post-sublayer sandwich RMSNorm!):
 //    If d_post_norm_w != nullptr: sub = rmsnorm(d_sub_out, d_post_norm_w, rms_eps)
@@ -125,6 +129,25 @@ void launch_hy4_kv_latent_write(const float* d_ckv, const float* d_krot,
                                 Hy4LatentKVCache& cache,
                                 int T, int start_pos, const int32_t* d_pos_ptr,
                                 hipStream_t stream);
+
+// 10b. Fused MLA Prep Kernels (cuts 168 launches/tok + 84 intermediate buffers/tok!):
+//      - split_q_mrope: q_full [T, H_loc, 256] -> q_nope [T, H_loc, 192] + MRoPE(q_rot [T, H_loc, 64])
+//      - kv_norm_mrope_write: kv_raw [T, 576] -> RMSNorm(ckv, kv_a_norm) + MRoPE(krot) -> write KV cache!
+void launch_hy4_split_q_mrope(const float* d_q_full, float* d_q_nope, float* d_q_rot,
+                              int T, int local_h, int nope_dim, int rope_dim,
+                              float rope_theta, int start_pos,
+                              const int32_t* d_pos3, const int32_t* d_pos_ptr,
+                              hipStream_t stream);
+
+void launch_hy4_kv_norm_mrope_write(const float* d_kv_raw, const float* d_kv_a_norm,
+                                    Hy4LatentKVCache& cache,
+                                    int T, int start_pos,
+                                    const int32_t* d_pos3, const int32_t* d_pos_ptr,
+                                    float rope_theta, float rms_eps,
+                                    hipStream_t stream, int rope_delta = 0);
+
+// 11b. O(1) Compressed Indexer Tail Rollback (restores d_tail_keys/d_tail_pos3 from 16-slot ring after DFly verify!)
+void launch_hy4_indexer_restore_tail(Hy4IndexerKCache& cache, int new_pos, hipStream_t stream);
 
 // 11. Compressed Lightning Indexer Pooler (index_kpool = 4, exact FP32 gated softmax pooling):
 //     Consumes d_tok_keys [T, 128] (already token_key_norm'd, pre-RoPE) at positions start_pos..start_pos+T-1,
@@ -198,7 +221,8 @@ void launch_hy4_mla_absorbed_attn(const float* d_q_abs,
                                   int T, int start_pos, const int32_t* d_pos_ptr,
                                   int local_h, int kv_lora_rank, int rope_dim,
                                   int sliding_window, float softmax_scale,
-                                  hipStream_t stream);
+                                  hipStream_t stream,
+                                  bool explicit_topk = false);
 
 // 15. LatentMoE Router (FP32 exact): sigmoid + e_score_correction_bias -> global top-16 -> norm * 3.998
 void launch_hy4_router_topk16(const float* d_x, const void* d_w_gate, Codec w_codec,
@@ -246,5 +270,55 @@ void launch_hy4_vit_pos_embed_add(float* d_hidden, const float* d_pos_table,
 void launch_hy4_vit_append_newline(const float* d_merged, const float* d_newline,
                                    float* d_out, int T_grid, int mh, int mw,
                                    int out_hidden_size, hipStream_t stream);
+
+// ============================================================================
+// 20. DFly2.1 Native Block-Parallel Speculative Drafting Kernels (SCR=0B, SPILL=0)
+// ============================================================================
+
+// 20a. mtp_fusion (`fuse012`) step 1: cat(RMSNorm(anchor_emb, enorm), RMSNorm(target_h, hnorm)) -> [6144]
+void launch_hy4_dfly_fuse012_cat(const float* d_anchor_emb, const float* d_target_h,
+                                 const float* d_enorm_w, const float* d_hnorm_w,
+                                 float* d_cat6144, int H, float rms_eps, hipStream_t stream);
+
+// 20b. mtp_fusion (`fuse012`) step 2: blocks[0] += gate*fused; blocks[1] += gate1*fused; blocks[2] += gate2*fused
+void launch_hy4_dfly_fuse012_add(float* d_blocks, const float* d_fused,
+                                 const float* d_gate, const float* d_gate1, const float* d_gate2,
+                                 int query_width, int H, hipStream_t stream);
+
+// 20c. Pack external sparse top-k for DFly2.1 layers:
+//      out[l, j, :] = [valid entries of state_topk[l] (< anchor_pos), anchor_pos..anchor_pos+j, -1...]
+void launch_hy4_dfly_build_topk(const int32_t* const* d_state_topk_arr, // host ptrs copied by value via 5-ptr overload
+                                int32_t* const* d_out_topk_arr,
+                                int num_layers, int query_width,
+                                int target_topk, int draft_topk_stride,
+                                int anchor_pos, const int32_t* d_pos_ptr,
+                                hipStream_t stream);
+
+// 20d. Single-stream residual add with optional post-RMSNorm: hidden[t] += post_norm(sub_out[t])
+void launch_hy4_dfly_res_add_norm(float* d_hidden, const float* d_sub_out,
+                                  const float* d_post_norm_w, int T, int H,
+                                  float rms_eps, hipStream_t stream);
+
+// 20e. LogitCorrection input prep: cat(RMSNorm(h_slot, hidden_norm), RMSNorm(prev_emb, embed_norm)) -> [6144]
+//      (Order matches official SGLang/vLLM: HIDDEN FIRST, EMBED SECOND!)
+void launch_hy4_dfly_lc_cat(const float* d_h_slot, const float* d_prev_emb,
+                            const float* d_hidden_norm_w, const float* d_embed_norm_w,
+                            float* d_cat6144, int H, float rms_eps, hipStream_t stream);
+
+// 20f. Fused Rank-128 Logit Correction + Local Vocab-Shard Argmax:
+//      corr[v] = base_logits[v] + dot(out_proj[v, 0..rank-1], low * slot_scale)
+//      Finds exact local (max_val, max_idx) over [0..V_local-1] in 2 stages without writing corr to VRAM!
+void launch_hy4_dfly_lc_add_argmax(const float* d_base_logits,
+                                   const void* d_out_proj, Codec out_codec,
+                                   const float* d_low, float slot_scale,
+                                   int V_local, int rank,
+                                   float* d_blk_vals, int32_t* d_blk_idx,
+                                   float* d_out_val, int32_t* d_out_idx,
+                                   hipStream_t stream);
+
+// 20g. Confidence Head acceptance probability: sigmoid(dot(w, cat(h_slot, low * slot_scale)) + bias)
+void launch_hy4_dfly_conf_score(const float* d_h_slot, const float* d_low, float slot_scale,
+                                const float* d_conf_w, const float* d_conf_b,
+                                float* d_out_prob, int H, int rank, hipStream_t stream);
 
 } // namespace roq

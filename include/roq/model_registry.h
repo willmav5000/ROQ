@@ -125,6 +125,8 @@ public:
     virtual ModelMetadata metadata() const = 0;
     virtual int tp_size() const = 0;
     virtual bool has_mtp() const = 0;
+    virtual int  default_mtp_steps() const { return 3; }
+    virtual bool attach_mtp_from_dir(const std::string& /*model_dir*/) { return has_mtp(); }
     virtual bool has_vision() const = 0;
     virtual bool has_audio() const { return false; }
     virtual bool supports_audio_output() const { return false; }

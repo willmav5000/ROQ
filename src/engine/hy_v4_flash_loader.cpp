@@ -502,21 +502,25 @@ void Hy4ScratchGPU::allocate(const HyV4FlashConfig& cfg, int tp, int max_tok,
         ROQ_HIP_CHECK(hipMalloc(&ptr, count * sizeof(*ptr)));
     };
 
-    alloc(d_tokens,      max_tok);
-    alloc(d_pos,         2);
-    alloc(d_pos3,        3 * max_tok);
-    alloc(d_hc_streams,  static_cast<size_t>(max_tok) * hc * H);
-    alloc(d_hc_post,     static_cast<size_t>(max_tok) * hc);
-    alloc(d_x_sub,       static_cast<size_t>(max_tok) * H);
-    alloc(d_sub_out,     static_cast<size_t>(max_tok) * H);
+    alloc(d_tokens,       max_tok);
+    alloc(d_pos,          2);
+    alloc(d_pos3,         3 * max_tok);
+    alloc(d_hc_streams,   static_cast<size_t>(max_tok) * hc * H);
+    alloc(d_hc_post,      static_cast<size_t>(max_tok) * hc);
+    alloc(d_ihc_partials, static_cast<size_t>(8) * 9 * 8);
+    alloc(d_x_sub,        static_cast<size_t>(max_tok) * H);
+    alloc(d_sub_out,      static_cast<size_t>(max_tok) * H);
 
-    alloc(d_engram_raw,  static_cast<size_t>(max_tok) * engram_dim);
-    alloc(d_engram_norm, static_cast<size_t>(max_tok) * engram_dim);
-    alloc(d_engram_keys, static_cast<size_t>(max_tok) * hc * H);
-    alloc(d_engram_val,  static_cast<size_t>(max_tok) * H);
-    alloc(d_ple_mask,    static_cast<size_t>(max_tok));
-    for (int s = 0; s < 4; ++s) alloc(d_engram_t1_slots[s], engram_dim);
+    alloc(d_engram_raw,   static_cast<size_t>(max_tok) * engram_dim);
+    alloc(d_engram_norm,  static_cast<size_t>(max_tok) * engram_dim);
+    alloc(d_engram_keys,  static_cast<size_t>(max_tok) * hc * H);
+    alloc(d_engram_val,   static_cast<size_t>(max_tok) * H);
+    alloc(d_ple_mask,     static_cast<size_t>(max_tok));
+    alloc(d_engram_t1_all, static_cast<size_t>(4) * 8 * engram_dim);
+    for (int s = 0; s < 4; ++s) d_engram_t1_slots[s] = d_engram_t1_all + static_cast<size_t>(s) * 8 * engram_dim;
     ROQ_HIP_CHECK(hipHostMalloc(&h_engram_pin, static_cast<size_t>(4) * max_tok * engram_dim * sizeof(float)));
+    ROQ_HIP_CHECK(hipHostMalloc(&h_io_pin, sizeof(Hy4DecodeIoPin)));
+    std::memset(h_io_pin, 0, sizeof(Hy4DecodeIoPin));
 
     alloc(d_q_resid,     static_cast<size_t>(max_tok) * cfg.q_lora_rank);
     alloc(d_q_full,      static_cast<size_t>(max_tok) * max_loc_h * cfg.qk_head_dim());
@@ -529,7 +533,7 @@ void Hy4ScratchGPU::allocate(const HyV4FlashConfig& cfg, int tp, int max_tok,
     alloc(d_gate,        static_cast<size_t>(max_tok) * max_loc_h * cfg.v_head_dim);
     alloc(d_o_lat,       static_cast<size_t>(max_tok) * max_loc_h * cfg.kv_lora_rank);
     alloc(d_attn_out,    static_cast<size_t>(max_tok) * max_loc_h * cfg.v_head_dim);
-    alloc(d_mla_split,   static_cast<size_t>(max_loc_h) * 8 * 514);
+    alloc(d_mla_split,   static_cast<size_t>(8) * max_loc_h * 8 * 514);
 
     alloc(d_ix_q,        static_cast<size_t>(max_tok) * cfg.index_n_heads * cfg.index_head_dim);
     alloc(d_ix_k,        static_cast<size_t>(max_tok) * cfg.index_head_dim);
@@ -564,6 +568,32 @@ void Hy4ScratchGPU::allocate(const HyV4FlashConfig& cfg, int tp, int max_tok,
     alloc(d_argmax_val,  64);
     alloc(d_argmax_idx,  64);
     topk_sc.allocate(dev);
+    alloc(d_v_topk_blk_max,  8 * 64);
+    alloc(d_v_topk_blk_sum,  8 * 64);
+    alloc(d_v_topk_out_vals, 8 * 64);
+    alloc(d_v_topk_out_idx,  8 * 64);
+    alloc(d_v_topk_out_max,  8);
+    alloc(d_v_topk_out_sum,  8);
+
+    // DFly2.1 Speculative Block-Drafting & Verify Capture scratch (< 1 MB/GPU!)
+    const int n_prod = std::max(1, std::min(5, cfg.dfly_num_hidden_layers));
+    const int qw     = std::max(1, cfg.dfly_query_width());
+    const int dst_k  = cfg.dfly_draft_topk_stride();
+    alloc(d_dfly_hidden,          static_cast<size_t>(8) * H);
+    alloc(d_dfly_cat6144,         static_cast<size_t>(2) * H);
+    alloc(d_dfly_fused,           static_cast<size_t>(H));
+    alloc(d_dfly_lc_g,            static_cast<size_t>(std::max(1, cfg.dfly_logit_correction_intermediate_size)));
+    alloc(d_dfly_lc_u,            static_cast<size_t>(std::max(1, cfg.dfly_logit_correction_intermediate_size)));
+    alloc(d_dfly_lc_low,          static_cast<size_t>(std::max(256, cfg.dfly_logit_correction_rank)));
+    alloc(d_dfly_prev_emb,        static_cast<size_t>(H));
+    alloc(d_dfly_target_h_all,    static_cast<size_t>(8) * H);
+    alloc(d_dfly_conf_prob,       1);
+    alloc(d_dfly_verify_topk_all, static_cast<size_t>(n_prod) * 8 * cfg.index_topk);
+    alloc(d_dfly_draft_topk_all,  static_cast<size_t>(n_prod) * qw * dst_k);
+    for (int i = 0; i < 5; ++i) {
+        d_dfly_verify_topk[i] = (i < n_prod) ? (d_dfly_verify_topk_all + static_cast<size_t>(i) * 8 * cfg.index_topk) : nullptr;
+        d_dfly_draft_topk[i]  = (i < n_prod) ? (d_dfly_draft_topk_all  + static_cast<size_t>(i) * qw * dst_k) : nullptr;
+    }
 }
 
 void Hy4ScratchGPU::ensure_ix_scores(int rows, int max_groups, int dev) {
@@ -580,10 +610,12 @@ void Hy4ScratchGPU::free_all(int dev) {
     (void)hipSetDevice(dev);
     auto ff = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     ff(d_tokens); ff(d_pos); ff(d_pos3);
-    ff(d_hc_streams); ff(d_hc_post); ff(d_x_sub); ff(d_sub_out);
+    ff(d_hc_streams); ff(d_hc_post); ff(d_ihc_partials); ff(d_x_sub); ff(d_sub_out);
     ff(d_engram_raw); ff(d_engram_norm); ff(d_engram_keys); ff(d_engram_val); ff(d_ple_mask);
-    for (int s = 0; s < 4; ++s) ff(d_engram_t1_slots[s]);
+    ff(d_engram_t1_all);
+    for (int s = 0; s < 4; ++s) d_engram_t1_slots[s] = nullptr;
     if (h_engram_pin) { (void)hipHostFree(h_engram_pin); h_engram_pin = nullptr; }
+    if (h_io_pin)     { (void)hipHostFree(h_io_pin);     h_io_pin     = nullptr; }
     ff(d_q_resid); ff(d_q_full); ff(d_q_nope); ff(d_q_rot); ff(d_q_abs);
     ff(d_kv_raw); ff(d_ckv); ff(d_krot); ff(d_gate); ff(d_o_lat); ff(d_attn_out); ff(d_mla_split);
     ff(d_ix_q); ff(d_ix_k); ff(d_ix_w); ff(d_ix_scores); ff(d_topk_tokens);
@@ -593,7 +625,38 @@ void Hy4ScratchGPU::free_all(int dev) {
     if (h_st_pin) { (void)hipHostFree(h_st_pin); h_st_pin = nullptr; h_st_pin_cap = 0; }
     ff(d_logits); ff(d_lm_blk_vals); ff(d_lm_blk_idx); ff(d_argmax_val); ff(d_argmax_idx);
     topk_sc.free_all(dev);
+    ff(d_v_topk_blk_max); ff(d_v_topk_blk_sum); ff(d_v_topk_out_vals); ff(d_v_topk_out_idx);
+    ff(d_v_topk_out_max); ff(d_v_topk_out_sum);
+    ff(d_dfly_hidden); ff(d_dfly_cat6144); ff(d_dfly_fused);
+    ff(d_dfly_lc_g); ff(d_dfly_lc_u); ff(d_dfly_lc_low); ff(d_dfly_prev_emb);
+    ff(d_dfly_target_h_all); ff(d_dfly_conf_prob);
+    ff(d_dfly_verify_topk_all); ff(d_dfly_draft_topk_all);
+    for (int i = 0; i < 5; ++i) { d_dfly_verify_topk[i] = nullptr; d_dfly_draft_topk[i] = nullptr; }
     max_tokens = ix_scores_rows = ix_scores_cap = logits_rows_max = 0;
+}
+
+void Hy4DFlyWeightsGPU::free_on(int dev) {
+    if (!loaded && layers.empty()) return;
+    (void)hipSetDevice(dev);
+    auto ff = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+    for (auto& dl : layers) {
+        ff(dl.d_input_norm); ff(dl.d_post_attn_norm); ff(dl.d_q_a_norm); ff(dl.d_kv_a_norm); ff(dl.d_sinks);
+        dl.q_a_proj.free_on(dev); dl.q_b_proj.free_on(dev); dl.kv_a_proj.free_on(dev);
+        ff(dl.d_w_uk_t); ff(dl.d_w_uv);
+        dl.gate_proj.free_on(dev); dl.o_proj.free_on(dev);
+        ff(dl.d_post_attn_ln);
+        dl.mlp_gate.free_on(dev); dl.mlp_up.free_on(dev); dl.mlp_down.free_on(dev);
+    }
+    layers.clear();
+    ff(d_final_norm);
+    ff(d_enorm); ff(d_hnorm); eh_proj.free_on(dev);
+    ff(d_gate); ff(d_gate1); ff(d_gate2);
+    ff(d_lc_hidden_norm); ff(d_lc_embed_norm);
+    lc_gate.free_on(dev); lc_up.free_on(dev); lc_down.free_on(dev); lc_out_proj.free_on(dev);
+    h_slot_scale.clear();
+    ff(d_conf_w); ff(d_conf_b);
+    has_lc = false;
+    loaded = false;
 }
 
 void Hy4RankState::free_all() {
@@ -632,6 +695,7 @@ void Hy4RankState::free_all() {
         }
     }
     layers.clear();
+    dfly.free_on(device_id);
     scratch.free_all(device_id);
     if (d_gtt_pool) { (void)hipHostFree(d_gtt_pool); d_gtt_pool = nullptr; }
     if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
@@ -681,6 +745,10 @@ void HyV4FlashSequenceState::allocate(const HyV4FlashConfig& cfg, int tp, int ma
     cur_pos        = 0;
     rope_delta     = 0;
     tok_history.clear();
+    dfly_state_valid   = false;
+    dfly_num_producers = std::max(1, std::min(5, cfg.dfly_num_hidden_layers));
+    dfly_target_topk   = cfg.index_topk;
+    hidden_size        = cfg.hidden_size;
 
     bool use_fp8 = (kvc != KVCodec::BF16);
     int swa_ring_cap = 1024; // >= 512 + 512 so prefill chunk T<=512 never overwrites causal window!
@@ -688,6 +756,14 @@ void HyV4FlashSequenceState::allocate(const HyV4FlashConfig& cfg, int tp, int ma
 
     for (int r = 0; r < tp_size; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
+        ROQ_HIP_CHECK(hipMalloc(&ranks[r].d_dfly_target_hidden, static_cast<size_t>(hidden_size) * sizeof(float)));
+        ROQ_HIP_CHECK(hipMemset(ranks[r].d_dfly_target_hidden, 0, static_cast<size_t>(hidden_size) * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&ranks[r].d_dfly_state_topk_all, static_cast<size_t>(dfly_num_producers) * dfly_target_topk * sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMemset(ranks[r].d_dfly_state_topk_all, 0xFF, static_cast<size_t>(dfly_num_producers) * dfly_target_topk * sizeof(int32_t)));
+        for (int i = 0; i < 5; ++i) {
+            ranks[r].d_dfly_state_topk[i] = (i < dfly_num_producers)
+                ? (ranks[r].d_dfly_state_topk_all + static_cast<size_t>(i) * dfly_target_topk) : nullptr;
+        }
         ranks[r].swa_kv.resize(num_swa);
         for (int s = 0; s < num_swa; ++s) {
             alloc_latent_kv(ranks[r].swa_kv[s], true, use_fp8, swa_ring_cap, kv_lora_rank, rope_dim, r);
@@ -700,11 +776,15 @@ void HyV4FlashSequenceState::allocate(const HyV4FlashConfig& cfg, int tp, int ma
             ix.capacity_groups = ix_cap;
             ix.head_dim = index_head_dim;
             ix.group_size = index_kpool;
-            ROQ_HIP_CHECK(hipMalloc(&ix.d_k_groups,  static_cast<size_t>(ix_cap) * index_head_dim * 2));
-            ROQ_HIP_CHECK(hipMalloc(&ix.d_tail_keys, static_cast<size_t>(4) * index_head_dim * sizeof(float)));
-            ROQ_HIP_CHECK(hipMalloc(&ix.d_tail_pos3, 3 * sizeof(int32_t)));
-            ROQ_HIP_CHECK(hipMemset(ix.d_tail_keys, 0, static_cast<size_t>(4) * index_head_dim * sizeof(float)));
-            ROQ_HIP_CHECK(hipMemset(ix.d_tail_pos3, 0, 3 * sizeof(int32_t)));
+            ROQ_HIP_CHECK(hipMalloc(&ix.d_k_groups,    static_cast<size_t>(ix_cap) * index_head_dim * 2));
+            ROQ_HIP_CHECK(hipMalloc(&ix.d_tail_keys,   static_cast<size_t>(4) * index_head_dim * sizeof(float)));
+            ROQ_HIP_CHECK(hipMalloc(&ix.d_tail_pos3,   3 * sizeof(int32_t)));
+            ROQ_HIP_CHECK(hipMalloc(&ix.d_recent_keys, static_cast<size_t>(16) * index_head_dim * sizeof(float)));
+            ROQ_HIP_CHECK(hipMalloc(&ix.d_recent_pos3, static_cast<size_t>(16) * 3 * sizeof(int32_t)));
+            ROQ_HIP_CHECK(hipMemset(ix.d_tail_keys,   0, static_cast<size_t>(4) * index_head_dim * sizeof(float)));
+            ROQ_HIP_CHECK(hipMemset(ix.d_tail_pos3,   0, 3 * sizeof(int32_t)));
+            ROQ_HIP_CHECK(hipMemset(ix.d_recent_keys, 0, static_cast<size_t>(16) * index_head_dim * sizeof(float)));
+            ROQ_HIP_CHECK(hipMemset(ix.d_recent_pos3, 0, static_cast<size_t>(16) * 3 * sizeof(int32_t)));
         }
     }
 }
@@ -713,6 +793,7 @@ void HyV4FlashSequenceState::reset_state() {
     cur_pos = 0;
     rope_delta = 0;
     tok_history.clear();
+    dfly_state_valid = false;
     for (int r = 0; r < tp_size; ++r) {
         (void)hipSetDevice(r);
         for (auto& ix : ranks[r].ix_k) {
@@ -772,16 +853,22 @@ void HyV4FlashSequenceState::free_all() {
         for (auto& kv : ranks[r].swa_kv) free_latent_kv(kv, r);
         for (auto& kv : ranks[r].dsa_kv) free_latent_kv(kv, r);
         for (auto& ix : ranks[r].ix_k) {
-            if (ix.d_k_groups)  { (void)hipFree(ix.d_k_groups);  ix.d_k_groups = nullptr; }
-            if (ix.d_tail_keys) { (void)hipFree(ix.d_tail_keys); ix.d_tail_keys = nullptr; }
-            if (ix.d_tail_pos3) { (void)hipFree(ix.d_tail_pos3); ix.d_tail_pos3 = nullptr; }
+            if (ix.d_k_groups)    { (void)hipFree(ix.d_k_groups);    ix.d_k_groups    = nullptr; }
+            if (ix.d_tail_keys)   { (void)hipFree(ix.d_tail_keys);   ix.d_tail_keys   = nullptr; }
+            if (ix.d_tail_pos3)   { (void)hipFree(ix.d_tail_pos3);   ix.d_tail_pos3   = nullptr; }
+            if (ix.d_recent_keys) { (void)hipFree(ix.d_recent_keys); ix.d_recent_keys = nullptr; }
+            if (ix.d_recent_pos3) { (void)hipFree(ix.d_recent_pos3); ix.d_recent_pos3 = nullptr; }
         }
         ranks[r].swa_kv.clear();
         ranks[r].dsa_kv.clear();
         ranks[r].ix_k.clear();
+        if (ranks[r].d_dfly_target_hidden)  { (void)hipFree(ranks[r].d_dfly_target_hidden);  ranks[r].d_dfly_target_hidden  = nullptr; }
+        if (ranks[r].d_dfly_state_topk_all) { (void)hipFree(ranks[r].d_dfly_state_topk_all); ranks[r].d_dfly_state_topk_all = nullptr; }
+        for (int i = 0; i < 5; ++i) ranks[r].d_dfly_state_topk[i] = nullptr;
     }
     cur_pos = 0;
     kv_capacity = 0;
+    dfly_state_valid = false;
     tok_history.clear();
 }
 
@@ -1133,7 +1220,357 @@ void HyV4FlashEngine::free_all() {
     engram_tables_.clear();
     roq_reader_.reset();
     st_ref_.reset();
+    has_mtp_ = false;
     loaded_ = false;
+}
+
+bool HyV4FlashEngine::load_dfly_from_roq() {
+    if (!roq_reader_ || !cfg_.dfly_enabled) return false;
+    if (!roq_reader_->find_tensor("model.dfly_layers.final_norm.weight") ||
+        !roq_reader_->find_tensor("model.dfly_layers.0.self_attn.q_a_proj.weight")) {
+        return false;
+    }
+    const int n_dfly = cfg_.dfly_num_hidden_layers;
+    auto load_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& df = rs.dfly;
+        df.free_on(r);
+        size_t before_vram = rs.vram_bytes;
+
+        df.layers.resize(n_dfly);
+        const int n_heads = cfg_.num_attention_heads; // 32
+        const int loc_h   = n_heads / tp_size_;       // 16
+        const int h_start = r * loc_h;
+        const int i_loc   = cfg_.dfly_intermediate_size / tp_size_; // 4608
+        const int i_start = r * i_loc;
+
+        for (int i = 0; i < n_dfly; ++i) {
+            auto& dl = df.layers[i];
+            dl.layer_id        = i;
+            int tl             = (i < static_cast<int>(cfg_.dfly_target_kv_layers.size()))
+                                     ? cfg_.dfly_target_kv_layers[i] : (25 + 4 * i);
+            dl.target_dsa_slot = cfg_.dsa_slot(tl);
+            dl.local_heads     = loc_h;
+            std::string lp     = "model.dfly_layers." + std::to_string(i) + ".";
+
+            dl.d_input_norm = load_roq_f32(*roq_reader_, lp + "input_layernorm.weight", r, rs.vram_bytes);
+            if (roq_reader_->find_tensor(lp + "self_attn.post_proj_norm.weight")) {
+                dl.d_post_attn_norm = load_roq_f32(*roq_reader_, lp + "self_attn.post_proj_norm.weight", r, rs.vram_bytes);
+            }
+            dl.d_q_a_norm  = load_roq_f32(*roq_reader_, lp + "self_attn.q_a_layernorm.weight", r, rs.vram_bytes);
+            dl.d_kv_a_norm = load_roq_f32(*roq_reader_, lp + "self_attn.kv_a_layernorm.weight", r, rs.vram_bytes);
+            dl.d_sinks     = load_roq_f32_slice(*roq_reader_, lp + "self_attn.learnable_sink_param",
+                                                h_start, loc_h, r, rs.vram_bytes);
+
+            dl.q_a_proj  = load_roq_matrix_full(*roq_reader_, lp + "self_attn.q_a_proj.weight", r, rs.vram_bytes);
+            dl.q_b_proj  = load_roq_matrix_row_slice(*roq_reader_, lp + "self_attn.q_b_proj.weight",
+                                                     h_start * cfg_.qk_head_dim(), loc_h * cfg_.qk_head_dim(), r, rs.vram_bytes);
+            dl.kv_a_proj = load_roq_matrix_full(*roq_reader_, lp + "self_attn.kv_a_proj_with_mqa.weight", r, rs.vram_bytes);
+            load_roq_kv_b_head_slice(*roq_reader_, lp + "self_attn.kv_b_proj.uk_t",
+                                     h_start, loc_h, cfg_.kv_lora_rank, cfg_.qk_nope_head_dim,
+                                     r, rs.vram_bytes, dl.d_w_uk_t, dl.kv_b_codec);
+            load_roq_kv_b_head_slice(*roq_reader_, lp + "self_attn.kv_b_proj.uv",
+                                     h_start, loc_h, cfg_.v_head_dim, cfg_.kv_lora_rank,
+                                     r, rs.vram_bytes, dl.d_w_uv, dl.kv_b_codec);
+            dl.gate_proj = load_roq_matrix_row_slice(*roq_reader_, lp + "self_attn.linear_gate.weight",
+                                                     h_start * cfg_.v_head_dim, loc_h * cfg_.v_head_dim, r, rs.vram_bytes);
+            dl.o_proj    = load_roq_matrix_col_slice(*roq_reader_, lp + "self_attn.o_proj.weight",
+                                                     h_start * cfg_.v_head_dim, loc_h * cfg_.v_head_dim, r, rs.vram_bytes);
+
+            dl.d_post_attn_ln = load_roq_f32(*roq_reader_, lp + "post_attention_layernorm.weight", r, rs.vram_bytes);
+            dl.mlp_gate       = load_roq_matrix_row_slice(*roq_reader_, lp + "mlp.gate_proj.weight", i_start, i_loc, r, rs.vram_bytes);
+            dl.mlp_up         = load_roq_matrix_row_slice(*roq_reader_, lp + "mlp.up_proj.weight",   i_start, i_loc, r, rs.vram_bytes);
+            dl.mlp_down       = load_roq_matrix_col_slice(*roq_reader_, lp + "mlp.down_proj.weight", i_start, i_loc, r, rs.vram_bytes);
+        }
+
+        df.d_final_norm = load_roq_f32(*roq_reader_, "model.dfly_layers.final_norm.weight", r, rs.vram_bytes);
+        df.d_enorm      = load_roq_f32(*roq_reader_, "model.dfly_layers.mtp_fusion.enorm.weight", r, rs.vram_bytes);
+        df.d_hnorm      = load_roq_f32(*roq_reader_, "model.dfly_layers.mtp_fusion.hnorm.weight", r, rs.vram_bytes);
+        df.eh_proj      = load_roq_matrix_full(*roq_reader_, "model.dfly_layers.mtp_fusion.eh_proj.weight", r, rs.vram_bytes);
+        df.d_gate       = load_roq_f32(*roq_reader_, "model.dfly_layers.mtp_fusion.gate", r, rs.vram_bytes);
+        if (roq_reader_->find_tensor("model.dfly_layers.mtp_fusion.gate1")) {
+            df.d_gate1 = load_roq_f32(*roq_reader_, "model.dfly_layers.mtp_fusion.gate1", r, rs.vram_bytes);
+        }
+        if (roq_reader_->find_tensor("model.dfly_layers.mtp_fusion.gate2")) {
+            df.d_gate2 = load_roq_f32(*roq_reader_, "model.dfly_layers.mtp_fusion.gate2", r, rs.vram_bytes);
+        }
+
+        if (roq_reader_->find_tensor("model.dfly_layers.logit_correction.out_proj.weight")) {
+            df.has_lc = true;
+            const int lc_i_loc = cfg_.dfly_logit_correction_intermediate_size / tp_size_;
+            const int lc_i_st  = r * lc_i_loc;
+            df.d_lc_hidden_norm = load_roq_f32(*roq_reader_, "model.dfly_layers.logit_correction.hidden_norm.weight", r, rs.vram_bytes);
+            df.d_lc_embed_norm  = load_roq_f32(*roq_reader_, "model.dfly_layers.logit_correction.embed_norm.weight",  r, rs.vram_bytes);
+            df.lc_gate          = load_roq_matrix_row_slice(*roq_reader_, "model.dfly_layers.logit_correction.gate_proj.weight", lc_i_st, lc_i_loc, r, rs.vram_bytes);
+            df.lc_up            = load_roq_matrix_row_slice(*roq_reader_, "model.dfly_layers.logit_correction.up_proj.weight",   lc_i_st, lc_i_loc, r, rs.vram_bytes);
+            df.lc_down          = load_roq_matrix_col_slice(*roq_reader_, "model.dfly_layers.logit_correction.down_proj.weight", lc_i_st, lc_i_loc, r, rs.vram_bytes);
+            df.lc_out_proj      = load_roq_matrix_row_slice(*roq_reader_, "model.dfly_layers.logit_correction.out_proj.weight",
+                                                            rs.vocab_start, rs.vocab_count, r, rs.vram_bytes);
+            const auto* ss_e = roq_reader_->find_tensor("model.dfly_layers.logit_correction.slot_scale");
+            if (ss_e) {
+                size_t n_ss = ss_e->shape[0];
+                df.h_slot_scale.resize(n_ss);
+                const void* p = roq_reader_->tensor_ptr(*ss_e);
+                if (static_cast<Codec>(ss_e->codec) == Codec::FP32) {
+                    std::memcpy(df.h_slot_scale.data(), p, n_ss * sizeof(float));
+                } else {
+                    const uint16_t* b = static_cast<const uint16_t*>(p);
+                    for (size_t k = 0; k < n_ss; ++k) df.h_slot_scale[k] = h_bf16_to_f32(b[k]);
+                }
+            } else {
+                df.h_slot_scale.assign(cfg_.dfly_num_spec_tokens(), 1.0f);
+            }
+        }
+        if (roq_reader_->find_tensor("model.dfly_layers.confidence_head.proj.weight")) {
+            df.d_conf_w = load_roq_f32(*roq_reader_, "model.dfly_layers.confidence_head.proj.weight", r, rs.vram_bytes);
+            df.d_conf_b = load_roq_f32(*roq_reader_, "model.dfly_layers.confidence_head.proj.bias",   r, rs.vram_bytes);
+        }
+        df.loaded = true;
+        (void)before_vram;
+    };
+
+    if (tp_size_ == 2) {
+        std::thread t0(load_rank, 0);
+        std::thread t1(load_rank, 1);
+        t0.join();
+        t1.join();
+    } else {
+        load_rank(0);
+    }
+    has_mtp_ = true;
+    printf("[Hy4DFly] Loaded %dL DFly2.1 speculative draft model from .roq (block=%d, k=%d, LC=%s)\n",
+           n_dfly, cfg_.dfly_block_size, cfg_.dfly_num_spec_tokens(),
+           ranks_[0].dfly.has_lc ? "ON" : "OFF");
+    fflush(stdout);
+    return true;
+}
+
+bool HyV4FlashEngine::load_dfly_from_safetensors(const SafeTensorsDir& st, bool quantize_ft) {
+    if (!cfg_.dfly_enabled) return false;
+    if (!st.has_tensor("model.dfly_layers.final_norm.weight") ||
+        !st.has_tensor("model.dfly_layers.0.self_attn.q_a_proj.weight")) {
+        return false;
+    }
+    const int n_dfly = cfg_.dfly_num_hidden_layers;
+    size_t dfly_vram_r[2] = {0, 0};
+
+    // Quantize sliced SafeTensors matrix to lossless ROQ-PLAIN8 (0.1s 1-pass GPU encode, 2x smaller than BF16,
+    // aligned FWHT seeds + native gfx1201 INT8 WMMA!)
+    auto load_dfly_mat = [&](const std::string& name, int r, size_t& vram,
+                             uint32_t seed, int row_start = 0, int row_count = -1,
+                             int col_start = 0, int col_count = -1) -> DeviceMatrix {
+        if (!quantize_ft) {
+            return load_st_bf16_mat(st, name, r, vram, row_start, row_count, col_start, col_count);
+        }
+        const auto& ti = st.info(name);
+        int rows = static_cast<int>(ti.shape[0]);
+        int cols = static_cast<int>(ti.shape[1]);
+        if (row_count < 0) row_count = rows - row_start;
+        if (col_count < 0) col_count = cols - col_start;
+        if ((row_count & 15) != 0 || (col_count & 15) != 0) {
+            return load_st_bf16_mat(st, name, r, vram, row_start, row_count, col_start, col_count);
+        }
+        auto bf = st.read_as_bf16(name);
+        std::vector<float> fp(static_cast<size_t>(row_count) * col_count);
+        for (int rr = 0; rr < row_count; ++rr) {
+            const uint16_t* sp = bf.data() + static_cast<size_t>(row_start + rr) * cols + col_start;
+            float* dp = fp.data() + static_cast<size_t>(rr) * col_count;
+            for (int cc = 0; cc < col_count; ++cc) dp[cc] = h_bf16_to_f32(sp[cc]);
+        }
+        uint32_t in_seed  = ((col_count & 127) == 0) ? seed : 0u;
+        uint32_t out_seed = (in_seed != 0u && (row_count & 127) == 0) ? ft_out_seed(in_seed) : 0u;
+        auto pay = quantize_matrix_ft_gpu(fp.data(), row_count, col_count, Codec::ROQ_PLAIN8, in_seed, out_seed, r);
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        DeviceMatrix m;
+        m.rows = row_count;
+        m.cols = col_count;
+        m.codec = Codec::ROQ_PLAIN8;
+        m.hadamard_seed = in_seed;
+        m.out_fwht_seed = out_seed;
+        m.bytes = pay.size();
+        ROQ_HIP_CHECK(hipMalloc(&m.d_ptr, m.bytes));
+        ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, pay.data(), m.bytes, hipMemcpyHostToDevice));
+        vram += m.bytes;
+        return m;
+    };
+
+    // Split kv_b_proj into per-32 FP8M W_UK_T & W_UV (2x less bandwidth than BF16!)
+    auto load_dfly_kv_b = [&](const std::string& name, int h_start, int local_h, int r, size_t& vram,
+                              void*& d_uk_t, void*& d_uv, Codec& out_codec) {
+        if (!quantize_ft) {
+            load_st_kv_b_absorbed(st, name, h_start, local_h, cfg_.qk_nope_head_dim, cfg_.v_head_dim,
+                                  cfg_.kv_lora_rank, r, vram, d_uk_t, d_uv, out_codec);
+            return;
+        }
+        auto bf = st.read_as_bf16(name);
+        const int nd = cfg_.qk_nope_head_dim, vd = cfg_.v_head_dim, kr = cfg_.kv_lora_rank;
+        const int head_rows = nd + vd;
+        auto pack_fp8 = [&](const std::vector<float>& src, int R_h, int C_h) -> void* {
+            int k_blks = C_h / 32;
+            size_t n_rows = static_cast<size_t>(local_h) * R_h;
+            size_t fp8_b = n_rows * C_h;
+            size_t sc_b  = n_rows * k_blks;
+            std::vector<uint8_t> packed(fp8_b + sc_b);
+            uint8_t* dst_fp8 = packed.data();
+            uint8_t* dst_sc  = packed.data() + fp8_b;
+            for (size_t row = 0; row < n_rows; ++row) {
+                const float* rp = src.data() + row * C_h;
+                uint8_t* op = dst_fp8 + row * C_h;
+                uint8_t* sp = dst_sc  + row * k_blks;
+                for (int kb = 0; kb < k_blks; ++kb) {
+                    float amax = 448.0f * 1.17549435e-38f;
+                    for (int k = 0; k < 32; ++k) {
+                        float av = std::fabs(rp[kb * 32 + k]);
+                        if (av > amax) amax = av;
+                    }
+                    uint8_t su = h_f32_to_ue8m0_ceil(amax * (1.0f / 448.0f));
+                    float sc = h_ue8m0_to_f32(su);
+                    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                    sp[kb] = su;
+                    for (int k = 0; k < 32; ++k) op[kb * 32 + k] = h_f32_to_fp8_e4m3(rp[kb * 32 + k] * inv_sc);
+                }
+            }
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            void* d_p = nullptr;
+            ROQ_HIP_CHECK(hipMalloc(&d_p, packed.size()));
+            ROQ_HIP_CHECK(hipMemcpy(d_p, packed.data(), packed.size(), hipMemcpyHostToDevice));
+            vram += packed.size();
+            return d_p;
+        };
+        std::vector<float> uk_t(static_cast<size_t>(local_h) * kr * nd);
+        std::vector<float> uv(static_cast<size_t>(local_h) * vd * kr);
+        for (int hl = 0; hl < local_h; ++hl) {
+            const uint16_t* hb = bf.data() + static_cast<size_t>(h_start + hl) * head_rows * kr;
+            float* duk = uk_t.data() + static_cast<size_t>(hl) * kr * nd;
+            for (int d = 0; d < nd; ++d)
+                for (int rr = 0; rr < kr; ++rr)
+                    duk[static_cast<size_t>(rr) * nd + d] = h_bf16_to_f32(hb[static_cast<size_t>(d) * kr + rr]);
+            float* duv = uv.data() + static_cast<size_t>(hl) * vd * kr;
+            const uint16_t* suv = hb + static_cast<size_t>(nd) * kr;
+            for (size_t i = 0; i < static_cast<size_t>(vd) * kr; ++i) duv[i] = h_bf16_to_f32(suv[i]);
+        }
+        d_uk_t = pack_fp8(uk_t, kr, nd);
+        d_uv   = pack_fp8(uv,   vd, kr);
+        out_codec = Codec::ROQ_FP8M;
+    };
+
+    auto load_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& df = rs.dfly;
+        df.free_on(r);
+        size_t before = rs.vram_bytes;
+
+        df.layers.resize(n_dfly);
+        const int n_heads = cfg_.num_attention_heads; // 32
+        const int loc_h   = n_heads / tp_size_;       // 16
+        const int h_start = r * loc_h;
+        const int i_loc   = cfg_.dfly_intermediate_size / tp_size_; // 4608
+        const int i_start = r * i_loc;
+
+        for (int i = 0; i < n_dfly; ++i) {
+            auto& dl = df.layers[i];
+            dl.layer_id        = i;
+            int tl             = (i < static_cast<int>(cfg_.dfly_target_kv_layers.size()))
+                                     ? cfg_.dfly_target_kv_layers[i] : (25 + 4 * i);
+            dl.target_dsa_slot = cfg_.dsa_slot(tl);
+            dl.local_heads     = loc_h;
+            std::string lp     = "model.dfly_layers." + std::to_string(i) + ".";
+            uint32_t dseed     = 0xDF170000u + static_cast<uint32_t>(i) * 131u;
+
+            dl.d_input_norm = upload_f32_vec(st.read_as_fp32(lp + "input_layernorm.weight"), r, rs.vram_bytes);
+            if (st.has_tensor(lp + "self_attn.post_proj_norm.weight")) {
+                dl.d_post_attn_norm = upload_f32_vec(st.read_as_fp32(lp + "self_attn.post_proj_norm.weight"), r, rs.vram_bytes);
+            }
+            dl.d_q_a_norm  = upload_f32_vec(st.read_as_fp32(lp + "self_attn.q_a_layernorm.weight"), r, rs.vram_bytes);
+            dl.d_kv_a_norm = upload_f32_vec(st.read_as_fp32(lp + "self_attn.kv_a_layernorm.weight"), r, rs.vram_bytes);
+            {
+                auto sk = st.read_as_fp32(lp + "self_attn.learnable_sink_param");
+                std::vector<float> sub(sk.begin() + h_start, sk.begin() + h_start + loc_h);
+                dl.d_sinks = upload_f32_vec(sub, r, rs.vram_bytes);
+            }
+
+            // Aligned seed (dseed + 10) across q_a, kv_a, linear_gate for cross-projection FWHT+INT8 reuse!
+            dl.q_a_proj  = load_dfly_mat(lp + "self_attn.q_a_proj.weight", r, rs.vram_bytes, dseed + 10);
+            dl.q_b_proj  = load_dfly_mat(lp + "self_attn.q_b_proj.weight", r, rs.vram_bytes, dseed + 11,
+                                         h_start * cfg_.qk_head_dim(), loc_h * cfg_.qk_head_dim());
+            dl.kv_a_proj = load_dfly_mat(lp + "self_attn.kv_a_proj_with_mqa.weight", r, rs.vram_bytes, dseed + 10);
+            load_dfly_kv_b(lp + "self_attn.kv_b_proj.weight", h_start, loc_h, r, rs.vram_bytes,
+                           dl.d_w_uk_t, dl.d_w_uv, dl.kv_b_codec);
+            dl.gate_proj = load_dfly_mat(lp + "self_attn.linear_gate.weight", r, rs.vram_bytes, dseed + 10,
+                                         h_start * cfg_.v_head_dim, loc_h * cfg_.v_head_dim);
+            dl.o_proj    = load_dfly_mat(lp + "self_attn.o_proj.weight", r, rs.vram_bytes, dseed + 14,
+                                         0, -1, h_start * cfg_.v_head_dim, loc_h * cfg_.v_head_dim);
+
+            dl.d_post_attn_ln = upload_f32_vec(st.read_as_fp32(lp + "post_attention_layernorm.weight"), r, rs.vram_bytes);
+            dl.mlp_gate       = load_dfly_mat(lp + "mlp.gate_proj.weight", r, rs.vram_bytes, dseed + 20, i_start, i_loc);
+            dl.mlp_up         = load_dfly_mat(lp + "mlp.up_proj.weight",   r, rs.vram_bytes, dseed + 20, i_start, i_loc);
+            dl.mlp_down       = load_dfly_mat(lp + "mlp.down_proj.weight", r, rs.vram_bytes, dseed + 22, 0, -1, i_start, i_loc);
+        }
+
+        df.d_final_norm = upload_f32_vec(st.read_as_fp32("model.dfly_layers.final_norm.weight"), r, rs.vram_bytes);
+        df.d_enorm      = upload_f32_vec(st.read_as_fp32("model.dfly_layers.mtp_fusion.enorm.weight"), r, rs.vram_bytes);
+        df.d_hnorm      = upload_f32_vec(st.read_as_fp32("model.dfly_layers.mtp_fusion.hnorm.weight"), r, rs.vram_bytes);
+        df.eh_proj      = load_dfly_mat("model.dfly_layers.mtp_fusion.eh_proj.weight", r, rs.vram_bytes, 0xDF17F001u);
+        df.d_gate       = upload_f32_vec(st.read_as_fp32("model.dfly_layers.mtp_fusion.gate"), r, rs.vram_bytes);
+        if (st.has_tensor("model.dfly_layers.mtp_fusion.gate1")) {
+            df.d_gate1 = upload_f32_vec(st.read_as_fp32("model.dfly_layers.mtp_fusion.gate1"), r, rs.vram_bytes);
+        }
+        if (st.has_tensor("model.dfly_layers.mtp_fusion.gate2")) {
+            df.d_gate2 = upload_f32_vec(st.read_as_fp32("model.dfly_layers.mtp_fusion.gate2"), r, rs.vram_bytes);
+        }
+
+        if (st.has_tensor("model.dfly_layers.logit_correction.out_proj.weight")) {
+            df.has_lc = true;
+            const int lc_i_loc = cfg_.dfly_logit_correction_intermediate_size / tp_size_;
+            const int lc_i_st  = r * lc_i_loc;
+            df.d_lc_hidden_norm = upload_f32_vec(st.read_as_fp32("model.dfly_layers.logit_correction.hidden_norm.weight"), r, rs.vram_bytes);
+            df.d_lc_embed_norm  = upload_f32_vec(st.read_as_fp32("model.dfly_layers.logit_correction.embed_norm.weight"),  r, rs.vram_bytes);
+            df.lc_gate          = load_dfly_mat("model.dfly_layers.logit_correction.gate_proj.weight", r, rs.vram_bytes, 0xDF17C010u, lc_i_st, lc_i_loc);
+            df.lc_up            = load_dfly_mat("model.dfly_layers.logit_correction.up_proj.weight",   r, rs.vram_bytes, 0xDF17C010u, lc_i_st, lc_i_loc);
+            df.lc_down          = load_st_bf16_mat(st, "model.dfly_layers.logit_correction.down_proj.weight", r, rs.vram_bytes, 0, -1, lc_i_st, lc_i_loc);
+            df.lc_out_proj      = load_st_bf16_mat(st, "model.dfly_layers.logit_correction.out_proj.weight",  r, rs.vram_bytes, rs.vocab_start, rs.vocab_count);
+            if (st.has_tensor("model.dfly_layers.logit_correction.slot_scale")) {
+                df.h_slot_scale = st.read_as_fp32("model.dfly_layers.logit_correction.slot_scale");
+            } else {
+                df.h_slot_scale.assign(cfg_.dfly_num_spec_tokens(), 1.0f);
+            }
+        }
+        if (st.has_tensor("model.dfly_layers.confidence_head.proj.weight")) {
+            df.d_conf_w = upload_f32_vec(st.read_as_fp32("model.dfly_layers.confidence_head.proj.weight"), r, rs.vram_bytes);
+            df.d_conf_b = upload_f32_vec(st.read_as_fp32("model.dfly_layers.confidence_head.proj.bias"),   r, rs.vram_bytes);
+        }
+        df.loaded = true;
+        dfly_vram_r[r] = rs.vram_bytes - before;
+    };
+
+    if (tp_size_ == 2) {
+        std::thread t0(load_rank, 0);
+        std::thread t1(load_rank, 1);
+        t0.join();
+        t1.join();
+    } else {
+        load_rank(0);
+    }
+    has_mtp_ = true;
+    printf("[Hy4DFly] Attached %dL %s DFly2.1 speculative draft model (block=%d, k=%d, LC=%s, VRAM=+%.2f GB)\n",
+           n_dfly, quantize_ft ? "ROQ-PLAIN8" : "BF16",
+           cfg_.dfly_block_size, cfg_.dfly_num_spec_tokens(),
+           ranks_[0].dfly.has_lc ? "ON" : "OFF",
+           static_cast<double>(dfly_vram_r[0] + dfly_vram_r[1]) / 1e9);
+    fflush(stdout);
+    return true;
+}
+
+bool HyV4FlashEngine::attach_mtp_from_dir(const std::string& model_dir) {
+    if (has_mtp_) return true;
+    try {
+        SafeTensorsDir st(model_dir);
+        return load_dfly_from_safetensors(st, /*quantize_ft=*/true);
+    } catch (...) {
+        return false;
+    }
 }
 
 bool HyV4FlashEngine::attach_vision_from_dir(const std::string& model_dir) {
@@ -1365,7 +1802,31 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
                 int sh_loc = (cfg_.moe_intermediate_size * cfg_.n_shared_experts) / tp_size_;
                 int sh_st  = r * sh_loc;
                 L.d_post_mlp_norm  = load_roq_f32(*roq_reader_, lp + "mlp.combine_output_norm.weight", r, rs.vram_bytes);
-                L.router_gate      = load_roq_matrix_full(*roq_reader_, lp + "mlp.gate.weight", r, rs.vram_bytes);
+                // Native Hy4.1-flash router weights are BF16 in SafeTensors! Store as BF16 in VRAM
+                // (2x less decode bandwidth + enables native gfx1201 BF16 WMMA router prefill!).
+                {
+                    const auto* rg_e = roq_reader_->find_tensor(lp + "mlp.gate.weight");
+                    if (!rg_e) throw std::runtime_error("Hy4.1 missing router gate in .roq");
+                    int rg_rows = static_cast<int>(rg_e->shape[0]);
+                    int rg_cols = static_cast<int>(rg_e->shape[1]);
+                    Codec rg_c  = static_cast<Codec>(rg_e->codec);
+                    if (rg_c == Codec::FP32) {
+                        const float* fp = static_cast<const float*>(roq_reader_->tensor_ptr(*rg_e));
+                        size_t n_el = static_cast<size_t>(rg_rows) * rg_cols;
+                        std::vector<uint16_t> bf(n_el);
+                        for (size_t i = 0; i < n_el; ++i) bf[i] = h_f32_to_bf16(fp[i]);
+                        ROQ_HIP_CHECK(hipSetDevice(r));
+                        L.router_gate.rows  = rg_rows;
+                        L.router_gate.cols  = rg_cols;
+                        L.router_gate.codec = Codec::BF16;
+                        L.router_gate.bytes = n_el * 2;
+                        ROQ_HIP_CHECK(hipMalloc(&L.router_gate.d_ptr, L.router_gate.bytes));
+                        ROQ_HIP_CHECK(hipMemcpy(L.router_gate.d_ptr, bf.data(), L.router_gate.bytes, hipMemcpyHostToDevice));
+                        rs.vram_bytes += L.router_gate.bytes;
+                    } else {
+                        L.router_gate = load_roq_matrix_full(*roq_reader_, lp + "mlp.gate.weight", r, rs.vram_bytes);
+                    }
+                }
                 L.d_router_bias    = load_roq_f32(*roq_reader_, lp + "mlp.gate.e_score_correction_bias", r, rs.vram_bytes);
                 L.pre_expert_proj  = load_roq_matrix_full(*roq_reader_, lp + "mlp.routed_expert_down_proj.weight", r, rs.vram_bytes);
                 L.post_expert_proj = load_roq_matrix_full(*roq_reader_, lp + "mlp.routed_expert_up_proj.weight", r, rs.vram_bytes);
@@ -1419,13 +1880,15 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
         load_rank(0);
     }
 
-    // 3. Load embedded 27L ViT if present in .roq
+    // 3. Load embedded 27L ViT and DFly2.1 speculative draft model if present in .roq
     vision_.load_from_roq(*roq_reader_, cfg_, 0);
+    load_dfly_from_roq();
     loaded_ = true;
 
-    printf("[Hy4.1] Loaded ROQ checkpoint (TP=%d, VRAM=%.2f GB, GTT=%.2f GB, Vision=%s)\n",
+    printf("[Hy4.1] Loaded ROQ checkpoint (TP=%d, VRAM=%.2f GB, GTT=%.2f GB, DFly2.1=%s, Vision=%s)\n",
            tp_size_, vram_used_gb(),
            (ranks_[0].gtt_bytes + (tp_size_ == 2 ? ranks_[1].gtt_bytes : 0)) / 1e9,
+           has_mtp_ ? "ON" : "OFF",
            vision_.is_loaded() ? "ON" : "OFF");
     fflush(stdout);
 }
@@ -1647,9 +2110,11 @@ void HyV4FlashEngine::load_bf16_reference(const std::string& model_dir, int tp_s
     }
 
     vision_.load_from_safetensors(*st_ref_, cfg_, 0, false);
+    load_dfly_from_safetensors(*st_ref_, /*quantize_ft=*/false);
     loaded_ = true;
-    printf("[Hy4.1] Loaded BF16 SafeTensors reference (TP=%d, VRAM=%.2f GB, Active-Expert Host-Staged, Engram=%zu mmap, Vision=%s)\n",
-           tp_size_, vram_used_gb(), engram_tables_.size(), vision_.is_loaded() ? "ON" : "OFF");
+    printf("[Hy4.1] Loaded BF16 SafeTensors reference (TP=%d, VRAM=%.2f GB, Active-Expert Host-Staged, Engram=%zu mmap, DFly2.1=%s, Vision=%s)\n",
+           tp_size_, vram_used_gb(), engram_tables_.size(),
+           has_mtp_ ? "ON" : "OFF", vision_.is_loaded() ? "ON" : "OFF");
     fflush(stdout);
 }
 
@@ -1669,7 +2134,7 @@ ModelMetadata HyV4FlashEngine::metadata() const {
     m.experts_per_tok = cfg_.num_experts_per_tok;
     m.eos_token_id = cfg_.eos_token_id;
     m.im_end_token_id = cfg_.eos_token_id;
-    m.has_mtp = false;
+    m.has_mtp = has_mtp_;
     m.has_vision = vision_.is_loaded();
     return m;
 }

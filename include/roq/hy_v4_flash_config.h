@@ -99,6 +99,26 @@ struct HyV4FlashConfig {
     int32_t video_end_token_id = 120123;
     int32_t video_token_id = 120124;
 
+    // DFly2.1 Native Block-Parallel Speculative Draft Model (`model.dfly_layers.*`)
+    bool  dfly_enabled = true;
+    int   dfly_num_hidden_layers = 5;
+    int   dfly_block_size = 8;                // 1 anchor + 7 speculative tokens
+    int32_t dfly_mask_token_id = 120009;
+    int   dfly_intermediate_size = 9216;
+    float dfly_rms_norm_eps = 1e-5f;
+    bool  dfly_attn_post_proj_norm = true;
+    bool  dfly_sample_from_anchor = true;     // query_width = 7, verify_width = 8
+    bool  dfly_use_fuse012 = true;            // mtp_fusion = "fuse012"
+    bool  dfly_enable_logit_correction = true;
+    int   dfly_logit_correction_rank = 128;
+    int   dfly_logit_correction_intermediate_size = 3072;
+    int   dfly_logit_correction_num_slots = 7;
+    bool  dfly_enable_confidence_head = true;
+    bool  dfly_confidence_head_with_lc = true;
+    int   dfly_target_index_topk = 2048;
+    std::vector<int> dfly_target_kv_layers = {25, 29, 33, 37, 41};
+    std::vector<int> dfly_target_index_layers = {25, 29, 33, 37, 41};
+
     // Helpers
     int qk_head_dim() const { return qk_nope_head_dim + qk_rope_head_dim; } // 256
     int layer_num_heads(int l) const {
@@ -121,6 +141,15 @@ struct HyV4FlashConfig {
     int engram_head_dim() const { return engram_n_embed_per_ngram / engram_n_head_per_ngram; }     // 96
     int engram_total_dim() const { return (engram_max_ngram_size - 1) * engram_n_embed_per_ngram; }// 1536
     int64_t engram_total_rows(int slot) const;
+    int dfly_num_spec_tokens() const { return std::max(0, dfly_block_size - 1); }
+    int dfly_query_width() const { return dfly_sample_from_anchor ? dfly_num_spec_tokens() : dfly_block_size; }
+    int dfly_draft_topk_stride() const { return ((dfly_target_index_topk + dfly_block_size + 63) / 64) * 64; } // 2112
+    int dfly_producer_slot(int layer_idx) const {
+        for (size_t i = 0; i < dfly_target_index_layers.size(); ++i) {
+            if (dfly_target_index_layers[i] == layer_idx) return static_cast<int>(i);
+        }
+        return -1;
+    }
 
     static HyV4FlashConfig defaults_hy41_flash();
     static HyV4FlashConfig from_config_json(const std::string& path);

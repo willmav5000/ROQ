@@ -410,6 +410,56 @@ HyV4FlashConfig HyV4FlashConfig::from_json_string(const std::string& json_str) {
         c.vit_rms_eps            = gf(vc, "rms_norm_eps", c.vit_rms_eps);
     }
 
+    // DFly2.1 native speculative block-drafting config (top-level or under text_config)
+    auto gi_dfly = [&](const char* k, int def) -> int {
+        if (root.contains(k) && !root.get(k).is_null()) return static_cast<int>(root.get(k).as_int(def));
+        if (tc.contains(k) && !tc.get(k).is_null())     return static_cast<int>(tc.get(k).as_int(def));
+        return def;
+    };
+    auto gf_dfly = [&](const char* k, float def) -> float {
+        if (root.contains(k) && !root.get(k).is_null()) return static_cast<float>(root.get(k).as_double(def));
+        if (tc.contains(k) && !tc.get(k).is_null())     return static_cast<float>(tc.get(k).as_double(def));
+        return def;
+    };
+    auto gb_dfly = [&](const char* k, bool def) -> bool {
+        if (root.contains(k) && !root.get(k).is_null()) return root.get(k).as_bool(def);
+        if (tc.contains(k) && !tc.get(k).is_null())     return tc.get(k).as_bool(def);
+        return def;
+    };
+    const Json* dfly_src = root.contains("dfly_num_hidden_layers") ? &root
+                         : (tc.contains("dfly_num_hidden_layers") ? &tc : nullptr);
+    if (dfly_src != nullptr) {
+        c.dfly_num_hidden_layers = gi_dfly("dfly_num_hidden_layers", c.dfly_num_hidden_layers);
+        c.dfly_enabled           = (c.dfly_num_hidden_layers > 0);
+        c.dfly_block_size        = gi_dfly("dfly_block_size", c.dfly_block_size);
+        c.dfly_mask_token_id     = gi_dfly("dfly_mask_token_id", c.dfly_mask_token_id);
+        c.dfly_intermediate_size = gi_dfly("dfly_intermediate_size", c.dfly_intermediate_size);
+        c.dfly_rms_norm_eps      = gf_dfly("dfly_rms_norm_eps", c.dfly_rms_norm_eps);
+        c.dfly_attn_post_proj_norm = gb_dfly("dfly_attn_post_proj_norm", c.dfly_attn_post_proj_norm);
+        c.dfly_sample_from_anchor  = gb_dfly("dfly_sample_from_anchor", c.dfly_sample_from_anchor);
+        c.dfly_use_fuse012         = gb_dfly("dfly_use_mtp_fuse012", c.dfly_use_fuse012);
+        if (dfly_src->contains("dfly_mtp_fusion") && dfly_src->get("dfly_mtp_fusion").is_string()) {
+            c.dfly_use_fuse012 = (dfly_src->get("dfly_mtp_fusion").as_string() == "fuse012");
+        }
+        c.dfly_enable_logit_correction            = gb_dfly("dfly_enable_logit_correction", c.dfly_enable_logit_correction);
+        c.dfly_logit_correction_rank              = gi_dfly("dfly_logit_correction_rank", c.dfly_logit_correction_rank);
+        c.dfly_logit_correction_intermediate_size = gi_dfly("dfly_logit_correction_intermediate_size", c.dfly_logit_correction_intermediate_size);
+        c.dfly_logit_correction_num_slots         = gi_dfly("dfly_logit_correction_num_slots", c.dfly_logit_correction_num_slots);
+        c.dfly_enable_confidence_head             = gb_dfly("dfly_enable_confidence_head", c.dfly_enable_confidence_head);
+        c.dfly_confidence_head_with_lc            = gb_dfly("dfly_confidence_head_with_lc", c.dfly_confidence_head_with_lc);
+        c.dfly_target_index_topk                  = gi_dfly("dfly_target_index_topk", c.dfly_target_index_topk);
+        if (dfly_src->contains("dfly_target_kv_layers") && dfly_src->get("dfly_target_kv_layers").is_array()) {
+            c.dfly_target_kv_layers.clear();
+            for (const auto& v : dfly_src->get("dfly_target_kv_layers").as_array())
+                c.dfly_target_kv_layers.push_back(static_cast<int>(v.as_int(0)));
+        }
+        if (dfly_src->contains("dfly_target_index_layer") && dfly_src->get("dfly_target_index_layer").is_array()) {
+            c.dfly_target_index_layers.clear();
+            for (const auto& v : dfly_src->get("dfly_target_index_layer").as_array())
+                c.dfly_target_index_layers.push_back(static_cast<int>(v.as_int(0)));
+        }
+    }
+
     return c;
 }
 

@@ -30,6 +30,8 @@ CTX="${ROQ_CTX:-1048576}"
 KV="${ROQ_KV:-fp8}"
 MAX_BATCH="${ROQ_MAX_BATCH:-16}"
 MAX_TOKENS="${ROQ_MAX_TOKENS:-32768}"
+MTP="${ROQ_MTP:-1}"
+MTP_STEPS="${ROQ_MTP_STEPS:-7}"
 THINKING="${ROQ_THINKING:-1}"
 API_KEY="${ROQ_API_KEY:-}"
 MODEL_NAME="${ROQ_MODEL_NAME:-roq-hy4.1-flash-${TIER}}"
@@ -60,6 +62,11 @@ ARGS=(
     --max-tokens "$MAX_TOKENS"
 )
 
+if [[ "$MTP" == "1" ]]; then
+    ARGS+=(--mtp "$MTP_STEPS")
+else
+    ARGS+=(--no-mtp)
+fi
 if [[ "$THINKING" == "1" ]]; then
     ARGS+=(--thinking)
 fi
@@ -71,6 +78,7 @@ echo "Starting ROQ Tencent Hy4.1-flash OpenAI API Server (AMD RDNA 4 gfx1201, TP
 echo "  Model     : $MODEL_NAME ($MODEL)"
 echo "  Tokenizer : $TOKENIZER"
 echo "  Context   : $CTX tokens (dynamic 16K -> $CTX, MLA latent KV=$KV)"
+echo "  DFly2.1   : $( [[ "$MTP" == "1" ]] && echo "enabled (block 8, depth $MTP_STEPS)" || echo "disabled" )"
 echo "  API       : http://${HOST}:${PORT}/v1"
 
 exec "$BIN" "${ARGS[@]}" "$@"

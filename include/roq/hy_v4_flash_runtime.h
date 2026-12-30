@@ -134,13 +134,85 @@ struct Hy4LayerWeightsGPU {
     const uint16_t* h_bf16_w2_src  = nullptr; // non-owning mmap pointer [512, 1536, 1536]
 };
 
+// DFly2.1 Native Block-Parallel Speculative Draft Model (`model.dfly_layers.*`, 5 dense layers)
+struct Hy4DFlyLayerWeightsGPU {
+    int layer_id = 0;         // 0..4
+    int target_dsa_slot = 0;  // {7, 8, 9, 10, 11} for target layers {25, 29, 33, 37, 41}
+    int local_heads = 0;      // 32 / tp = 16
+
+    float*       d_input_norm     = nullptr; // [3072]
+    float*       d_post_attn_norm = nullptr; // [3072] (post_proj_norm, optional)
+    float*       d_q_a_norm       = nullptr; // [1024]
+    float*       d_kv_a_norm      = nullptr; // [512]
+    float*       d_sinks          = nullptr; // [local_heads] FP32
+
+    DeviceMatrix q_a_proj;                   // [1024, 3072] (replicated)
+    DeviceMatrix q_b_proj;                   // [local_heads * 256, 1024] (TP-col)
+    DeviceMatrix kv_a_proj;                  // [576, 3072] (replicated)
+    void*        d_w_uk_t = nullptr;         // [local_heads, 512, 192]
+    void*        d_w_uv   = nullptr;         // [local_heads, 256, 512]
+    Codec        kv_b_codec = Codec::BF16;
+    DeviceMatrix gate_proj;                  // [local_heads * 256, 3072] (TP-col)
+    DeviceMatrix o_proj;                     // [3072, local_heads * 256] (TP-row)
+
+    float*       d_post_attn_ln   = nullptr; // [3072] (post_attention_layernorm)
+    DeviceMatrix mlp_gate;                   // [I_dfly / tp = 4608, 3072] (TP-col)
+    DeviceMatrix mlp_up;                     // [I_dfly / tp = 4608, 3072] (TP-col)
+    DeviceMatrix mlp_down;                   // [3072, I_dfly / tp = 4608] (TP-row)
+};
+
+struct Hy4DFlyWeightsGPU {
+    bool loaded = false;
+    std::vector<Hy4DFlyLayerWeightsGPU> layers; // [5]
+    float* d_final_norm = nullptr;              // [3072] FP32
+
+    // mtp_fusion (`fuse012`)
+    float*       d_enorm  = nullptr; // [3072]
+    float*       d_hnorm  = nullptr; // [3072]
+    DeviceMatrix eh_proj;            // [3072, 6144] (replicated)
+    float*       d_gate   = nullptr; // [3072]
+    float*       d_gate1  = nullptr; // [3072]
+    float*       d_gate2  = nullptr; // [3072]
+
+    // logit_correction (rank=128, I=3072, 7 slots)
+    bool         has_lc = false;
+    float*       d_lc_hidden_norm = nullptr; // [3072]
+    float*       d_lc_embed_norm  = nullptr; // [3072]
+    DeviceMatrix lc_gate;                    // [1536, 6144] (TP-col)
+    DeviceMatrix lc_up;                      // [1536, 6144] (TP-col)
+    DeviceMatrix lc_down;                    // [128, 1536]  (TP-row)
+    DeviceMatrix lc_out_proj;                // [V_local, 128] (TP-col aligned with lm_head!)
+    std::vector<float> h_slot_scale;         // [7] FP32 on host
+
+    // confidence_head (optional, [3200] -> 1)
+    float*       d_conf_w = nullptr;         // [3200] FP32
+    float*       d_conf_b = nullptr;         // [1] FP32
+
+    void free_on(int dev);
+};
+
+struct Hy4DecodeIoPin {
+    int32_t tokens[8];
+    int32_t pos2[2];
+    uint8_t ple_mask[8];
+    float   inv_temp;
+    float   engram_slots[4 * 8 * 1536];
+    float   argmax_val[8];
+    int32_t argmax_idx[8];
+    float   topk_max[8];
+    float   topk_sum[8];
+    float   topk_vals[8 * 64];
+    int32_t topk_idx[8 * 64];
+};
+
 struct Hy4ScratchGPU {
     int max_tokens = 0;
     int32_t* d_tokens      = nullptr; // [T]
-    int32_t* d_pos         = nullptr; // [1] dynamic decode pos for Static HIP Graph
+    int32_t* d_pos         = nullptr; // [2] dynamic decode pos + rope_pos for Static HIP Graph
     int32_t* d_pos3        = nullptr; // [3, T] 3D MRoPE positions for multimodal prefill
     float*   d_hc_streams  = nullptr; // [T, 4, 3072]
     float*   d_hc_post     = nullptr; // [T, 4]
+    float*   d_ihc_partials = nullptr;// [8, 9 * 8] Split-K partials for 64-CU hy4_ihc_pre!
     float*   d_x_sub       = nullptr; // [T, 3072]
     float*   d_sub_out     = nullptr; // [T, 3072]
 
@@ -150,9 +222,11 @@ struct Hy4ScratchGPU {
     float*   d_engram_keys = nullptr; // [T, 12288]
     float*   d_engram_val  = nullptr; // [T, 3072]
     uint8_t* d_ple_mask    = nullptr; // [T]
-    // Graph-safe pre-uploaded T=1 Engram buffers (4 slots)
+    // Graph-safe pre-uploaded T<=8 Engram buffers (4 contiguous slots, up to 8 tokens each)
+    float*   d_engram_t1_all      = nullptr; // [4 * 8 * 1536]
     float*   d_engram_t1_slots[4] = {nullptr, nullptr, nullptr, nullptr};
     float*   h_engram_pin  = nullptr; // pinned host [4, T, 1536]
+    Hy4DecodeIoPin* h_io_pin = nullptr; // pinned host decode/verify I/O (zero pageable DMA stalls!)
 
     // Attention + Indexer scratch (sized for max local_heads = 64 on TP=1, 32 on TP=2)
     float*   d_q_resid     = nullptr; // [T, 1024]
@@ -196,7 +270,7 @@ struct Hy4ScratchGPU {
     uint8_t*  h_st_pin     = nullptr; // pinned host bounce buffer
     size_t    h_st_pin_cap = 0;
 
-    // LM Head & Argmax / Top-K
+    // LM Head & Argmax / Top-K (sized for M=1..8 verify!)
     float*   d_logits      = nullptr; // [logits_rows_max, V_local]
     int      logits_rows_max = 0;
     float*   d_lm_blk_vals = nullptr;
@@ -204,6 +278,27 @@ struct Hy4ScratchGPU {
     float*   d_argmax_val  = nullptr;
     int32_t* d_argmax_idx  = nullptr;
     TopKScratchGPU topk_sc;
+    float*   d_v_topk_blk_max  = nullptr; // [8 * 64]
+    float*   d_v_topk_blk_sum  = nullptr; // [8 * 64]
+    float*   d_v_topk_out_vals = nullptr; // [8 * 64]
+    int32_t* d_v_topk_out_idx  = nullptr; // [8 * 64]
+    float*   d_v_topk_out_max  = nullptr; // [8]
+    float*   d_v_topk_out_sum  = nullptr; // [8]
+
+    // DFly2.1 Speculative Block-Drafting & Verify Capture scratch (< 1 MB/GPU!)
+    float*   d_dfly_hidden          = nullptr; // [8 * H]
+    float*   d_dfly_cat6144         = nullptr; // [2 * H]
+    float*   d_dfly_fused           = nullptr; // [H]
+    float*   d_dfly_lc_g            = nullptr; // [3072]
+    float*   d_dfly_lc_u            = nullptr; // [3072]
+    float*   d_dfly_lc_low          = nullptr; // [256]
+    float*   d_dfly_prev_emb        = nullptr; // [H]
+    float*   d_dfly_target_h_all    = nullptr; // [8 * H]
+    float*   d_dfly_conf_prob       = nullptr; // [1]
+    int32_t* d_dfly_verify_topk_all = nullptr; // [5 * 8 * 2048]
+    int32_t* d_dfly_verify_topk[5]  = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    int32_t* d_dfly_draft_topk_all  = nullptr; // [5 * 7 * 2112]
+    int32_t* d_dfly_draft_topk[5]   = {nullptr, nullptr, nullptr, nullptr, nullptr};
 
     void allocate(const HyV4FlashConfig& cfg, int tp, int max_tok, bool need_bf16_staging, int dev);
     void ensure_ix_scores(int rows, int max_groups, int dev);
@@ -224,6 +319,7 @@ struct Hy4RankState {
     int vocab_count = 0;
 
     std::vector<Hy4LayerWeightsGPU> layers;
+    Hy4DFlyWeightsGPU dfly;
     Hy4ScratchGPU scratch;
     void*  d_gtt_pool = nullptr;
     size_t vram_bytes = 0;
@@ -298,10 +394,19 @@ struct HyV4FlashSequenceState : public ISequenceState {
     // Raw token ID history for exact Engram n-gram hashing across prefill & decode!
     std::vector<int32_t> tok_history;
 
+    // DFly2.1 cached target state from last committed token (hidden [H] + 5 producer top-k [2048])
+    bool dfly_state_valid = false;
+    int  dfly_num_producers = 5;
+    int  dfly_target_topk = 2048;
+    int  hidden_size = 3072;
+
     struct PerRank {
         std::vector<Hy4LatentKVCache> swa_kv;  // [30] fixed 512-slot ring
         std::vector<Hy4LatentKVCache> dsa_kv;  // [12] dynamic 16K..1M
         std::vector<Hy4IndexerKCache> ix_k;    // [12] dynamic 4K..262K groups
+        float*   d_dfly_target_hidden  = nullptr; // [H]
+        int32_t* d_dfly_state_topk_all = nullptr; // [5 * 2048]
+        int32_t* d_dfly_state_topk[5]  = {nullptr, nullptr, nullptr, nullptr, nullptr};
     };
     PerRank ranks[2];
 
@@ -324,6 +429,7 @@ struct HyV4FlashSequenceState : public ISequenceState {
         if (new_pos == cur_pos) return true;
         if ((new_pos & 3) != 0 || new_pos < 0 || new_pos > cur_pos || (cur_pos - new_pos) > 512) return false;
         cur_pos = new_pos;
+        dfly_state_valid = false;
         if (static_cast<int>(tok_history.size()) > new_pos) tok_history.resize(new_pos);
         return true;
     }
@@ -344,7 +450,9 @@ public:
 
     ModelMetadata metadata() const override;
     int tp_size() const override { return tp_size_; }
-    bool has_mtp() const override { return false; }
+    bool has_mtp() const override { return has_mtp_; }
+    int default_mtp_steps() const override { return cfg_.dfly_num_spec_tokens(); }
+    bool attach_mtp_from_dir(const std::string& model_dir) override;
     bool has_vision() const override { return vision_.is_loaded(); }
     bool supports_native_video() const override { return vision_.is_loaded(); }
     bool attach_vision_from_dir(const std::string& model_dir) override;
@@ -425,6 +533,7 @@ public:
 private:
     bool loaded_ = false;
     bool bf16_ref_mode_ = false;
+    bool has_mtp_ = false;
     int  tp_size_ = 2;
     int  max_ctx_ = 1048576;
     int  max_prefill_chunk_ = 512;
@@ -442,7 +551,7 @@ private:
     // Zero-VRAM mmap'd Engram tables [4]
     std::vector<Hy4EngramHostTable> engram_tables_;
 
-    // Static HIP Graph cache for T=1 decode (greedy & top-k, invalidated on KV/indexer-bucket growth!)
+    // Static HIP Graph cache for T=1 decode (2 slots: [0]=greedy, [1]=topk)
     struct DecodeGraphCache {
         bool valid = false;
         const HyV4FlashSequenceState* bound_state = nullptr;
@@ -452,7 +561,39 @@ private:
         hipGraph_t     graph[2] = {nullptr, nullptr};
         hipGraphExec_t exec[2]  = {nullptr, nullptr};
     };
-    DecodeGraphCache graph_cache_;
+    DecodeGraphCache graph_cache_[2];
+
+    // Static HIP Graph caches for DFly2.1 T=7 draft, 7-step LC, and T=V target verify ([0]=greedy, [1]=topk)
+    struct DFlyDraftGraphCache {
+        bool valid = false;
+        const HyV4FlashSequenceState* bound_state = nullptr;
+        int  bound_kv_cap = 0;
+        hipGraph_t     graph[2] = {nullptr, nullptr};
+        hipGraphExec_t exec[2]  = {nullptr, nullptr};
+    };
+    DFlyDraftGraphCache dfly_draft_graph_;
+
+    struct DFlyLcGraphCache {
+        bool valid = false;
+        hipGraph_t     graph[7][2] = {};
+        hipGraphExec_t exec[7][2]  = {};
+    };
+    DFlyLcGraphCache dfly_lc_graph_;
+
+    struct VerifyGraphCache {
+        bool valid = false;
+        const HyV4FlashSequenceState* bound_state = nullptr;
+        int  bound_kv_cap = 0;
+        int  bound_ix_bucket = 0;
+        int  bound_V = 0;
+        bool want_topk = false;
+        hipGraph_t     graph[2] = {nullptr, nullptr};
+        hipGraphExec_t exec[2]  = {nullptr, nullptr};
+    };
+    VerifyGraphCache dfly_verify_graph_[2];
+
+    bool load_dfly_from_roq();
+    bool load_dfly_from_safetensors(const SafeTensorsDir& st, bool quantize_ft = true);
 
     void run_linear(int r, const DeviceMatrix& mat, const float* d_in, float* d_out, int T, bool accumulate = false);
     void run_linear_reuse(int r, const float* d_in, int T, int num_projs,
@@ -465,10 +606,21 @@ private:
     void record_decode_rank(int r, HyV4FlashSequenceState& st, int ix_bucket, bool want_topk);
     int32_t run_decode_step(int32_t token_id, HyV4FlashSequenceState& st,
                             float temperature, float top_p, uint64_t& rng_state);
+
+    void record_dfly_draft_rank(int r, HyV4FlashSequenceState& st);
+    void record_dfly_lc_step_rank(int r, int step);
+    void run_dfly_draft_step(int32_t bonus_token, HyV4FlashSequenceState& st,
+                             int n_drafts, std::vector<int32_t>& out_drafts);
+    void record_verify_rank(int r, HyV4FlashSequenceState& st, int V, int ix_bucket, bool want_topk);
+    void run_dfly_verify_step(const std::vector<int32_t>& verify_ids, HyV4FlashSequenceState& st,
+                              float temperature, float top_p, uint64_t& rng_state,
+                              int& out_n_acc, int32_t& out_bonus_next, int max_emit_tokens);
 };
 
-// Vision quantizer helper to pack Hy4.1 27L ViT into .roq as ROQ-FP8M
+// Vision & DFly2.1 quantizer helpers
 void write_hy_v4_flash_vision_to_roq(RoqWriter& writer, const SafeTensorsDir& st,
                                      const HyV4FlashConfig& cfg, int dev = 0);
+bool write_hy_v4_flash_dfly_to_roq(RoqWriter& writer, const SafeTensorsDir& st,
+                                   const HyV4FlashConfig& cfg, Codec layer_codec, int dev = 0);
 
 } // namespace roq

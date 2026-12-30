@@ -212,6 +212,14 @@ void launch_roq_ft_qkvg_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
                                  const void* wg, int ng, Codec cg, uint32_t og,
                                  float* y_qkvg, hipStream_t stream);
 
+// Single-launch fused 3-projection M=1 ROQ-FT GEMV writing to 3 independent outputs (y0, y1, y2).
+// Cuts 6 split-K launches + 2 redundant x_i8 reads -> 1 launch (used by Hy4.1-flash MLA & MoE!).
+void launch_roq_ft_3proj_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
+                                  const void* w0, int n0, Codec c0, uint32_t o0, float* y0,
+                                  const void* w1, int n1, Codec c1, uint32_t o1, float* y1,
+                                  const void* w2, int n2, Codec c2, uint32_t o2, float* y2,
+                                  hipStream_t stream);
+
 void launch_roq_ft_lm_head_argmax(const float* x, const void* w_payload, Codec codec,
                                   uint32_t in_fwht_seed, uint32_t out_fwht_seed,
                                   int M, int V, int K,
@@ -540,6 +548,12 @@ struct DualR9700Comm {
                                           bool has_r1, const float rd1[3], const float* d_nw1, float* d_out1,
                                           bool has_r2, const float rd2[3], const float* d_nw2, float* d_out2,
                                           int T, int H, float eps, hipStream_t stream);
+
+    // Fused BF16-Push P2P All-Reduce + Optional Sandwich RMSNorm + Hy4.1 iHC (hc=4) / DFly (hc=1) Residual Add
+    // Supports T=1..8, H<=8192; eliminates 84 kernel launches & 84 VRAM round-trips per token!
+    void allreduce_sum_hy4_post(int rank, float* d_hc_streams, const float* d_sub_out,
+                                const float* d_post, const float* d_post_norm_w,
+                                int T, int H, int hc_mult, float rms_eps, hipStream_t stream);
 };
 
 // ============================================================================

@@ -3988,9 +3988,89 @@ void bf16_linear_wmma_kernel(const float* __restrict__ x,
     }
 }
 
+// High-occupancy single-weight-read BF16 kernel for small M (2..8) and small-to-medium N (<= 2048):
+// 8 rows/block (1 Wave32 per row, 256 threads) saturates all 64 R9700 CUs on N=512 routers (64 blocks vs 8 in WMMA!)
+__global__ __launch_bounds__(256)
+void bf16_linear_m8_kernel(const float* __restrict__ x,
+                           const uint16_t* __restrict__ w_bf16,
+                           float* __restrict__ y,
+                           int M, int N, int K, bool accumulate) {
+    __shared__ float sX[8][256]; // 8 KB LDS
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;   // 0..7 (row within block)
+    const int lane = tid & 31;   // 0..31
+    const int row  = blockIdx.x * 8 + wid;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const uint16_t* w_row = (row < N) ? (w_bf16 + static_cast<size_t>(row) * K) : nullptr;
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int k_rem = K - k0;
+        const int k_cnt = (k_rem < 256) ? k_rem : 256;
+        for (int m = 0; m < M; ++m) {
+            sX[m][tid] = (tid < k_cnt) ? x[static_cast<size_t>(m) * K + k0 + tid] : 0.0f;
+        }
+        __syncthreads();
+
+        if (w_row != nullptr) {
+            const int kl = lane << 3; // 8 BF16 elements = 16B coalesced uint4 load per lane!
+            if (kl + 7 < k_cnt) {
+                const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k0 + kl);
+                const float w0 = __uint_as_float((wv.x & 0xFFFFu) << 16);
+                const float w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+                const float w2 = __uint_as_float((wv.y & 0xFFFFu) << 16);
+                const float w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+                const float w4 = __uint_as_float((wv.z & 0xFFFFu) << 16);
+                const float w5 = __uint_as_float(wv.z & 0xFFFF0000u);
+                const float w6 = __uint_as_float((wv.w & 0xFFFFu) << 16);
+                const float w7 = __uint_as_float(wv.w & 0xFFFF0000u);
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    if (m < M) {
+                        const float4 xa = *reinterpret_cast<const float4*>(&sX[m][kl]);
+                        const float4 xb = *reinterpret_cast<const float4*>(&sX[m][kl + 4]);
+                        acc[m] = fmaf(xa.x, w0, fmaf(xa.y, w1, fmaf(xa.z, w2, fmaf(xa.w, w3,
+                                 fmaf(xb.x, w4, fmaf(xb.y, w5, fmaf(xb.z, w6, fmaf(xb.w, w7, acc[m]))))))));
+                    }
+                }
+            } else {
+                for (int j = 0; j < 8 && kl + j < k_cnt; ++j) {
+                    const float w = __uint_as_float(static_cast<uint32_t>(w_row[k0 + kl + j]) << 16);
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        if (m < M) acc[m] = fmaf(sX[m][kl + j], w, acc[m]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < N) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) {
+                float sum = wave32_sum(acc[m]);
+                if (lane == 0) {
+                    float* dst = y + static_cast<size_t>(m) * N + row;
+                    if (accumulate) *dst += sum;
+                    else            *dst  = sum;
+                }
+            }
+        }
+    }
+}
+
 void launch_bf16_linear(const float* x, const uint16_t* w_bf16, float* y,
                         int M, int N, int K, hipStream_t stream, bool accumulate) {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M >= 2 && M <= 8 && N <= 2048 && (K & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_bf16) & 15u) == 0) {
+        const uint32_t gx = static_cast<uint32_t>((N + 7) / 8);
+        hipLaunchKernelGGL(bf16_linear_m8_kernel, dim3(gx), dim3(256), 0, stream,
+                           x, w_bf16, y, M, N, K, accumulate);
+        return;
+    }
     if (M >= 2 && N >= 32 && K >= 32 && (K & 15) == 0 &&
         (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
         (reinterpret_cast<uintptr_t>(w_bf16) & 15u) == 0) {

@@ -68,7 +68,7 @@ Compile `.hip` to `.o` with `-c` first, then link `.o` + `build/libroq_*.a` with
 5. `deepseek_v4` — `DeepSeek-V4.1-Flash-1214` (40L 4-stream `mHC` + CSA2 w/ 512-top-k WMMA Indexer + 384E MoE + 384M-row Engram + 32L ViT + Dual-Parity HIP Graphs)
 6. `lfm3` — `LFM3-Omni-2B` (ShortConv `K=7` + SWA-256/Global GQA + 14L ViT + 17L Audio Encoder + Depth Decoder + 24 kHz LiquidCodec)
 7. `lfm2` — `LFM2.5-1.2B` / `VL-3B` / `8B-A1B` (ShortConv `K=3` + QK-RMSNorm GQA + Dense or 32E/64E MoE + 27L SigLIP2 ViT)
-8. `hy_v4_flash` — `Tencent Hy4.1-flash` (`220B-A12B`: 4-stream `iHC` + Hybrid Absorbed Gated MLA `12 DSA / 30 SWA-512` w/ Ratio-4 Compressed Indexer + `512E` LatentMoE + 4× zero-VRAM mmap Engram + 27L SigLIP2 ViT + Static HIP Graphs)
+8. `hy_v4_flash` — `Tencent Hy4.1-flash` (`220B-A12B`: 4-stream `iHC` + Hybrid BF16 WMMA Absorbed Gated MLA `12 DSA / 30 SWA-512` w/ Ratio-4 Compressed Indexer & `O(1)` Rollback + `512E` LatentMoE + 4× zero-VRAM mmap Engram + 5L **DFly2.1 Block-8 Speculative Drafting** + 27L SigLIP2 ViT + Static HIP Graphs)
 
 ---
 

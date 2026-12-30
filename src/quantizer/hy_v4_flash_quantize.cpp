@@ -396,7 +396,11 @@ int run_hy_v4_flash_quantize(const std::string& input_dir, const std::string& ou
         fflush(stdout);
 
         bool has_vision = include_vision && st.has_tensor("vit.embeddings.patch_embedding.weight");
-        uint32_t flags = ROQ_FLAG_GFX1201_SWIZZLED | (has_vision ? ROQ_FLAG_HAS_VISION : 0u);
+        bool has_dfly   = st.has_tensor("model.dfly_layers.final_norm.weight") &&
+                          st.has_tensor("model.dfly_layers.0.self_attn.q_a_proj.weight");
+        uint32_t flags = ROQ_FLAG_GFX1201_SWIZZLED |
+                         (has_vision ? ROQ_FLAG_HAS_VISION : 0u) |
+                         (has_dfly   ? ROQ_FLAG_HAS_MTP    : 0u);
         RoqWriter writer(out_path, rec.tier, flags);
         writer.set_metadata_json(cfg_json);
 
@@ -615,6 +619,11 @@ int run_hy_v4_flash_quantize(const std::string& input_dir, const std::string& ou
             write_hy_v4_flash_vision_to_roq(writer, st, cfg, 0);
         }
 
+        // 3b. Optional 5-Layer DFly2.1 Native Block-Parallel Speculative Draft Model (`model.dfly_layers.*`)
+        if (has_dfly) {
+            write_hy_v4_flash_dfly_to_roq(writer, st, cfg, rec.attn_codec, 0);
+        }
+
         // 4. Stream all 4 Engram Tables (~63.4B params -> 33.7 GB FP4 or 66.0 GB lossless FP8) with O(1) RAM!
         for (int slot = 0; slot < static_cast<int>(cfg.engram_layer_ids_1based.size()); ++slot) {
             int l0 = cfg.engram_layer_ids_1based[slot] - 1;
@@ -685,6 +694,90 @@ void write_hy_v4_flash_vision_to_roq(RoqWriter& writer, const SafeTensorsDir& st
     write_mat("vit.perceive.proj.2.weight", true, cfg.vit_out_hidden_size, D * M * M);
     write_f32("vit.perceive.proj.2.bias");
     write_f32("vit.perceive.image_newline");
+}
+
+bool write_hy_v4_flash_dfly_to_roq(RoqWriter& writer, const SafeTensorsDir& st,
+                                   const HyV4FlashConfig& cfg, Codec layer_codec, int dev) {
+    if (!st.has_tensor("model.dfly_layers.final_norm.weight") ||
+        !st.has_tensor("model.dfly_layers.0.self_attn.q_a_proj.weight")) {
+        return false;
+    }
+    const int n_dfly = cfg.dfly_num_hidden_layers;
+    printf("[Hy4DFly-Quant] Packing %dL DFly2.1 speculative draft model into .roq (codec=%s, kv_b=FP8M)...\n",
+           n_dfly, codec_name(layer_codec));
+    fflush(stdout);
+
+    for (int i = 0; i < n_dfly; ++i) {
+        std::string lp = "model.dfly_layers." + std::to_string(i) + ".";
+        uint32_t dseed = 0xDF170000u + static_cast<uint32_t>(i) * 131u;
+
+        write_f32(writer, st, lp + "input_layernorm.weight");
+        if (st.has_tensor(lp + "self_attn.post_proj_norm.weight")) {
+            write_f32(writer, st, lp + "self_attn.post_proj_norm.weight");
+        }
+        write_f32(writer, st, lp + "self_attn.q_a_layernorm.weight");
+        write_f32(writer, st, lp + "self_attn.kv_a_layernorm.weight");
+        write_f32(writer, st, lp + "self_attn.learnable_sink_param");
+
+        // Align in_seed (dseed + 10) across q_a_proj, kv_a_proj, linear_gate for FWHT+INT8 reuse!
+        write_ft_mat(writer, st, lp + "self_attn.q_a_proj.weight",           layer_codec, dseed + 10, dev);
+        write_ft_mat(writer, st, lp + "self_attn.q_b_proj.weight",           layer_codec, dseed + 11, dev);
+        write_ft_mat(writer, st, lp + "self_attn.kv_a_proj_with_mqa.weight", layer_codec, dseed + 10, dev);
+        write_ft_mat(writer, st, lp + "self_attn.linear_gate.weight",        layer_codec, dseed + 10, dev);
+        write_ft_mat(writer, st, lp + "self_attn.o_proj.weight",             layer_codec, dseed + 14, dev);
+
+        // Split kv_b_proj -> W_UK_T [32, 512, 192] & W_UV [32, 256, 512] in per-32 FP8!
+        {
+            int nh = cfg.num_attention_heads;
+            int nd = cfg.qk_nope_head_dim;
+            int vd = cfg.v_head_dim;
+            int kr = cfg.kv_lora_rank;
+            auto kvb = st.read_as_fp32(lp + "self_attn.kv_b_proj.weight");
+            std::vector<float> uk_t(static_cast<size_t>(nh) * kr * nd);
+            std::vector<float> uv(static_cast<size_t>(nh) * vd * kr);
+            for (int h = 0; h < nh; ++h) {
+                const float* hb = kvb.data() + static_cast<size_t>(h) * (nd + vd) * kr;
+                float* dst_uk = uk_t.data() + static_cast<size_t>(h) * kr * nd;
+                for (int d = 0; d < nd; ++d)
+                    for (int r = 0; r < kr; ++r)
+                        dst_uk[static_cast<size_t>(r) * nd + d] = hb[static_cast<size_t>(d) * kr + r];
+                std::memcpy(uv.data() + static_cast<size_t>(h) * vd * kr,
+                            hb + static_cast<size_t>(nd) * kr, static_cast<size_t>(vd) * kr * 4);
+            }
+            write_per32_fp8_3d(writer, lp + "self_attn.kv_b_proj.uk_t", uk_t.data(), nh, kr, nd);
+            write_per32_fp8_3d(writer, lp + "self_attn.kv_b_proj.uv",   uv.data(),   nh, vd, kr);
+        }
+
+        write_f32(writer, st, lp + "post_attention_layernorm.weight");
+        write_ft_mat(writer, st, lp + "mlp.gate_proj.weight", layer_codec, dseed + 20, dev);
+        write_ft_mat(writer, st, lp + "mlp.up_proj.weight",   layer_codec, dseed + 20, dev);
+        write_ft_mat(writer, st, lp + "mlp.down_proj.weight", layer_codec, dseed + 22, dev);
+    }
+
+    write_f32(writer, st, "model.dfly_layers.final_norm.weight");
+    write_f32(writer, st, "model.dfly_layers.mtp_fusion.enorm.weight");
+    write_f32(writer, st, "model.dfly_layers.mtp_fusion.hnorm.weight");
+    write_ft_mat(writer, st, "model.dfly_layers.mtp_fusion.eh_proj.weight", layer_codec, 0xDF17F001u, dev);
+    write_f32(writer, st, "model.dfly_layers.mtp_fusion.gate");
+    if (st.has_tensor("model.dfly_layers.mtp_fusion.gate1")) write_f32(writer, st, "model.dfly_layers.mtp_fusion.gate1");
+    if (st.has_tensor("model.dfly_layers.mtp_fusion.gate2")) write_f32(writer, st, "model.dfly_layers.mtp_fusion.gate2");
+
+    if (st.has_tensor("model.dfly_layers.logit_correction.out_proj.weight")) {
+        write_f32(writer, st, "model.dfly_layers.logit_correction.hidden_norm.weight");
+        write_f32(writer, st, "model.dfly_layers.logit_correction.embed_norm.weight");
+        write_ft_mat(writer, st, "model.dfly_layers.logit_correction.gate_proj.weight", layer_codec, 0xDF17C010u, dev);
+        write_ft_mat(writer, st, "model.dfly_layers.logit_correction.up_proj.weight",   layer_codec, 0xDF17C010u, dev);
+        write_ft_mat(writer, st, "model.dfly_layers.logit_correction.down_proj.weight", Codec::BF16, 0, dev);
+        write_ft_mat(writer, st, "model.dfly_layers.logit_correction.out_proj.weight",  Codec::BF16, 0, dev);
+        if (st.has_tensor("model.dfly_layers.logit_correction.slot_scale")) {
+            write_f32(writer, st, "model.dfly_layers.logit_correction.slot_scale");
+        }
+    }
+    if (st.has_tensor("model.dfly_layers.confidence_head.proj.weight")) {
+        write_f32(writer, st, "model.dfly_layers.confidence_head.proj.weight");
+        write_f32(writer, st, "model.dfly_layers.confidence_head.proj.bias");
+    }
+    return true;
 }
 
 } // namespace roq

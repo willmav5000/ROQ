@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     int max_ctx = 1048576; // Full 1M Qwen4 context (dynamically grows from 16K -> 1M, guaranteed >= 250K!)
     float temperature = 0.0f;
     bool use_mtp = false;
-    int mtp_steps = 3;
+    int mtp_steps = -1;
     bool thinking = false;
     KVCodec kvc = KVCodec::FP8;
     bool kv_explicit = false;
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
                 ++i;
             } else {
                 use_mtp = true;
-                if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '5') {
+                if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' && argv[i + 1][1] == '\0') {
                     mtp_steps = std::stoi(argv[++i]);
                 }
             }
@@ -116,10 +116,24 @@ int main(int argc, char** argv) {
         }
         if (!vdir.empty()) engine->attach_vision_from_dir(vdir);
     }
+    if (use_mtp && !engine->has_mtp()) {
+        std::string mdir = vision_from_dir;
+        if (mdir.empty()) {
+            std::error_code ec;
+            std::filesystem::path tp_p(tok_path);
+            if (std::filesystem::is_directory(tp_p, ec)) mdir = tp_p.string();
+            else if (tp_p.has_parent_path()) mdir = tp_p.parent_path().string();
+        }
+        if (!mdir.empty()) engine->attach_mtp_from_dir(mdir);
+    }
+    if (mtp_steps <= 0) mtp_steps = engine->default_mtp_steps();
     const auto meta = engine->metadata();
-    printf("[roq-cli] Loaded arch=%s (%s) | tokenizer=%s | vocab=%d | layers=%d | vision=%s | audio=%s\n",
+    printf("[roq-cli] Loaded arch=%s (%s) | tokenizer=%s | vocab=%d | layers=%d | mtp=%s | vision=%s | audio=%s\n",
            meta.arch_name.c_str(), meta.model_name.c_str(), tok->format_name(),
-           meta.vocab_size, meta.num_layers, engine->has_vision() ? "ON" : "OFF",
+           meta.vocab_size, meta.num_layers,
+           (use_mtp && engine->has_mtp()) ? ("ON(k=" + std::to_string(mtp_steps) + ")").c_str()
+                                          : (engine->has_mtp() ? "ready" : "OFF"),
+           engine->has_vision() ? "ON" : "OFF",
            engine->has_audio() ? (engine->supports_audio_output() ? "ON(in+out)" : "ON(in)") : "OFF");
 
     std::vector<RgbImage> images;
