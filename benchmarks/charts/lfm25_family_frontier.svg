@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="440" viewBox="0 0 980 440">
+  <rect width="980" height="440" rx="12" fill="#0d1117"/>
+  <text x="28" y="36" fill="#f0f6fc" font-family="system-ui,sans-serif" font-size="18" font-weight="700">LiquidAI LFM2.5 Family — Dense (1.2B), SigLIP2 VL (3B) &amp; 32E MoE (8B-A1B) on AMD R9700</text>
+  <text x="28" y="56" fill="#8b949e" font-family="system-ui,sans-serif" font-size="12">5-Domain Held-Out KL / Top-5 vs BF16 + 4-Tile Burst ROQ-FT + Grouped INT8 WMMA MoE + __bf16 FlashAttention-2</text>
+  <rect x="24" y="74" width="298" height="342" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="38" y="98" fill="#f0f6fc" font-family="system-ui,sans-serif" font-size="13" font-weight="700">LFM2.5-1.2B-Instruct (Dense)</text>
+  <text x="38" y="116" fill="#8b949e" font-family="system-ui,sans-serif" font-size="11">BF16: 2.34 GB · 1K pf: 28.4K t/s · 6.3 ms TTFT</text>
+  <text x="38" y="148" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Max (1.21 GB · 1.9×)</text>
+  <rect x="38" y="154" width="103" height="10" rx="2" fill="#58a6ff"/>
+  <text x="38" y="178" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.056 · T5 99.6% · 403 t/s</text>
+  <text x="38" y="196" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Pro (0.68 GB · 3.4×)</text>
+  <rect x="38" y="202" width="58" height="10" rx="2" fill="#3fb950"/>
+  <text x="38" y="226" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.130 · T5 98.8% · 505 t/s</text>
+  <text x="38" y="244" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Turbo (0.57 GB · 4.1×)</text>
+  <rect x="38" y="250" width="48" height="10" rx="2" fill="#2ea043"/>
+  <text x="38" y="274" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.321 · T5 96.7% · 545 t/s</text>
+  <text x="38" y="292" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Ultra (0.45 GB · 5.2×)</text>
+  <rect x="38" y="298" width="38" height="10" rx="2" fill="#a371f7"/>
+  <text x="38" y="322" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.829 · T5 88.8% · 573 t/s</text>
+  <text x="38" y="384" fill="#8b949e" font-family="system-ui,sans-serif" font-size="10.5">Live 262K: 75.4 t/s · Live 1M: 20.9 t/s</text>
+  <text x="38" y="402" fill="#3fb950" font-family="system-ui,sans-serif" font-size="11">B=32: 5,985 tok/s · 1M ctx PASS</text>
+
+  <rect x="342" y="74" width="298" height="342" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="356" y="98" fill="#f0f6fc" font-family="system-ui,sans-serif" font-size="13" font-weight="700">LFM2.5-VL-3B (27L SigLIP2)</text>
+  <text x="356" y="116" fill="#8b949e" font-family="system-ui,sans-serif" font-size="11">BF16: 6.25 GB · 1K pf: 13.6K t/s · 11.8 ms TTFT</text>
+  <text x="356" y="148" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Max (3.36 GB · 1.9×)</text>
+  <rect x="356" y="154" width="107" height="10" rx="2" fill="#58a6ff"/>
+  <text x="356" y="178" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.018 · T5 99.98% · 185 t/s</text>
+  <text x="356" y="196" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Pro (2.08 GB · 3.0×)</text>
+  <rect x="356" y="202" width="66" height="10" rx="2" fill="#3fb950"/>
+  <text x="356" y="226" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.042 · T5 99.77% · 251 t/s</text>
+  <text x="356" y="244" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Turbo (1.85 GB · 3.4×)</text>
+  <rect x="356" y="250" width="59" height="10" rx="2" fill="#2ea043"/>
+  <text x="356" y="274" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.094 · T5 99.08% · 284 t/s</text>
+  <text x="356" y="292" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Ultra (1.56 GB · 4.0×)</text>
+  <rect x="356" y="298" width="49" height="10" rx="2" fill="#a371f7"/>
+  <text x="356" y="322" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.302 · T5 96.44% · 326 t/s</text>
+  <text x="356" y="384" fill="#8b949e" font-family="system-ui,sans-serif" font-size="10.5">1K Prefill: 12.0K (v4-Pro) · 13.6K (Ultra)</text>
+  <text x="356" y="402" fill="#3fb950" font-family="system-ui,sans-serif" font-size="11">Quantized 27L SigLIP2 OCR PASS</text>
+
+  <rect x="660" y="74" width="298" height="342" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="674" y="98" fill="#f0f6fc" font-family="system-ui,sans-serif" font-size="13" font-weight="700">LFM2.5-8B-A1B (32E MoE)</text>
+  <text x="674" y="116" fill="#8b949e" font-family="system-ui,sans-serif" font-size="11">BF16: 16.94 GB · 1K pf: 14.1K t/s (TP=2)</text>
+  <text x="674" y="148" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">Max (4.88 GB · 3.5×)</text>
+  <rect x="674" y="154" width="57" height="10" rx="2" fill="#58a6ff"/>
+  <text x="674" y="178" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.155 · T5 98.3% · 342 t/s</text>
+  <text x="674" y="196" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Pro (4.38 GB · 3.9×)</text>
+  <rect x="674" y="202" width="51" height="10" rx="2" fill="#3fb950"/>
+  <text x="674" y="226" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.156 · T5 98.2% · 371 t/s</text>
+  <text x="674" y="244" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Turbo (3.80 GB · 4.5×)</text>
+  <rect x="674" y="250" width="44" height="10" rx="2" fill="#2ea043"/>
+  <text x="674" y="274" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.289 · T5 96.7% · 389 t/s</text>
+  <text x="674" y="292" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Ultra (2.29 GB · 7.4×)</text>
+  <rect x="674" y="298" width="27" height="10" rx="2" fill="#a371f7"/>
+  <text x="674" y="322" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 0.619 · T5 92.4% · 416 t/s</text>
+  <text x="674" y="340" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="12" font-weight="600">v4-Nano (1.97 GB · 8.6×)</text>
+  <rect x="674" y="346" width="23" height="10" rx="2" fill="#f85149"/>
+  <text x="674" y="370" fill="#c9d1d9" font-family="monospace" font-size="10.5">KL 1.479 · T5 79.0% · 437 t/s</text>
+  <text x="674" y="384" fill="#8b949e" font-family="system-ui,sans-serif" font-size="10.5">Live 262K: 72.7 t/s · Live 1M: 20.6 t/s</text>
+  <text x="674" y="402" fill="#3fb950" font-family="system-ui,sans-serif" font-size="11">B=32: 3,485 tok/s · 1M ctx PASS</text>
+</svg>

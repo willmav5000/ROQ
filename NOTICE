@@ -1,0 +1,23 @@
+ROQ — ROCm-Optimal Quantization & Inference Engine
+Copyright 2026 Will Mather
+
+This product includes software developed by Will Mather
+(https://github.com/willmav5000/ROQ).
+
+===============================================================================
+Third-Party Components
+===============================================================================
+
+1. stb_image (third_party/stb_image.h)
+   Copyright (c) 2017 Sean Barrett
+   Dual-licensed under the MIT License or Public Domain (The Unlicense).
+   Full license text is preserved verbatim in third_party/stb_image.h.
+
+2. System & Runtime Libraries (dynamically linked, not bundled)
+   - AMD ROCm / HIP Runtime (and optional RCCL): MIT / Apache-2.0 / BSD licenses
+   - zlib: zlib License (Jean-loup Gailly and Mark Adler)
+
+3. External Model Weights & Tokenizers
+   Third-party pretrained models, tokenizers, and checkpoints quantized or
+   served by ROQ are not distributed with this repository and remain subject to
+   their respective original licenses and terms of use.

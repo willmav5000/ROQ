@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to **ROQ (ROCm-Optimal Quantization & Inference Engine)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+---
+
+## [Unreleased]
+
+### Added
+- **Project Governance & Licensing**: Added Apache License 2.0 (`LICENSE`), third-party attribution (`NOTICE`), `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, `AGENTS.md`, `CODE_OF_CONDUCT.md`, GitHub issue/PR templates, and `SPDX-License-Identifier: Apache-2.0` headers across all first-party source files.
+- **Universal `gfx1201` BF16 WMMA GEMM**: Added zero-spill `bf16_linear_wmma_kernel<1|2>` (`VGPR=63–93`, `Occ=12–16`, `SCR=0B`) inside `launch_bf16_linear` (`src/kernels/roq_gemv_decode.hip`), accelerating `--bf16-ref` prefill by up to `29.9×` (`28.6 → 855.0 tok/s` on `Muse-Glimmer-1.5-30B`) and speeding up BF16 projections across all 7 architectures.
+- **Full 7-Architecture Zero-Spill (`SCR=0B`) Optimization Pass**:
+  - **Shared `ROQ-FT` Kernels**: Upgraded dense (`roq_ft_gemm_wmma_tpl_kernel`) and GPU-resident grouped MoE (`roq_ft_moe_grouped_wmma_kernel`) INT8 WMMA kernels to 4-tile full-128B cache-line bursts (`105–160 TOPS`), plus `T=2..5` `ROQ-FT` MoE expert deduplication and `B=1..5` batched `ROQ-FT` LM-head argmax.
+  - **DeepSeek-V4 (`deepseek_v4`)**: Hardware `v_cvt_pk_f32_fp8_e32`, bit-exact BF16 WMMA Lightning Indexer (`1.86e-9` error), BF16 WMMA CSA2 Sparse Attention prefill and Split-K decode, Dual-Parity Static HIP Graphs (greedy & stochastic Top-K), cross-projection `ROQ-FT` input-FWHT reuse, and aligned quantizer FWHT seeds.
+  - **Qwen4 (`qwen4`) & Mistral-5 (`mistral5`)**: Fixed missing shared expert in Qwen4 `ROQ-FT` MoE paths, added Qwen4 27L ViT BF16 WMMA FA2, cross-projection `ROQ-FT` reuse (PLE/GDN/QSA/shared), Mistral-5 `B<=5` batched `ROQ-FT` LM-head argmax, and L1-cached vectorized loads in `roq_qt_gemv_kernel` & `roq_nvfp4_gemv_kernel`.
+  - **Muse-Glimmer (`muse_glimmer`)**: Native BF16 WMMA FA2 prefill, 8-warp cooperative vectorized batch decode, power-of-2 ring masking, `ROQ-FT` split-MLP reuse, and `B<=5` batched FT LM-head argmax.
+  - **Inkling-2 (`inkling2`)**: Native FP16 WMMA FA2 prefill fusing 16D Toeplitz `rel_bias`, Attention Sink, and Sigmoid Gate; power-of-2 ring masking; and `ROQ-FT` QGRS/K/V reuse.
+  - **LFM3 / LFM2.5 (`lfm3`, `lfm2`) & Shared Multimodal ViT**: Native BF16 WMMA GQA prefill and ViT FA2 (`lfm_ops.hip`, `multimodal_vision.hip`).
+
+---
+
+## [0.1.0] — 2026-12-30
+
+Initial public development milestones on `2× AMD Radeon AI PRO R9700` (`gfx1201`):
+
+### Architectures & Multimodal Support
+- **7 Registered Architecture Plug-Ins (`ModelRegistry`)**: `qwen4` (`Qwen4-35B-A3B`), `mistral5` (`NemoChonk-Nano-95B-A7B`, `NemoChonk-Flash-422B-A24B`), `inkling2` (`Inkling-2-Mini`), `muse_glimmer` (`Muse-Glimmer-1.5-30B`), `deepseek_v4` (`DeepSeek-V4.1-Flash-1214`), `lfm3` (`LFM3-Omni-2B` / VL / Audio / Text), and `lfm2` (`LFM2.5-1.2B`, `VL-3B`, `8B-A1B`).
+- **Full Omni-Modality Pipeline**: Native `ROQ-FP8M` vision/video encoders across all multimodal architectures, `LFM3-Omni` 17L audio encoder + 3L MaskGIT depth decoder + 8L LiquidCodec 24 kHz WAV speech synthesis, and universal zero-Python image/video/audio decoding with automatic model-spec adaptation (`src/engine/media_codec.cpp`).
+
+### Quantization & Calibration Engine
+- **ROQ v4 (`ROQ-FT15..FT60` + `ROQ-PLAIN8`)**: Zero-LUT algebraic `16×16`-tile trellis codecs with Two-Sided `FWHT-128` Rademacher rotations, Wave32 Viterbi & Block-16 parallel LDLQ with Ledoit-Wolf shrinkage, closed-form L2/Hessian row-scale refit, and `58×` accelerated GPU Wave32 trellis encoder.
+- **ROQ v3 Codecs & Distillation**: `ROQ-QT10..QT30` v2 (Viterbi-EM + WAVA tail-biting trellis + `ReLU²` Cauchy-Schwarz scaling), `ROQ-L2/L3/L4-NF4`, `ROQ-T158` ternary, `ROQ-MXFP4`/`ROQ-NVFP4`/`ROQ-FP8M`, `ROQ-NG2/NG3`, MCKP KL-sensitivity bit allocation, CoreQ, Stage-2 dynamic-KL row-scale distillation, and universal exact bitwise dead-neuron audit & lossless compaction (`16.26%` on `Flash-422B`).
+
+### Inference Engine & Serving
+- **RDNA 4 (`gfx1201`) Core Engine**: Coherent `SCOPE_SYSTEM` Direct-VRAM PCIe P2P AllReduce (`DualR9700Comm`), Static HIP Graphs (greedy, stochastic Top-K, and MTP speculative decoding), dynamic `16K → 1,048,576` (1M) KV cache growth (`ROQ-KV2..4`, `FP8`, `BF16`, DSA, SWA, CSA2), and 3-tier `VRAM + contiguous GTT slab + pinned bounce` placement for 422B–544B models.
+- **OpenAI API Server (`roq-serve`) & CLI (`roq-cli`)**: Continuous batching (`B = 1..64`), LRU prefix KV cache, native per-model reasoning and tool-calling parsers, live prefill/decode/cache/MTP telemetry in CLI logs, SSE/JSON `usage`, `/health`, and `/metrics`, clean `Ctrl+C` (`SIGINT`/`SIGTERM`) GPU teardown, and portable launcher scripts in `scripts/`.
+- **Verification & Benchmarks**: 12 CTest GPU/CPU unit test suites (`test_codecs`, `test_ft_codecs`, `test_p2p`, `test_registry`, `test_media`, `test_multimodal_vision`, and per-architecture op tests) plus full per-model reports and SVG charts under `benchmarks/`.

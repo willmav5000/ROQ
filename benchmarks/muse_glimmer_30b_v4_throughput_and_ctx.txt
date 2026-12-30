@@ -1,0 +1,58 @@
+=== TP=2 (2x AMD Radeon AI PRO R9700) ===
+Loaded 1112 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-pro.roq (14.20 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (7.24 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (7.24 GiB VRAM)
+muse-glimmer-30b-v4-pro.roq  |   14.20 |  14.48 |   2.2089 |  0.00000 |   0.00% |   0.00% |     1383.3 |       60.8 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-turbo.roq (10.49 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (5.20 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (5.21 GiB VRAM)
+muse-glimmer-30b-v4-turbo.roq |   10.49 |  10.41 |   2.2697 |  0.00000 |   0.00% |   0.00% |     1533.5 |       70.9 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-ultra.roq (8.65 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (4.34 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (4.34 GiB VRAM)
+muse-glimmer-30b-v4-ultra.roq |    8.65 |   8.69 |   2.3439 |  0.00000 |   0.00% |   0.00% |     1613.5 |       79.2 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 8.69 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (21.9 ms) | cap= 524288 | VRAM=8.69 GB | Live Sparse Decode = 21.0 tok/s (47.59 ms/tok)
+  [Ctx 1048500] grew=YES (75.3 ms) | cap=1048576 | VRAM=8.69 GB | Live Sparse Decode = 6.7 tok/s (149.91 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |         79.8 |         79.8 |      12.53 |     8.69 | 's RDNA 4 architecture (the GPU architecture
+4        |        127.4 |         31.8 |      31.40 |     8.69 | 's RDNA 4 architecture introduces two key fe
+8        |        204.9 |         25.6 |      39.04 |     8.69 | 's RDNA 4 architecture introduces two key fe
+16       |        222.5 |         13.9 |      71.92 |     8.69 | 's RDNA 4 architecture introduces two key fe
+32       |        432.7 |         13.5 |      73.95 |     8.69 | 's RDNA 4 architecture introduces two key fe
+
+=== TP=1 (1x AMD Radeon AI PRO R9700) ===
+Loaded 1112 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-pro.roq (14.20 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (13.22 GiB VRAM)
+muse-glimmer-30b-v4-pro.roq  |   14.20 |  13.22 |   2.2165 |  0.00000 |   0.00% |   0.00% |      897.1 |       32.6 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-turbo.roq (10.49 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (9.78 GiB VRAM)
+muse-glimmer-30b-v4-turbo.roq |   10.49 |   9.78 |   2.2690 |  0.00000 |   0.00% |   0.00% |     1006.1 |       38.6 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-ultra.roq (8.65 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (8.05 GiB VRAM)
+muse-glimmer-30b-v4-ultra.roq |    8.65 |   8.05 |   2.3427 |  0.00000 |   0.00% |   0.00% |     1088.3 |       43.3 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 8.05 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (14.8 ms) | cap= 524288 | VRAM=8.05 GB | Live Sparse Decode = 16.9 tok/s (59.23 ms/tok)
+  [Ctx 1048500] grew=YES (68.9 ms) | cap=1048576 | VRAM=8.05 GB | Live Sparse Decode = 6.1 tok/s (164.21 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |         43.3 |         43.3 |      23.09 |     8.05 |  RDNA 4 (Wave32) and Infinity Cache are not 
+4        |         90.5 |         22.6 |      44.18 |     8.05 |  RDNA 4 (Wave32) and Infinity Cache benefits
+8        |        135.9 |         17.0 |      58.88 |     8.05 |  RDNA 4 (Wave32) and Infinity Cache benefits
+16       |        166.3 |         10.4 |      96.23 |     8.05 |  RDNA 4 (Wave32) and Infinity Cache benefits
+32       |        325.0 |         10.2 |      98.46 |     8.05 |  RDNA 4 (Wave32) and Infinity Cache benefits

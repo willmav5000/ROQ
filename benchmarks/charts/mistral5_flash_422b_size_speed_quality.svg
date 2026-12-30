@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="480" viewBox="0 0 1120 480">
+<defs><style>
+  .bg { fill: #faf8f5; }
+  .card { fill: #ffffff; stroke: #e5e1d8; stroke-width: 1.2; rx: 12; }
+  .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b91c1c; letter-spacing: 1.4px; }
+  .title { font: 700 22px Georgia, "Times New Roman", serif; fill: #111827; }
+  .ptitle { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .axis { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+  .lbl { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .sub { font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #4b5563; }
+  .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+</style></defs>
+<rect width="1120" height="480" class="bg"/>
+<text x="36" y="34" class="eyebrow">ROQ · MISTRAL-5 FLASH 422B-A24B SIZE, QUALITY &amp; SPEED FRONTIER (2× AMD R9700)</text>
+<text x="36" y="62" class="title">422B Compression vs Matched Quality Retention &amp; Live Decode Throughput (0 GB RAM on Ultra)</text>
+<rect x="36" y="84" width="510" height="356" class="card"/>
+<text x="54" y="112" class="ptitle">Disk Footprint (GB) vs Matched 4-Suite Accuracy (%)</text>
+<line x1="94" y1="388.0" x2="520" y2="388.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="392.0" text-anchor="end" class="axis">80%</text>
+<line x1="94" y1="324.0" x2="520" y2="324.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="328.0" text-anchor="end" class="axis">85%</text>
+<line x1="94" y1="260.0" x2="520" y2="260.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="264.0" text-anchor="end" class="axis">90%</text>
+<line x1="94" y1="196.0" x2="520" y2="196.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="200.0" text-anchor="end" class="axis">95%</text>
+<line x1="94" y1="132.0" x2="520" y2="132.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="136.0" text-anchor="end" class="axis">100%</text>
+<line x1="112.5" y1="132" x2="112.5" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="112.5" y="406" text-anchor="middle" class="axis">50 GB</text>
+<line x1="205.1" y1="132" x2="205.1" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="205.1" y="406" text-anchor="middle" class="axis">100 GB</text>
+<line x1="297.7" y1="132" x2="297.7" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="297.7" y="406" text-anchor="middle" class="axis">150 GB</text>
+<line x1="390.3" y1="132" x2="390.3" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="390.3" y="406" text-anchor="middle" class="axis">200 GB</text>
+<line x1="483.0" y1="132" x2="483.0" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="483.0" y="406" text-anchor="middle" class="axis">250 GB</text>
+<line x1="138.5" y1="132" x2="138.5" y2="388" stroke="#8b5cf6" stroke-width="1.5" stroke-dasharray="5,4"/>
+<text x="142.5" y="144" class="sub">64 GB Pure-VRAM Line</text>
+<line x1="209.2" y1="152" x2="209.2" y2="388" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="3,3"/>
+<text x="213.2" y="382" class="sub">EXL3 102 GB</text>
+<circle cx="498.3" cy="262.1" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
+<text x="372.3" y="246.1" class="lbl">Official Native (89.8%)</text>
+<text x="372.3" y="259.1" class="sub">4.90 bpw · 258.26 GB</text>
+<circle cx="275.7" cy="274.9" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
+<text x="287.7" y="280.9" class="lbl">ROQ-Pro (88.8%)</text>
+<text x="287.7" y="293.9" class="sub">2.62 bpw · 138.08 GB</text>
+<circle cx="182.3" cy="183.2" r="9" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
+<text x="194.3" y="181.2" class="lbl">ROQ-Turbo (96.0%)</text>
+<text x="194.3" y="194.2" class="sub">1.66 bpw · 87.65 GB</text>
+<circle cx="126.8" cy="260.0" r="9" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
+<text x="138.8" y="274.0" class="lbl">ROQ-Ultra (0 RAM) (90.0%)</text>
+<text x="138.8" y="287.0" class="sub">1.09 bpw · 57.73 GB</text>
+<rect x="566" y="84" width="518" height="356" class="card"/>
+<text x="584" y="112" class="ptitle">Live Decode Throughput on 2× AMD R9700 (422B Params)</text>
+<text x="801" y="154" text-anchor="end" class="sub">Official Native (258 GB · 24/36 Staged)</text>
+<rect x="811" y="140" width="6.0" height="20" rx="4" fill="#64748b"/>
+<text x="823.0" y="154" class="lbl">2.5</text>
+<text x="801" y="194" text-anchor="end" class="sub">ROQ-Pro (138.08 GB · 7/36 Staged)</text>
+<rect x="811" y="180" width="12.3" height="20" rx="4" fill="#0ea5e9"/>
+<text x="829.3" y="194" class="lbl">9.2</text>
+<text x="801" y="234" text-anchor="end" class="sub">ROQ-Turbo (87.65 GB · 0/36 Staged)</text>
+<rect x="811" y="220" width="34.7" height="20" rx="4" fill="#f97316"/>
+<text x="851.7" y="234" class="lbl">26.0</text>
+<text x="801" y="274" text-anchor="end" class="sub">ROQ-Turbo (87.65 GB · Batched B=16)</text>
+<rect x="811" y="260" width="57.3" height="20" rx="4" fill="#ea580c"/>
+<text x="874.3" y="274" class="lbl">43.0</text>
+<text x="801" y="314" text-anchor="end" class="sub">ROQ-Ultra (57.73 GB · 0 GB RAM · MTP)</text>
+<rect x="811" y="300" width="77.7" height="20" rx="4" fill="#8b5cf6"/>
+<text x="894.7" y="314" class="lbl">58.3</text>
+<text x="801" y="354" text-anchor="end" class="sub">ROQ-Ultra (57.73 GB · Batched B=8)</text>
+<rect x="811" y="340" width="164.9" height="20" rx="4" fill="#7c3aed"/>
+<text x="981.9" y="354" class="lbl">123.7</text>
+<text x="801" y="394" text-anchor="end" class="sub">ROQ-Ultra (57.73 GB · Batched B=16)</text>
+<rect x="811" y="380" width="201.6" height="20" rx="4" fill="#6d28d9"/>
+<text x="1018.6" y="394" class="lbl">151.2</text>
+<text x="36" y="464" class="foot">Pure-VRAM ROQ-Ultra: 57.73 GB (0.00 GB RAM) · 100.2% matched quality vs Native · 58.3 tok/s MTP (151.2 B=16) · Live 1M ctx (6.2 tok/s)</text>
+<text x="1084" y="464" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
+</svg>

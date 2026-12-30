@@ -1,0 +1,88 @@
+[MuseGlimmer] Loading Official BF16 reference (52L dense 3:1 SWA-2048/NoPE, H=6656, I=19968, 32Q/2KV, TP=2)...
+[MuseGlimmer] Rank 0 loaded (27.20 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (27.20 GiB VRAM)
+=== [Reference] Official BF16 muse_glimmer (/mnt/models/Muse-Glimmer-1.5-30B) across 5 domains ===
+  [BF16] Code               | toks= 511 | PPL=  1.2566
+  [BF16] Math               | toks= 511 | PPL=  2.9951
+  [BF16] MMLU-Pro           | toks= 511 | PPL=  3.7614
+  [BF16] Science            | toks= 511 | PPL=  4.3156
+  [BF16] Tools              | toks= 511 | PPL=  2.2281
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-pro.roq (14.20 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (7.24 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (7.24 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-v4-pro.roq (14.20 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   1.4080 |  +12.05% |  0.09933 |  94.32% |  99.80%
+Math               |   511 |   2.9951 |   3.0968 |   +3.40% |  0.02976 |  95.89% |  99.80%
+MMLU-Pro           |   511 |   3.7614 |   3.7915 |   +0.80% |  0.00984 |  95.89% | 100.00%
+Science            |   511 |   4.3156 |   4.2616 |   -1.25% |  0.01014 |  96.87% | 100.00%
+Tools              |   511 |   2.2281 |   2.2241 |   -0.18% |  0.01489 |  98.43% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   2.7480 |   +2.85% |  0.03279 |  96.28% |  99.92%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-turbo.roq (10.49 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (5.20 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (5.21 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-v4-turbo.roq (10.49 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   2.0598 |  +63.92% |  0.44141 |  85.52% |  96.48%
+Math               |   511 |   2.9951 |   3.3300 |  +11.18% |  0.09631 |  91.98% |  99.22%
+MMLU-Pro           |   511 |   3.7614 |   3.8181 |   +1.51% |  0.03774 |  93.54% |  99.80%
+Science            |   511 |   4.3156 |   4.4333 |   +2.73% |  0.04125 |  91.39% |  99.22%
+Tools              |   511 |   2.2281 |   2.2701 |   +1.88% |  0.04763 |  94.72% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   3.0491 |  +14.13% |  0.13287 |  91.43% |  98.94%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-ultra.roq (8.65 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (4.34 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (4.34 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-v4-ultra.roq (8.65 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   2.7176 | +116.27% |  0.72594 |  80.23% |  94.32%
+Math               |   511 |   2.9951 |   3.5914 |  +19.91% |  0.18482 |  87.48% |  98.43%
+MMLU-Pro           |   511 |   3.7614 |   3.9897 |   +6.07% |  0.09251 |  89.04% |  98.43%
+Science            |   511 |   4.3156 |   4.6126 |   +6.88% |  0.08082 |  90.22% |  99.41%
+Tools              |   511 |   2.2281 |   2.2477 |   +0.88% |  0.10902 |  91.19% |  99.02%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   3.3206 |  +24.29% |  0.23862 |  87.63% |  97.93%
+
+[MuseGlimmer] Loading Official BF16 reference (52L dense 3:1 SWA-2048/NoPE, H=6656, I=19968, 32Q/2KV, TP=2)...
+[MuseGlimmer] Rank 0 loaded (27.20 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (27.20 GiB VRAM)
+=== [Reference] Official BF16 muse_glimmer (/mnt/models/Muse-Glimmer-1.5-30B) across 1 domains ===
+  [BF16] WikiText-2         | toks=2044 | PPL=  8.4333
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-pro.roq (14.20 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (7.24 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (7.24 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-v4-pro.roq (14.20 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |  2044 |   8.4333 |   8.6528 |   +2.60% |  0.04553 |  91.78% |  99.51%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2044 |   8.4333 |   8.6528 |   +2.60% |  0.04553 |  91.78% |  99.51%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-turbo.roq (10.49 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (5.20 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (5.21 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-v4-turbo.roq (10.49 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |  2044 |   8.4333 |   9.6397 |  +14.31% |  0.17144 |  85.86% |  98.19%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2044 |   8.4333 |   9.6397 |  +14.31% |  0.17144 |  85.86% |  98.19%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-v4-ultra.roq (8.65 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (4.34 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (4.34 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-v4-ultra.roq (8.65 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |  2044 |   8.4333 |  11.7899 |  +39.80% |  0.33041 |  80.92% |  95.79%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2044 |   8.4333 |  11.7899 |  +39.80% |  0.33041 |  80.92% |  95.79%
+

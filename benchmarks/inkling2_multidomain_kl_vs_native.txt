@@ -1,0 +1,71 @@
+[Inkling2] Loading Official Reference from /mnt/models/tensorfold/inkling-2-mini (TP=2, 24L/48V, 128E MoE, max_ctx=320)...
+[Inkling2] Rank 0 loaded (11.94 GB VRAM)
+[Inkling2] Rank 1 loaded (11.94 GB VRAM)
+=== [Reference] Official BF16 inkling2 (/mnt/models/tensorfold/inkling-2-mini) across 6 domains ===
+  [BF16] WikiText-2         | toks= 255 | PPL=  8.2854
+  [BF16] Code               | toks= 255 | PPL=  1.5029
+  [BF16] Math               | toks= 255 | PPL=  2.6245
+  [BF16] MMLU-Pro           | toks= 255 | PPL=  4.4069
+  [BF16] Science            | toks= 255 | PPL=  4.4250
+  [BF16] Tools              | toks= 255 | PPL=  2.4354
+
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-max.roq (TP=2, KV=FP16, max_ctx=4096)...
+[Inkling2] Rank 0 loaded (8.99 GB VRAM)
+[Inkling2] Rank 1 loaded (8.99 GB VRAM)
+=== Multi-Domain Held-Out Quality: inkling2-mini-max.roq (17.43 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |   255 |   8.2854 |   8.2718 |   -0.16% |  0.00370 |  97.65% | 100.00%
+Code               |   255 |   1.5029 |   1.5036 |   +0.05% |  0.00325 |  99.22% | 100.00%
+Math               |   255 |   2.6245 |   2.5984 |   -1.00% |  0.00365 |  97.65% | 100.00%
+MMLU-Pro           |   255 |   4.4069 |   4.3718 |   -0.80% |  0.00468 |  98.04% | 100.00%
+Science            |   255 |   4.4250 |   4.4051 |   -0.45% |  0.00340 |  97.65% | 100.00%
+Tools              |   255 |   2.4354 |   2.4210 |   -0.59% |  0.00670 |  98.43% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  1530 |   3.4027 |   3.3859 |   -0.49% |  0.00423 |  98.10% | 100.00%
+
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-pro.roq (TP=2, KV=FP16, max_ctx=4096)...
+[Inkling2] Rank 0 loaded (7.44 GB VRAM)
+[Inkling2] Rank 1 loaded (7.44 GB VRAM)
+=== Multi-Domain Held-Out Quality: inkling2-mini-pro.roq (14.33 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |   255 |   8.2854 |   8.3201 |   +0.42% |  0.01531 |  94.12% | 100.00%
+Code               |   255 |   1.5029 |   1.5128 |   +0.66% |  0.00938 |  98.82% | 100.00%
+Math               |   255 |   2.6245 |   2.6521 |   +1.05% |  0.01477 |  96.47% | 100.00%
+MMLU-Pro           |   255 |   4.4069 |   4.3317 |   -1.71% |  0.01042 |  97.25% | 100.00%
+Science            |   255 |   4.4250 |   4.4708 |   +1.03% |  0.01111 |  96.08% | 100.00%
+Tools              |   255 |   2.4354 |   2.3848 |   -2.08% |  0.01762 |  96.86% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  1530 |   3.4027 |   3.3989 |   -0.11% |  0.01310 |  96.60% | 100.00%
+
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-turbo.roq (TP=2, KV=FP16, max_ctx=4096)...
+[Inkling2] Rank 0 loaded (5.64 GB VRAM)
+[Inkling2] Rank 1 loaded (5.64 GB VRAM)
+=== Multi-Domain Held-Out Quality: inkling2-mini-turbo.roq (10.95 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |   255 |   8.2854 |   8.5830 |   +3.59% |  0.06316 |  89.80% |  98.82%
+Code               |   255 |   1.5029 |   1.5748 |   +4.79% |  0.03255 |  96.86% | 100.00%
+Math               |   255 |   2.6245 |   2.9480 |  +12.32% |  0.08091 |  92.16% | 100.00%
+MMLU-Pro           |   255 |   4.4069 |   4.3971 |   -0.22% |  0.03222 |  95.69% | 100.00%
+Science            |   255 |   4.4250 |   4.4082 |   -0.38% |  0.03916 |  90.98% |  99.61%
+Tools              |   255 |   2.4354 |   2.2473 |   -7.72% |  0.06724 |  94.12% |  98.43%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  1530 |   3.4027 |   3.4667 |   +1.88% |  0.05254 |  93.27% |  99.48%
+
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-ultra.roq (TP=2, KV=FP16, max_ctx=4096)...
+[Inkling2] Rank 0 loaded (4.57 GB VRAM)
+[Inkling2] Rank 1 loaded (4.59 GB VRAM)
+=== Multi-Domain Held-Out Quality: inkling2-mini-ultra.roq (8.85 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+WikiText-2         |   255 |   8.2854 |   9.2361 |  +11.48% |  0.12980 |  89.41% |  98.82%
+Code               |   255 |   1.5029 |   1.7656 |  +17.48% |  0.13293 |  93.73% |  99.61%
+Math               |   255 |   2.6245 |   3.2437 |  +23.59% |  0.15881 |  87.84% |  99.22%
+MMLU-Pro           |   255 |   4.4069 |   4.5316 |   +2.83% |  0.06637 |  93.33% |  99.61%
+Science            |   255 |   4.4250 |   4.5365 |   +2.52% |  0.07793 |  87.45% |  98.82%
+Tools              |   255 |   2.4354 |   2.1624 |  -11.21% |  0.18722 |  90.20% |  96.08%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  1530 |   3.4027 |   3.6466 |   +7.17% |  0.12551 |  90.33% |  98.69%
+

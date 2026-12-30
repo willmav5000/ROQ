@@ -1,0 +1,15 @@
+[DeepSeekV4] Loading ROQ v4 checkpoint /mnt/models/roq/deepseek-v4.1-flash-v4-ultra.roq (TP=2, max_ctx=1048576)...
+[DeepSeekV4] Rank 0: allocating single 25.46 GiB contiguous GTT slab...
+[DeepSeekV4] Rank 0 loaded: 27.07 GB VRAM + 25.46 GB GTT (experts: 19 VRAM, 21 GTT, 0 staged)
+[DeepSeekV4] Rank 1: allocating single 25.46 GiB contiguous GTT slab...
+[DeepSeekV4] Rank 1 loaded: 27.07 GB VRAM + 25.46 GB GTT (experts: 19 VRAM, 21 GTT, 0 staged)
+Loaded 141 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+deepseek-v4.1-flash-v4-ultra.roq |  213.53 |  54.14 |  55.1146 |  0.00000 |   0.00% |   0.00% |       43.5 |       18.0 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 54.14 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (9.1 ms) | cap= 524288 | VRAM=54.14 GB | Live Sparse Decode = 12.4 tok/s (80.37 ms/tok)
+  [Ctx 1048500] grew=YES (28.2 ms) | cap=1048576 | VRAM=54.14 GB | Live Sparse Decode = 9.2 tok/s (108.28 ms/tok)

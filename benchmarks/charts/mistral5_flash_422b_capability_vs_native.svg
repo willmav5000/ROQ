@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="660" viewBox="0 0 1120 660">
+<defs><style>
+  .bg { fill: #faf8f5; }
+  .card { fill: #ffffff; stroke: #e5e1d8; stroke-width: 1.2; rx: 12; }
+  .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b91c1c; letter-spacing: 1.4px; }
+  .title { font: 700 23px Georgia, "Times New Roman", serif; fill: #111827; }
+  .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #4b5563; }
+  .kpi-lbl { font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; letter-spacing: 0.9px; }
+  .kpi-val { font: 700 23px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #111827; }
+  .kpi-val-red { font: 700 23px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #be123c; }
+  .kpi-sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #6b7280; }
+  .axis { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+  .cat { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1f2937; }
+  .val { font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1f2937; }
+  .leg { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #374151; }
+  .ptitle { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+</style></defs>
+<rect width="1120" height="660" class="bg"/>
+<text x="36" y="34" class="eyebrow">ROQ · AMD RDNA 4 (GFX1201) · MISTRAL-5 FLASH 422B-A24B CAPABILITY BENCHMARK</text>
+<text x="36" y="64" class="title">NemoChonk-Flash-422B — Pure-VRAM ROQ-Ultra (0 GB RAM) &amp; ROQ-Turbo vs Native (258 GB)</text>
+<text x="36" y="86" class="subtitle">ROQ-QT v2 (20-iter VEM + WAVA) + ReLU² Cauchy-Schwarz + Step-128 H_z GPTQ + 16.26% Dead-Neuron Compaction · 2× AMD R9700</text>
+<rect x="36" y="102" width="252" height="82" class="card"/>
+<text x="52" y="123" class="kpi-lbl">PURE-VRAM ULTRA (0 GB RAM)</text>
+<text x="52" y="154" class="kpi-val-red">100.2%</text>
+<text x="52" y="174" class="kpi-sub">90.0% vs 89.8% Native (53.8 GiB)</text>
+<rect x="304" y="102" width="252" height="82" class="card"/>
+<text x="320" y="123" class="kpi-lbl">ULTRA 6-SUITE (186 TASKS)</text>
+<text x="320" y="154" class="kpi-val">87.8%</text>
+<text x="320" y="174" class="kpi-sub">96% HE · 100% Tools · 100% Fin AIME · 85% GPQA</text>
+<rect x="572" y="102" width="252" height="82" class="card"/>
+<text x="588" y="123" class="kpi-lbl">ROQ-TURBO (81.6 GiB)</text>
+<text x="588" y="154" class="kpi-val">92.7%</text>
+<text x="588" y="174" class="kpi-sub">100% HumanEval · 98% GSM8K · 13.6 GiB &lt; EXL3</text>
+<rect x="840" y="102" width="252" height="82" class="card"/>
+<text x="856" y="123" class="kpi-lbl">PURE-VRAM COMPRESSION</text>
+<text x="856" y="154" class="kpi-val">4.47×</text>
+<text x="856" y="174" class="kpi-sub">258.26 GB → 57.73 GB (1.09 bpw · 58.3 tok/s)</text>
+<rect x="36" y="200" width="560" height="412" class="card"/>
+<text x="54" y="226" class="ptitle">Matched 4-Way vs Official Native (81 Identical Tasks)</text>
+<rect x="54" y="242" width="11" height="11" rx="2" fill="#64748b"/>
+<text x="70" y="252" class="leg">Official Native (4.90 bpw · 258.26 GB)</text>
+<rect x="319" y="242" width="11" height="11" rx="2" fill="#0ea5e9"/>
+<text x="335" y="252" class="leg">ROQ-Pro (2.62 bpw · 138.08 GB)</text>
+<rect x="54" y="260" width="11" height="11" rx="2" fill="#f97316"/>
+<text x="70" y="270" class="leg">ROQ-Turbo (1.66 bpw · 87.65 GB)</text>
+<rect x="319" y="260" width="11" height="11" rx="2" fill="#8b5cf6"/>
+<text x="335" y="270" class="leg">ROQ-Ultra (0 RAM) (1.09 bpw · 57.73 GB)</text>
+<line x1="82" y1="564.0" x2="578" y2="564.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="74" y="568.0" text-anchor="end" class="axis">0%</text>
+<line x1="82" y1="496.0" x2="578" y2="496.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="74" y="500.0" text-anchor="end" class="axis">25%</text>
+<line x1="82" y1="428.0" x2="578" y2="428.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="74" y="432.0" text-anchor="end" class="axis">50%</text>
+<line x1="82" y1="360.0" x2="578" y2="360.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="74" y="364.0" text-anchor="end" class="axis">75%</text>
+<line x1="82" y1="292.0" x2="578" y2="292.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="74" y="296.0" text-anchor="end" class="axis">100%</text>
+<rect x="89.6" y="292.0" width="18" height="272.0" rx="3" fill="#64748b"/>
+<text x="98.6" y="288.0" text-anchor="middle" class="val">100</text>
+<rect x="110.6" y="292.0" width="18" height="272.0" rx="3" fill="#0ea5e9"/>
+<text x="119.6" y="288.0" text-anchor="middle" class="val">100</text>
+<rect x="131.6" y="292.0" width="18" height="272.0" rx="3" fill="#f97316"/>
+<text x="140.6" y="288.0" text-anchor="middle" class="val">100</text>
+<rect x="152.6" y="292.0" width="18" height="272.0" rx="3" fill="#8b5cf6"/>
+<text x="161.6" y="288.0" text-anchor="middle" class="val">100</text>
+<text x="131.6" y="586" text-anchor="middle" class="cat">HumanEval</text>
+<rect x="188.8" y="302.9" width="18" height="261.1" rx="3" fill="#64748b"/>
+<text x="197.8" y="298.9" text-anchor="middle" class="val">96</text>
+<rect x="209.8" y="313.8" width="18" height="250.2" rx="3" fill="#0ea5e9"/>
+<text x="218.8" y="309.8" text-anchor="middle" class="val">92</text>
+<rect x="230.8" y="302.9" width="18" height="261.1" rx="3" fill="#f97316"/>
+<text x="239.8" y="298.9" text-anchor="middle" class="val">96</text>
+<rect x="251.8" y="324.6" width="18" height="239.4" rx="3" fill="#8b5cf6"/>
+<text x="260.8" y="320.6" text-anchor="middle" class="val">88</text>
+<text x="230.8" y="586" text-anchor="middle" class="cat">GSM8K</text>
+<rect x="288.0" y="346.4" width="18" height="217.6" rx="3" fill="#64748b"/>
+<text x="297.0" y="342.4" text-anchor="middle" class="val">80</text>
+<rect x="309.0" y="346.4" width="18" height="217.6" rx="3" fill="#0ea5e9"/>
+<text x="318.0" y="342.4" text-anchor="middle" class="val">80</text>
+<rect x="330.0" y="324.6" width="18" height="239.4" rx="3" fill="#f97316"/>
+<text x="339.0" y="320.6" text-anchor="middle" class="val">88</text>
+<rect x="351.0" y="368.2" width="18" height="195.8" rx="3" fill="#8b5cf6"/>
+<text x="360.0" y="364.2" text-anchor="middle" class="val">72</text>
+<text x="330.0" y="586" text-anchor="middle" class="cat">MMLU-Pro</text>
+<rect x="387.2" y="337.3" width="18" height="226.7" rx="3" fill="#64748b"/>
+<text x="396.2" y="333.3" text-anchor="middle" class="val">83</text>
+<rect x="408.2" y="337.3" width="18" height="226.7" rx="3" fill="#0ea5e9"/>
+<text x="417.2" y="333.3" text-anchor="middle" class="val">83</text>
+<rect x="429.2" y="292.0" width="18" height="272.0" rx="3" fill="#f97316"/>
+<text x="438.2" y="288.0" text-anchor="middle" class="val">100</text>
+<rect x="450.2" y="292.0" width="18" height="272.0" rx="3" fill="#8b5cf6"/>
+<text x="459.2" y="288.0" text-anchor="middle" class="val">100</text>
+<text x="429.2" y="586" text-anchor="middle" class="cat">Tools</text>
+<rect x="486.4" y="319.7" width="18" height="244.3" rx="3" fill="#64748b"/>
+<text x="495.4" y="315.7" text-anchor="middle" class="val">90</text>
+<rect x="507.4" y="322.4" width="18" height="241.6" rx="3" fill="#0ea5e9"/>
+<text x="516.4" y="318.4" text-anchor="middle" class="val">89</text>
+<rect x="528.4" y="302.9" width="18" height="261.1" rx="3" fill="#f97316"/>
+<text x="537.4" y="298.9" text-anchor="middle" class="val">96</text>
+<rect x="549.4" y="319.2" width="18" height="244.8" rx="3" fill="#8b5cf6"/>
+<text x="558.4" y="315.2" text-anchor="middle" class="val">90</text>
+<text x="528.4" y="586" text-anchor="middle" class="cat">4-Suite Mean</text>
+<rect x="614" y="200" width="470" height="412" class="card"/>
+<text x="632" y="226" class="ptitle">Full 6-Suite Matched (186 Tasks): Turbo vs Pure-VRAM Ultra</text>
+<rect x="632" y="242" width="11" height="11" rx="2" fill="#f97316"/>
+<text x="648" y="252" class="leg">ROQ-Turbo — 1.66 bpw · 87.65 GB (Mean 92.67%)</text>
+<rect x="632" y="260" width="11" height="11" rx="2" fill="#8b5cf6"/>
+<text x="648" y="270" class="leg">ROQ-Ultra (0 RAM) — 1.09 bpw · 57.73 GB (Mean 87.83%)</text>
+<line x1="658" y1="564.0" x2="1068" y2="564.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="650" y="568.0" text-anchor="end" class="axis">0%</text>
+<line x1="658" y1="496.0" x2="1068" y2="496.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="650" y="500.0" text-anchor="end" class="axis">25%</text>
+<line x1="658" y1="428.0" x2="1068" y2="428.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="650" y="432.0" text-anchor="end" class="axis">50%</text>
+<line x1="658" y1="360.0" x2="1068" y2="360.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="650" y="364.0" text-anchor="end" class="axis">75%</text>
+<line x1="658" y1="292.0" x2="1068" y2="292.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="650" y="296.0" text-anchor="end" class="axis">100%</text>
+<rect x="663.3" y="292.0" width="20" height="272.0" rx="3" fill="#f97316"/>
+<text x="673.3" y="288.0" text-anchor="middle" class="val">100</text>
+<rect x="687.3" y="302.9" width="20" height="261.1" rx="3" fill="#8b5cf6"/>
+<text x="697.3" y="298.9" text-anchor="middle" class="val">96</text>
+<text x="687.3" y="586" text-anchor="middle" class="cat">HE</text>
+<rect x="721.9" y="297.4" width="20" height="266.6" rx="3" fill="#f97316"/>
+<text x="731.9" y="293.4" text-anchor="middle" class="val">98</text>
+<rect x="745.9" y="313.8" width="20" height="250.2" rx="3" fill="#8b5cf6"/>
+<text x="755.9" y="309.8" text-anchor="middle" class="val">92</text>
+<text x="745.9" y="586" text-anchor="middle" class="cat">GSM8K</text>
+<rect x="780.4" y="324.6" width="20" height="239.4" rx="3" fill="#f97316"/>
+<text x="790.4" y="320.6" text-anchor="middle" class="val">88</text>
+<rect x="804.4" y="362.7" width="20" height="201.3" rx="3" fill="#8b5cf6"/>
+<text x="814.4" y="358.7" text-anchor="middle" class="val">74</text>
+<text x="804.4" y="586" text-anchor="middle" class="cat">MMLU</text>
+<rect x="839.0" y="319.2" width="20" height="244.8" rx="3" fill="#f97316"/>
+<text x="849.0" y="315.2" text-anchor="middle" class="val">90</text>
+<rect x="863.0" y="332.8" width="20" height="231.2" rx="3" fill="#8b5cf6"/>
+<text x="873.0" y="328.8" text-anchor="middle" class="val">85</text>
+<text x="863.0" y="586" text-anchor="middle" class="cat">GPQA</text>
+<rect x="897.6" y="346.4" width="20" height="217.6" rx="3" fill="#f97316"/>
+<text x="907.6" y="342.4" text-anchor="middle" class="val">80</text>
+<rect x="921.6" y="346.4" width="20" height="217.6" rx="3" fill="#8b5cf6"/>
+<text x="931.6" y="342.4" text-anchor="middle" class="val">80</text>
+<text x="921.6" y="586" text-anchor="middle" class="cat">AIME25</text>
+<rect x="956.1" y="292.0" width="20" height="272.0" rx="3" fill="#f97316"/>
+<text x="966.1" y="288.0" text-anchor="middle" class="val">100</text>
+<rect x="980.1" y="292.0" width="20" height="272.0" rx="3" fill="#8b5cf6"/>
+<text x="990.1" y="288.0" text-anchor="middle" class="val">100</text>
+<text x="980.1" y="586" text-anchor="middle" class="cat">Tools</text>
+<rect x="1014.7" y="311.9" width="20" height="252.1" rx="3" fill="#f97316"/>
+<text x="1024.7" y="307.9" text-anchor="middle" class="val">93</text>
+<rect x="1038.7" y="325.1" width="20" height="238.9" rx="3" fill="#8b5cf6"/>
+<text x="1048.7" y="321.1" text-anchor="middle" class="val">88</text>
+<text x="1038.7" y="586" text-anchor="middle" class="cat">Mean</text>
+<text x="36" y="644" class="foot">Reference: mistralai/NemoChonk-Flash-422B-A24B-Preview (258.26 GB native MXFP4/BF16) · Tekken v15 · Zero NaNs</text>
+<text x="1084" y="644" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
+</svg>

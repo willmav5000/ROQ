@@ -1,0 +1,1554 @@
+{
+  "model": "roq-inkling2-mini-turbo",
+  "reasoning_effort": "low",
+  "suites": {
+    "humaneval": {
+      "total": 50,
+      "passed": 44,
+      "finished": 44,
+      "finished_passed": 44,
+      "accuracy_pct": 88.0,
+      "finished_accuracy_pct": 100.0,
+      "total_tokens": 26094,
+      "elapsed_s": 110.7,
+      "agg_tok_s": 235.8,
+      "details": [
+        {
+          "id": "HumanEval/7",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 212,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/15",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 213,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/14",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 233,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/2",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 296,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/13",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 331,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/4",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 354,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/8",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 364,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/12",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 388,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/3",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 393,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/11",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 429,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/9",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 470,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/5",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 554,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/16",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 363,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/23",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 193,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/0",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 613,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/6",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 636,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/28",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 163,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/19",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 442,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/27",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 192,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/17",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 562,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/26",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 388,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/25",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 475,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/29",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 324,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/20",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 606,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/1",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 944,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/30",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 341,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/22",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 596,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/18",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 743,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/21",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 630,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/10",
+          "passed": false,
+          "finish_reason": "length",
+          "tokens": 1024,
+          "err": "AssertionError"
+        },
+        {
+          "id": "HumanEval/34",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 294,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/35",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 270,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/24",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 804,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/42",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 241,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/45",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 207,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/47",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 361,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/48",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 210,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/37",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 529,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/40",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 514,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/33",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 731,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/44",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 568,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/43",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 611,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/31",
+          "passed": false,
+          "finish_reason": "length",
+          "tokens": 1024,
+          "err": "AssertionError"
+        },
+        {
+          "id": "HumanEval/49",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 529,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/32",
+          "passed": false,
+          "finish_reason": "length",
+          "tokens": 1024,
+          "err": "TypeError: must be real number, not NoneType"
+        },
+        {
+          "id": "HumanEval/39",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 844,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/46",
+          "passed": true,
+          "finish_reason": "stop",
+          "tokens": 789,
+          "err": ""
+        },
+        {
+          "id": "HumanEval/36",
+          "passed": false,
+          "finish_reason": "length",
+          "tokens": 1024,
+          "err": "AssertionError"
+        },
+        {
+          "id": "HumanEval/38",
+          "passed": false,
+          "finish_reason": "length",
+          "tokens": 1024,
+          "err": "AssertionError"
+        },
+        {
+          "id": "HumanEval/41",
+          "passed": false,
+          "finish_reason": "length",
+          "tokens": 1024,
+          "err": "AssertionError"
+        }
+      ]
+    },
+    "gsm8k": {
+      "total": 50,
+      "passed": 48,
+      "finished": 49,
+      "finished_passed": 48,
+      "accuracy_pct": 96.0,
+      "finished_accuracy_pct": 97.96,
+      "total_tokens": 19109,
+      "elapsed_s": 78.8,
+      "agg_tok_s": 242.6,
+      "details": [
+        {
+          "id": "gsm8k_1",
+          "passed": true,
+          "pred": "3",
+          "gt": "3",
+          "finish_reason": "stop",
+          "tokens": 184
+        },
+        {
+          "id": "gsm8k_6",
+          "passed": true,
+          "pred": "260",
+          "gt": "260",
+          "finish_reason": "stop",
+          "tokens": 187
+        },
+        {
+          "id": "gsm8k_3",
+          "passed": true,
+          "pred": "540",
+          "gt": "540",
+          "finish_reason": "stop",
+          "tokens": 223
+        },
+        {
+          "id": "gsm8k_10",
+          "passed": true,
+          "pred": "366",
+          "gt": "366",
+          "finish_reason": "stop",
+          "tokens": 243
+        },
+        {
+          "id": "gsm8k_11",
+          "passed": true,
+          "pred": "694",
+          "gt": "694",
+          "finish_reason": "stop",
+          "tokens": 247
+        },
+        {
+          "id": "gsm8k_9",
+          "passed": true,
+          "pred": "460",
+          "gt": "460",
+          "finish_reason": "stop",
+          "tokens": 303
+        },
+        {
+          "id": "gsm8k_0",
+          "passed": true,
+          "pred": "18",
+          "gt": "18",
+          "finish_reason": "stop",
+          "tokens": 342
+        },
+        {
+          "id": "gsm8k_14",
+          "passed": true,
+          "pred": "60",
+          "gt": "60",
+          "finish_reason": "stop",
+          "tokens": 367
+        },
+        {
+          "id": "gsm8k_4",
+          "passed": true,
+          "pred": "20",
+          "gt": "20",
+          "finish_reason": "stop",
+          "tokens": 396
+        },
+        {
+          "id": "gsm8k_13",
+          "passed": true,
+          "pred": "18",
+          "gt": "18",
+          "finish_reason": "stop",
+          "tokens": 427
+        },
+        {
+          "id": "gsm8k_5",
+          "passed": true,
+          "pred": "64",
+          "gt": "64",
+          "finish_reason": "stop",
+          "tokens": 441
+        },
+        {
+          "id": "gsm8k_18",
+          "passed": true,
+          "pred": "7",
+          "gt": "7",
+          "finish_reason": "stop",
+          "tokens": 223
+        },
+        {
+          "id": "gsm8k_7",
+          "passed": true,
+          "pred": "160",
+          "gt": "160",
+          "finish_reason": "stop",
+          "tokens": 446
+        },
+        {
+          "id": "gsm8k_15",
+          "passed": true,
+          "pred": "125",
+          "gt": "125",
+          "finish_reason": "stop",
+          "tokens": 461
+        },
+        {
+          "id": "gsm8k_17",
+          "passed": true,
+          "pred": "57500",
+          "gt": "57500",
+          "finish_reason": "stop",
+          "tokens": 323
+        },
+        {
+          "id": "gsm8k_22",
+          "passed": true,
+          "pred": "7",
+          "gt": "7",
+          "finish_reason": "stop",
+          "tokens": 246
+        },
+        {
+          "id": "gsm8k_8",
+          "passed": true,
+          "pred": "45",
+          "gt": "45",
+          "finish_reason": "stop",
+          "tokens": 598
+        },
+        {
+          "id": "gsm8k_2",
+          "passed": true,
+          "pred": "70000",
+          "gt": "70000",
+          "finish_reason": "stop",
+          "tokens": 627
+        },
+        {
+          "id": "gsm8k_19",
+          "passed": true,
+          "pred": "6",
+          "gt": "6",
+          "finish_reason": "stop",
+          "tokens": 387
+        },
+        {
+          "id": "gsm8k_23",
+          "passed": true,
+          "pred": "8",
+          "gt": "8",
+          "finish_reason": "stop",
+          "tokens": 306
+        },
+        {
+          "id": "gsm8k_24",
+          "passed": true,
+          "pred": "26",
+          "gt": "26",
+          "finish_reason": "stop",
+          "tokens": 295
+        },
+        {
+          "id": "gsm8k_26",
+          "passed": true,
+          "pred": "243",
+          "gt": "243",
+          "finish_reason": "stop",
+          "tokens": 258
+        },
+        {
+          "id": "gsm8k_28",
+          "passed": true,
+          "pred": "25",
+          "gt": "25",
+          "finish_reason": "stop",
+          "tokens": 264
+        },
+        {
+          "id": "gsm8k_21",
+          "passed": true,
+          "pred": "14",
+          "gt": "14",
+          "finish_reason": "stop",
+          "tokens": 410
+        },
+        {
+          "id": "gsm8k_27",
+          "passed": true,
+          "pred": "16",
+          "gt": "16",
+          "finish_reason": "stop",
+          "tokens": 276
+        },
+        {
+          "id": "gsm8k_16",
+          "passed": true,
+          "pred": "230",
+          "gt": "230",
+          "finish_reason": "stop",
+          "tokens": 540
+        },
+        {
+          "id": "gsm8k_25",
+          "passed": true,
+          "pred": "2",
+          "gt": "2",
+          "finish_reason": "stop",
+          "tokens": 302
+        },
+        {
+          "id": "gsm8k_12",
+          "passed": true,
+          "pred": "13",
+          "gt": "13",
+          "finish_reason": "stop",
+          "tokens": 731
+        },
+        {
+          "id": "gsm8k_30",
+          "passed": true,
+          "pred": "109",
+          "gt": "109",
+          "finish_reason": "stop",
+          "tokens": 262
+        },
+        {
+          "id": "gsm8k_29",
+          "passed": true,
+          "pred": "104",
+          "gt": "104",
+          "finish_reason": "stop",
+          "tokens": 324
+        },
+        {
+          "id": "gsm8k_34",
+          "passed": true,
+          "pred": "23",
+          "gt": "23",
+          "finish_reason": "stop",
+          "tokens": 198
+        },
+        {
+          "id": "gsm8k_20",
+          "passed": true,
+          "pred": "15",
+          "gt": "15",
+          "finish_reason": "stop",
+          "tokens": 586
+        },
+        {
+          "id": "gsm8k_32",
+          "passed": true,
+          "pred": "35",
+          "gt": "35",
+          "finish_reason": "stop",
+          "tokens": 257
+        },
+        {
+          "id": "gsm8k_35",
+          "passed": true,
+          "pred": "9",
+          "gt": "9",
+          "finish_reason": "stop",
+          "tokens": 199
+        },
+        {
+          "id": "gsm8k_33",
+          "passed": true,
+          "pred": "70",
+          "gt": "70",
+          "finish_reason": "stop",
+          "tokens": 253
+        },
+        {
+          "id": "gsm8k_31",
+          "passed": true,
+          "pred": "80",
+          "gt": "80",
+          "finish_reason": "stop",
+          "tokens": 316
+        },
+        {
+          "id": "gsm8k_42",
+          "passed": true,
+          "pred": "26",
+          "gt": "26",
+          "finish_reason": "stop",
+          "tokens": 181
+        },
+        {
+          "id": "gsm8k_49",
+          "passed": true,
+          "pred": "30",
+          "gt": "30",
+          "finish_reason": "stop",
+          "tokens": 176
+        },
+        {
+          "id": "gsm8k_48",
+          "passed": true,
+          "pred": "8",
+          "gt": "8",
+          "finish_reason": "stop",
+          "tokens": 224
+        },
+        {
+          "id": "gsm8k_36",
+          "passed": true,
+          "pred": "75",
+          "gt": "75",
+          "finish_reason": "stop",
+          "tokens": 402
+        },
+        {
+          "id": "gsm8k_43",
+          "passed": true,
+          "pred": "48",
+          "gt": "48",
+          "finish_reason": "stop",
+          "tokens": 395
+        },
+        {
+          "id": "gsm8k_37",
+          "passed": true,
+          "pred": "2",
+          "gt": "2",
+          "finish_reason": "stop",
+          "tokens": 439
+        },
+        {
+          "id": "gsm8k_46",
+          "passed": true,
+          "pred": "163",
+          "gt": "163",
+          "finish_reason": "stop",
+          "tokens": 370
+        },
+        {
+          "id": "gsm8k_47",
+          "passed": true,
+          "pred": "800",
+          "gt": "800",
+          "finish_reason": "stop",
+          "tokens": 373
+        },
+        {
+          "id": "gsm8k_44",
+          "passed": true,
+          "pred": "20",
+          "gt": "20",
+          "finish_reason": "stop",
+          "tokens": 449
+        },
+        {
+          "id": "gsm8k_38",
+          "passed": true,
+          "pred": "10",
+          "gt": "10",
+          "finish_reason": "stop",
+          "tokens": 626
+        },
+        {
+          "id": "gsm8k_45",
+          "passed": true,
+          "pred": "104",
+          "gt": "104",
+          "finish_reason": "stop",
+          "tokens": 559
+        },
+        {
+          "id": "gsm8k_39",
+          "passed": true,
+          "pred": "18",
+          "gt": "18",
+          "finish_reason": "stop",
+          "tokens": 645
+        },
+        {
+          "id": "gsm8k_40",
+          "passed": false,
+          "pred": "12",
+          "gt": "8",
+          "finish_reason": "stop",
+          "tokens": 798
+        },
+        {
+          "id": "gsm8k_41",
+          "passed": false,
+          "pred": null,
+          "gt": "200",
+          "finish_reason": "length",
+          "tokens": 1024
+        }
+      ]
+    },
+    "mmlu_pro": {
+      "total": 50,
+      "passed": 33,
+      "finished": 49,
+      "finished_passed": 33,
+      "accuracy_pct": 66.0,
+      "finished_accuracy_pct": 67.35,
+      "total_tokens": 34773,
+      "elapsed_s": 175.9,
+      "agg_tok_s": 197.7,
+      "details": [
+        {
+          "id": "mmlu_70",
+          "category": "business",
+          "passed": true,
+          "pred": "I",
+          "gt": "I",
+          "finish_reason": "stop",
+          "tokens": 72
+        },
+        {
+          "id": "mmlu_75",
+          "category": "business",
+          "passed": true,
+          "pred": "A",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 105
+        },
+        {
+          "id": "mmlu_77",
+          "category": "business",
+          "passed": true,
+          "pred": "J",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 158
+        },
+        {
+          "id": "mmlu_73",
+          "category": "business",
+          "passed": false,
+          "pred": "H",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 166
+        },
+        {
+          "id": "mmlu_78",
+          "category": "business",
+          "passed": true,
+          "pred": "E",
+          "gt": "E",
+          "finish_reason": "stop",
+          "tokens": 98
+        },
+        {
+          "id": "mmlu_74",
+          "category": "business",
+          "passed": true,
+          "pred": "G",
+          "gt": "G",
+          "finish_reason": "stop",
+          "tokens": 216
+        },
+        {
+          "id": "mmlu_79",
+          "category": "business",
+          "passed": true,
+          "pred": "F",
+          "gt": "F",
+          "finish_reason": "stop",
+          "tokens": 101
+        },
+        {
+          "id": "mmlu_80",
+          "category": "business",
+          "passed": true,
+          "pred": "E",
+          "gt": "E",
+          "finish_reason": "stop",
+          "tokens": 120
+        },
+        {
+          "id": "mmlu_869",
+          "category": "law",
+          "passed": false,
+          "pred": "I",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 297
+        },
+        {
+          "id": "mmlu_867",
+          "category": "law",
+          "passed": true,
+          "pred": "B",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 324
+        },
+        {
+          "id": "mmlu_82",
+          "category": "business",
+          "passed": true,
+          "pred": "J",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 60
+        },
+        {
+          "id": "mmlu_71",
+          "category": "business",
+          "passed": true,
+          "pred": "F",
+          "gt": "F",
+          "finish_reason": "stop",
+          "tokens": 410
+        },
+        {
+          "id": "mmlu_72",
+          "category": "business",
+          "passed": true,
+          "pred": "J",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 504
+        },
+        {
+          "id": "mmlu_875",
+          "category": "law",
+          "passed": false,
+          "pred": "D",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 339
+        },
+        {
+          "id": "mmlu_866",
+          "category": "law",
+          "passed": false,
+          "pred": "G",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 610
+        },
+        {
+          "id": "mmlu_81",
+          "category": "business",
+          "passed": false,
+          "pred": "C",
+          "gt": "G",
+          "finish_reason": "stop",
+          "tokens": 405
+        },
+        {
+          "id": "mmlu_83",
+          "category": "business",
+          "passed": false,
+          "pred": "B",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 313
+        },
+        {
+          "id": "mmlu_85",
+          "category": "business",
+          "passed": true,
+          "pred": "J",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 83
+        },
+        {
+          "id": "mmlu_84",
+          "category": "business",
+          "passed": true,
+          "pred": "F",
+          "gt": "F",
+          "finish_reason": "stop",
+          "tokens": 309
+        },
+        {
+          "id": "mmlu_76",
+          "category": "business",
+          "passed": true,
+          "pred": "D",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 851
+        },
+        {
+          "id": "mmlu_878",
+          "category": "law",
+          "passed": true,
+          "pred": "H",
+          "gt": "H",
+          "finish_reason": "stop",
+          "tokens": 579
+        },
+        {
+          "id": "mmlu_881",
+          "category": "law",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 319
+        },
+        {
+          "id": "mmlu_871",
+          "category": "law",
+          "passed": false,
+          "pred": "J",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 1084
+        },
+        {
+          "id": "mmlu_87",
+          "category": "business",
+          "passed": true,
+          "pred": "A",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 339
+        },
+        {
+          "id": "mmlu_89",
+          "category": "business",
+          "passed": true,
+          "pred": "D",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 203
+        },
+        {
+          "id": "mmlu_879",
+          "category": "law",
+          "passed": true,
+          "pred": "A",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 944
+        },
+        {
+          "id": "mmlu_874",
+          "category": "law",
+          "passed": false,
+          "pred": "B",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 1284
+        },
+        {
+          "id": "mmlu_88",
+          "category": "business",
+          "passed": true,
+          "pred": "B",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 498
+        },
+        {
+          "id": "mmlu_872",
+          "category": "law",
+          "passed": true,
+          "pred": "G",
+          "gt": "G",
+          "finish_reason": "stop",
+          "tokens": 1425
+        },
+        {
+          "id": "mmlu_884",
+          "category": "law",
+          "passed": true,
+          "pred": "B",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 469
+        },
+        {
+          "id": "mmlu_870",
+          "category": "law",
+          "passed": false,
+          "pred": "F",
+          "gt": "E",
+          "finish_reason": "stop",
+          "tokens": 1478
+        },
+        {
+          "id": "mmlu_876",
+          "category": "law",
+          "passed": true,
+          "pred": "I",
+          "gt": "I",
+          "finish_reason": "stop",
+          "tokens": 1282
+        },
+        {
+          "id": "mmlu_91",
+          "category": "business",
+          "passed": true,
+          "pred": "I",
+          "gt": "I",
+          "finish_reason": "stop",
+          "tokens": 150
+        },
+        {
+          "id": "mmlu_886",
+          "category": "law",
+          "passed": true,
+          "pred": "A",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 191
+        },
+        {
+          "id": "mmlu_885",
+          "category": "law",
+          "passed": false,
+          "pred": "B",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 460
+        },
+        {
+          "id": "mmlu_887",
+          "category": "law",
+          "passed": false,
+          "pred": "D",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 249
+        },
+        {
+          "id": "mmlu_882",
+          "category": "law",
+          "passed": true,
+          "pred": "G",
+          "gt": "G",
+          "finish_reason": "stop",
+          "tokens": 973
+        },
+        {
+          "id": "mmlu_889",
+          "category": "law",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 289
+        },
+        {
+          "id": "mmlu_93",
+          "category": "business",
+          "passed": true,
+          "pred": "H",
+          "gt": "H",
+          "finish_reason": "stop",
+          "tokens": 360
+        },
+        {
+          "id": "mmlu_890",
+          "category": "law",
+          "passed": false,
+          "pred": "C",
+          "gt": "G",
+          "finish_reason": "stop",
+          "tokens": 300
+        },
+        {
+          "id": "mmlu_880",
+          "category": "law",
+          "passed": true,
+          "pred": "D",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 1360
+        },
+        {
+          "id": "mmlu_883",
+          "category": "law",
+          "passed": false,
+          "pred": "G",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 1097
+        },
+        {
+          "id": "mmlu_90",
+          "category": "business",
+          "passed": true,
+          "pred": "J",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 674
+        },
+        {
+          "id": "mmlu_94",
+          "category": "business",
+          "passed": true,
+          "pred": "J",
+          "gt": "J",
+          "finish_reason": "stop",
+          "tokens": 431
+        },
+        {
+          "id": "mmlu_868",
+          "category": "law",
+          "passed": false,
+          "pred": "A",
+          "gt": "F",
+          "finish_reason": "stop",
+          "tokens": 2009
+        },
+        {
+          "id": "mmlu_888",
+          "category": "law",
+          "passed": false,
+          "pred": "C",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 577
+        },
+        {
+          "id": "mmlu_92",
+          "category": "business",
+          "passed": false,
+          "pred": "A",
+          "gt": "E",
+          "finish_reason": "stop",
+          "tokens": 859
+        },
+        {
+          "id": "mmlu_873",
+          "category": "law",
+          "passed": true,
+          "pred": "E",
+          "gt": "E",
+          "finish_reason": "stop",
+          "tokens": 2353
+        },
+        {
+          "id": "mmlu_86",
+          "category": "business",
+          "passed": true,
+          "pred": "F",
+          "gt": "F",
+          "finish_reason": "stop",
+          "tokens": 2900
+        },
+        {
+          "id": "mmlu_877",
+          "category": "law",
+          "passed": false,
+          "pred": "",
+          "gt": "I",
+          "finish_reason": "length",
+          "tokens": 4096
+        }
+      ]
+    },
+    "gpqa_diamond": {
+      "total": 20,
+      "passed": 13,
+      "finished": 17,
+      "finished_passed": 13,
+      "accuracy_pct": 65.0,
+      "finished_accuracy_pct": 76.47,
+      "total_tokens": 43252,
+      "elapsed_s": 272.8,
+      "agg_tok_s": 158.5,
+      "details": [
+        {
+          "id": "gpqa_3",
+          "passed": true,
+          "pred": "D",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 328
+        },
+        {
+          "id": "gpqa_1",
+          "passed": true,
+          "pred": "D",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 392
+        },
+        {
+          "id": "gpqa_2",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 862
+        },
+        {
+          "id": "gpqa_8",
+          "passed": false,
+          "pred": "D",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 1578
+        },
+        {
+          "id": "gpqa_5",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 2092
+        },
+        {
+          "id": "gpqa_4",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 2218
+        },
+        {
+          "id": "gpqa_7",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 2124
+        },
+        {
+          "id": "gpqa_12",
+          "passed": false,
+          "pred": "B",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 466
+        },
+        {
+          "id": "gpqa_11",
+          "passed": false,
+          "pred": "D",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 1162
+        },
+        {
+          "id": "gpqa_14",
+          "passed": true,
+          "pred": "A",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 707
+        },
+        {
+          "id": "gpqa_13",
+          "passed": true,
+          "pred": "B",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 1171
+        },
+        {
+          "id": "gpqa_17",
+          "passed": true,
+          "pred": "B",
+          "gt": "B",
+          "finish_reason": "stop",
+          "tokens": 728
+        },
+        {
+          "id": "gpqa_16",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 1049
+        },
+        {
+          "id": "gpqa_9",
+          "passed": true,
+          "pred": "D",
+          "gt": "D",
+          "finish_reason": "stop",
+          "tokens": 4110
+        },
+        {
+          "id": "gpqa_15",
+          "passed": false,
+          "pred": "B",
+          "gt": "A",
+          "finish_reason": "stop",
+          "tokens": 1945
+        },
+        {
+          "id": "gpqa_6",
+          "passed": false,
+          "pred": "",
+          "gt": "A",
+          "finish_reason": "length",
+          "tokens": 6144
+        },
+        {
+          "id": "gpqa_20",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 1271
+        },
+        {
+          "id": "gpqa_18",
+          "passed": true,
+          "pred": "C",
+          "gt": "C",
+          "finish_reason": "stop",
+          "tokens": 2617
+        },
+        {
+          "id": "gpqa_10",
+          "passed": false,
+          "pred": "",
+          "gt": "B",
+          "finish_reason": "length",
+          "tokens": 6144
+        },
+        {
+          "id": "gpqa_19",
+          "passed": false,
+          "pred": "",
+          "gt": "D",
+          "finish_reason": "length",
+          "tokens": 6144
+        }
+      ]
+    },
+    "aime2025": {
+      "total": 10,
+      "passed": 8,
+      "finished": 8,
+      "finished_passed": 8,
+      "accuracy_pct": 80.0,
+      "finished_accuracy_pct": 100.0,
+      "total_tokens": 37367,
+      "elapsed_s": 243.6,
+      "agg_tok_s": 153.4,
+      "details": [
+        {
+          "id": "aime25_1",
+          "passed": true,
+          "pred": "70",
+          "gt": "70",
+          "finish_reason": "stop",
+          "tokens": 567
+        },
+        {
+          "id": "aime25_6",
+          "passed": true,
+          "pred": "504",
+          "gt": "504",
+          "finish_reason": "stop",
+          "tokens": 675
+        },
+        {
+          "id": "aime25_4",
+          "passed": true,
+          "pred": "117",
+          "gt": "117",
+          "finish_reason": "stop",
+          "tokens": 1248
+        },
+        {
+          "id": "aime25_5",
+          "passed": true,
+          "pred": "279",
+          "gt": "279",
+          "finish_reason": "stop",
+          "tokens": 2230
+        },
+        {
+          "id": "aime25_8",
+          "passed": true,
+          "pred": "77",
+          "gt": "77",
+          "finish_reason": "stop",
+          "tokens": 2088
+        },
+        {
+          "id": "aime25_7",
+          "passed": true,
+          "pred": "821",
+          "gt": "821",
+          "finish_reason": "stop",
+          "tokens": 3551
+        },
+        {
+          "id": "aime25_2",
+          "passed": true,
+          "pred": "588",
+          "gt": "588",
+          "finish_reason": "stop",
+          "tokens": 4535
+        },
+        {
+          "id": "aime25_3",
+          "passed": false,
+          "pred": null,
+          "gt": "16",
+          "finish_reason": "length",
+          "tokens": 8192
+        },
+        {
+          "id": "aime25_10",
+          "passed": true,
+          "pred": "81",
+          "gt": "81",
+          "finish_reason": "stop",
+          "tokens": 6089
+        },
+        {
+          "id": "aime25_9",
+          "passed": false,
+          "pred": "",
+          "gt": "62",
+          "finish_reason": "length",
+          "tokens": 8192
+        }
+      ]
+    },
+    "tools": {
+      "total": 6,
+      "passed": 2,
+      "finished": 6,
+      "finished_passed": 2,
+      "accuracy_pct": 33.33,
+      "finished_accuracy_pct": 33.33,
+      "total_tokens": 0,
+      "elapsed_s": 8.8,
+      "agg_tok_s": 0.0,
+      "details": [
+        {
+          "id": "go_inspect",
+          "passed": true,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "id": "read_lines",
+          "passed": false,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "id": "write_go",
+          "passed": false,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "id": "git_status",
+          "passed": false,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "id": "multi_turn",
+          "passed": false,
+          "finish_reason": "tool_calls"
+        },
+        {
+          "id": "no_tool_needed",
+          "passed": true,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  }
+}

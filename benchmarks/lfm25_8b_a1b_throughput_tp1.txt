@@ -1,0 +1,27 @@
+Loaded 5979 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[LFM2.5-8B-A1B] ROQ Rank 0 loaded (4.79 GiB VRAM)
+lfm2.5-8b-a1b-max.roq        |    4.88 |   5.15 |   9.6622 |  0.00000 |   0.00% |   0.00% |     1776.7 |      263.0 |        0.0 (acc=0%)
+[LFM2.5-8B-A1B] ROQ Rank 0 loaded (4.26 GiB VRAM)
+lfm2.5-8b-a1b-v4-pro.roq     |    4.38 |   4.57 |   9.5136 |  0.00000 |   0.00% |   0.00% |     3013.5 |      336.2 |        0.0 (acc=0%)
+[LFM2.5-8B-A1B] ROQ Rank 0 loaded (3.69 GiB VRAM)
+lfm2.5-8b-a1b-v4-turbo.roq   |    3.80 |   3.97 |  10.4478 |  0.00000 |   0.00% |   0.00% |     3028.7 |      369.2 |        0.0 (acc=0%)
+[LFM2.5-8B-A1B] ROQ Rank 0 loaded (2.25 GiB VRAM)
+lfm2.5-8b-a1b-v4-ultra.roq   |    2.29 |   2.42 |  14.2367 |  0.00000 |   0.00% |   0.00% |     3571.2 |      395.3 |        0.0 (acc=0%)
+[LFM2.5-8B-A1B] ROQ Rank 0 loaded (1.94 GiB VRAM)
+lfm2.5-8b-a1b-v4-nano.roq    |    1.97 |   2.09 |  27.0128 |  0.00000 |   0.00% |   0.00% |     3591.1 |      437.3 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 2.09 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (2.2 ms) | cap= 524288 | VRAM=2.09 GB | Live Sparse Decode = 72.7 tok/s (13.75 ms/tok)
+  [Ctx 1048500] grew=YES (8.7 ms) | cap=1048576 | VRAM=2.09 GB | Live Sparse Decode = 20.6 tok/s (48.47 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |        439.0 |        439.0 |       2.28 |     2.09 |  Okay, let me try to understand what the que
+4        |       1000.9 |        250.2 |       4.00 |     2.09 |  Okay, let me try to understand what the que
+8        |       1278.8 |        159.9 |       6.26 |     2.09 |  Okay, let me try to understand what the que
+16       |       2266.8 |        141.7 |       7.06 |     2.09 |  Okay, let me try to understand what the que
+32       |       3485.0 |        108.9 |       9.18 |     2.09 |  Okay, let me try to understand what the que

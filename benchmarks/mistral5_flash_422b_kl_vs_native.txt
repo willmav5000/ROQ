@@ -1,0 +1,59 @@
+[Mistral5] Loading native MXFP4/BF16 reference (52 blocks: 40 GDP + 12 DSA + 36 MoE + 4 Dense) on TP=2...
+[Mistral5] Rank 0 loaded (25.81 GB VRAM, 25.06 GB Pinned GTT)
+[Mistral5] Rank 1 loaded (25.81 GB VRAM, 22.31 GB Pinned GTT)
+[Mistral5] MoE placement: 4/36 VRAM, 8/36 Pinned GTT Zero-Copy, 24/36 Host-Staged | HIP Graph: OFF (staged)
+=== [Reference] Official BF16 mistral5 (/mnt/models/NemoChonk-Flash-422B-A24B-Preview) across 6 domains ===
+  [BF16] Tools              | toks= 511 | PPL=  1.8035
+  [BF16] Code               | toks= 511 | PPL=  1.1108
+  [BF16] Math               | toks= 511 | PPL=  1.0792
+  [BF16] Science            | toks= 511 | PPL=  2.1781
+  [BF16] MMLU-Pro           | toks= 511 | PPL=  2.0530
+  [BF16] WikiText-2         | toks= 511 | PPL=  2.2815
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-flash-422b-pro.roq (138.08 GB, TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (26.48 GB VRAM, 26.01 GB Pinned GTT)
+[Mistral5] Rank 1 loaded (26.48 GB VRAM, 25.28 GB Pinned GTT)
+[Mistral5] MoE placement: 15/36 VRAM, 14/36 Pinned GTT Zero-Copy, 7/36 Host-Staged | HIP Graph: OFF (staged)
+=== Multi-Domain Held-Out Quality: nemochonk-flash-422b-pro.roq (138.08 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |   511 |   1.8035 |   1.8915 |   +4.88% |  0.04570 |  94.52% |  99.80%
+Code               |   511 |   1.1108 |   1.1591 |   +4.35% |  0.05372 |  97.65% | 100.00%
+Math               |   511 |   1.0792 |   1.1272 |   +4.45% |  0.04961 |  97.85% | 100.00%
+Science            |   511 |   2.1781 |   2.5309 |  +16.20% |  0.23651 |  85.32% |  98.63%
+MMLU-Pro           |   511 |   2.0530 |   2.3816 |  +16.01% |  0.21233 |  88.45% |  98.83%
+WikiText-2         |   511 |   2.2815 |   2.9086 |  +27.49% |  0.31862 |  81.60% |  96.28%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  3066 |   1.6746 |   1.8741 |  +11.91% |  0.15275 |  90.90% |  98.92%
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-flash-422b-turbo.roq (87.65 GB, TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (25.91 GB VRAM, 15.77 GB Pinned GTT)
+[Mistral5] Rank 1 loaded (25.91 GB VRAM, 15.03 GB Pinned GTT)
+[Mistral5] MoE placement: 23/36 VRAM, 13/36 Pinned GTT Zero-Copy, 0/36 Host-Staged | HIP Graph: ON
+=== Multi-Domain Held-Out Quality: nemochonk-flash-422b-turbo.roq (87.65 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |   511 |   1.8035 |   1.9082 |   +5.80% |  0.12903 |  92.56% |  99.61%
+Code               |   511 |   1.1108 |   1.3106 |  +17.99% |  0.18447 |  94.52% |  99.41%
+Math               |   511 |   1.0792 |   1.2260 |  +13.60% |  0.13468 |  95.89% | 100.00%
+Science            |   511 |   2.1781 |   3.1151 |  +43.02% |  0.50285 |  79.84% |  95.50%
+MMLU-Pro           |   511 |   2.0530 |   2.5809 |  +25.71% |  0.36778 |  83.17% |  96.67%
+WikiText-2         |   511 |   2.2815 |   3.6699 |  +60.86% |  0.53682 |  78.86% |  93.93%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  3066 |   1.6746 |   2.1187 |  +26.52% |  0.30927 |  87.48% |  97.52%
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-flash-422b-ultra.roq (57.73 GB, TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (27.72 GB VRAM, 0.00 GB Pinned GTT)
+[Mistral5] Rank 1 loaded (27.72 GB VRAM, 0.00 GB Pinned GTT)
+=== Multi-Domain Held-Out Quality: nemochonk-flash-422b-ultra.roq (57.73 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |   511 |   1.8035 |   2.2164 |  +22.90% |  0.32801 |  86.30% |  97.46%
+Code               |   511 |   1.1108 |   2.0197 |  +81.82% |  0.61292 |  82.97% |  94.91%
+Math               |   511 |   1.0792 |   1.6877 |  +56.39% |  0.47583 |  86.50% |  97.65%
+Science            |   511 |   2.1781 |   4.2305 |  +94.22% |  0.84597 |  70.25% |  91.00%
+MMLU-Pro           |   511 |   2.0530 |   3.7941 |  +84.81% |  0.80401 |  70.45% |  91.98%
+WikiText-2         |   511 |   2.2815 |   5.1733 | +126.75% |  0.97630 |  66.54% |  89.82%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  3066 |   1.6746 |   2.9258 |  +74.71% |  0.67384 |  77.17% |  93.80%
+

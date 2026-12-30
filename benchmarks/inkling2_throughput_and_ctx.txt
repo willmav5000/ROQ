@@ -1,0 +1,51 @@
+=== THROUGHPUT + BATCH + 1M CTX (TP=2) ===
+Loaded 1162 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-max.roq (TP=2, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (8.99 GB VRAM)
+[Inkling2] Rank 1 loaded (8.99 GB VRAM)
+inkling2-mini-max.roq        |   17.43 |  17.98 |   2.7630 |  0.00000 |   0.00% |   0.00% |      396.9 |       86.9 |        0.0 (acc=0%)
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-pro.roq (TP=2, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (7.44 GB VRAM)
+[Inkling2] Rank 1 loaded (7.44 GB VRAM)
+inkling2-mini-pro.roq        |   14.33 |  14.88 |   2.7684 |  0.00000 |   0.00% |   0.00% |      402.3 |       87.3 |        0.0 (acc=0%)
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-turbo.roq (TP=2, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (5.64 GB VRAM)
+[Inkling2] Rank 1 loaded (5.64 GB VRAM)
+inkling2-mini-turbo.roq      |   10.95 |  11.27 |   2.7363 |  0.00000 |   0.00% |   0.00% |      443.4 |       89.2 |        0.0 (acc=0%)
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-ultra.roq (TP=2, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (4.57 GB VRAM)
+[Inkling2] Rank 1 loaded (4.59 GB VRAM)
+inkling2-mini-ultra.roq      |    8.85 |   9.17 |   2.8789 |  0.00000 |   0.00% |   0.00% |      451.6 |       93.5 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 9.17 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (27.2 ms) | cap= 524288 | VRAM=9.17 GB | Live Sparse Decode = 29.7 tok/s (33.62 ms/tok)
+  [Ctx 1048500] grew=YES (56.6 ms) | cap=1048576 | VRAM=9.17 GB | Live Sparse Decode = 10.3 tok/s (97.54 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |         96.3 |         96.3 |      10.38 |     9.17 | <|content_thinking|>The user asks for a summ
+4        |        201.8 |         50.5 |      19.82 |     9.17 | <|content_thinking|>The user asks for a summ
+8        |        227.5 |         28.4 |      35.16 |     9.17 | <|content_thinking|>The user asks for a summ
+16       |        343.7 |         21.5 |      46.55 |     9.17 | <|content_thinking|>The user asks for a summ
+32       |        413.2 |         12.9 |      77.45 |     9.17 | <|content_thinking|>The user asks for a summ
+=== SINGLE-GPU TP=1 THROUGHPUT ===
+Loaded 1162 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-max.roq (TP=1, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (17.43 GB VRAM)
+inkling2-mini-max.roq        |   17.43 |  17.43 |   2.7576 |  0.00000 |   0.00% |   0.00% |      245.2 |       74.0 |        0.0 (acc=0%)
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-pro.roq (TP=1, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (14.33 GB VRAM)
+inkling2-mini-pro.roq        |   14.33 |  14.33 |   2.7664 |  0.00000 |   0.00% |   0.00% |      251.4 |       75.1 |        0.0 (acc=0%)
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-turbo.roq (TP=1, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (10.95 GB VRAM)
+inkling2-mini-turbo.roq      |   10.95 |  10.95 |   2.7302 |  0.00000 |   0.00% |   0.00% |      280.3 |       77.6 |        0.0 (acc=0%)
+[Inkling2] Loading ROQ checkpoint /mnt/models/roq/inkling2-mini-ultra.roq (TP=1, KV=FP8, max_ctx=32768)...
+[Inkling2] Rank 0 loaded (8.84 GB VRAM)
+inkling2-mini-ultra.roq      |    8.85 |   8.84 |   2.8768 |  0.00000 |   0.00% |   0.00% |      288.7 |       84.4 |        0.0 (acc=0%)

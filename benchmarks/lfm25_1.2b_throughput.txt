@@ -1,0 +1,25 @@
+Loaded 6328 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[LFM2.5-1.2B] ROQ Rank 0 loaded (1.26 GiB VRAM)
+lfm2.5-1.2b-max.roq          |    1.21 |   1.35 |  10.1746 |  0.00000 |   0.00% |   0.00% |     3728.9 |      403.0 |        0.0 (acc=0%)
+[LFM2.5-1.2B] ROQ Rank 0 loaded (0.72 GiB VRAM)
+lfm2.5-1.2b-v4-pro.roq       |    0.68 |   0.78 |   9.9444 |  0.00000 |   0.00% |   0.00% |     5681.7 |      505.4 |        0.0 (acc=0%)
+[LFM2.5-1.2B] ROQ Rank 0 loaded (0.61 GiB VRAM)
+lfm2.5-1.2b-v4-turbo.roq     |    0.57 |   0.65 |  11.9068 |  0.00000 |   0.00% |   0.00% |     5551.8 |      545.1 |        0.0 (acc=0%)
+[LFM2.5-1.2B] ROQ Rank 0 loaded (0.48 GiB VRAM)
+lfm2.5-1.2b-v4-ultra.roq     |    0.45 |   0.51 |  13.2236 |  0.00000 |   0.00% |   0.00% |     6751.1 |      573.3 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 0.51 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (1.9 ms) | cap= 524288 | VRAM=0.51 GB | Live Sparse Decode = 75.4 tok/s (13.27 ms/tok)
+  [Ctx 1048500] grew=YES (9.6 ms) | cap=1048576 | VRAM=0.51 GB | Live Sparse Decode = 20.9 tok/s (47.85 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |        578.4 |        578.4 |       1.73 |     0.51 | D's RDNA 4 Wave32 and Infinity Cache improve
+4        |       1471.8 |        368.0 |       2.72 |     0.51 | D's RDNA 4 Wave32 and Infinity Cache feature
+8        |       2410.2 |        301.3 |       3.32 |     0.51 | D's RDNA 4 Wave32 and Infinity Cache feature
+16       |       4261.9 |        266.4 |       3.75 |     0.51 | D's RDNA 4 Wave32 and Infinity Cache feature
+32       |       5984.8 |        187.0 |       5.35 |     0.51 | D's RDNA 4 Wave32 and Infinity Cache feature

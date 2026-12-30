@@ -1,0 +1,23 @@
+=== 1. Pure-VRAM ROQ-Ultra v2 (57.73 GB / 53.77 GiB, 1.09 bpw, 0.00 GB System RAM) ===
+Loaded 292774 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-flash-422b-ultra.roq (57.73 GB, TP=2, MTP=ON, max_ctx=32768)...
+[Mistral5] Rank 0 loaded (27.72 GB VRAM, 0.00 GB Pinned GTT)
+[Mistral5] Rank 1 loaded (27.72 GB VRAM, 0.00 GB Pinned GTT)
+nemochonk-flash-422b-ultra.roq |   57.73 |  55.43 |   5.1733 |  0.00000 |   0.00% |   0.00% |      225.7 |       53.8 |       58.3 (acc=44%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 55.43 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (2716.3 ms) | cap= 524288 | VRAM=55.43 GB | Live Sparse Decode = 16.9 tok/s (59.15 ms/tok)
+  [Ctx 1048500] grew=YES (8568.7 ms) | cap=1048576 | VRAM=55.43 GB | Live Sparse Decode = 6.2 tok/s (161.10 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |         53.8 |         53.8 |      18.60 |    55.43 | ## Answer question  Get the answer to the qu
+4        |        110.1 |         27.5 |      36.32 |    55.43 | ## Answer questions about AMD RDNA 4 Wave32 
+8        |        123.7 |         15.5 |      64.66 |    55.43 | ## Answer question  The user has provided a 
+16       |        151.2 |          9.4 |     105.83 |    55.43 | ## Answer questions about AMD RDNA 4 Wave32
+
+=== 2. ROQ-Turbo (87.65 GB / 81.63 GiB, 0/36 Staged, HIP Graph ON) ===

@@ -1,0 +1,70 @@
+[RoqEngine] Loading official BF16 reference from /mnt/models/Qwen4-35B-A3B-BF16 (TP=2, layers 0..31 VRAM + 32..39 zero-copy pinned)...
+[RoqEngine] BF16 reference loaded! VRAM used: 58.37 GB
+=== [Reference] Official BF16 qwen4 (/mnt/models/Qwen4-35B-A3B-BF16) across 6 domains ===
+  [BF16] Tools              | toks=1022 | PPL=  2.4499
+  [BF16] Code               | toks=1022 | PPL=  1.2149
+  [BF16] Math               | toks=1022 | PPL=  1.3058
+  [BF16] Science            | toks=1022 | PPL=  4.8241
+  [BF16] MMLU-Pro           | toks=1022 | PPL=  4.2374
+  [BF16] WikiText-2         | toks=1022 | PPL=  6.0671
+
+[RoqEngine] Loading /mnt/models/roq/qwen4-35b-a3b-max.roq (29.94 GB, TP=2 on gfx1201, KV=0)...
+[VisionEncoder] Loaded 27-layer Qwen4 ViT from .roq on GPU 0 (codec=ROQ-FP8M)
+[RoqEngine] Loaded cleanly! VRAM used across 2 GPUs: 28.15 GB (PLE 8.32 GB zero-copy host-pinned, Vision=ON)
+=== Multi-Domain Held-Out Quality: qwen4-35b-a3b-max.roq (29.94 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   2.4499 |   2.4729 |   +0.94% |  0.10655 |  92.66% |  99.32%
+Code               |  1022 |   1.2149 |   1.2335 |   +1.53% |  0.02393 |  98.53% |  99.71%
+Math               |  1022 |   1.3058 |   1.3385 |   +2.51% |  0.07733 |  96.28% |  99.90%
+Science            |  1022 |   4.8241 |   4.8145 |   -0.20% |  0.03377 |  93.54% |  99.80%
+MMLU-Pro           |  1022 |   4.2374 |   4.2590 |   +0.51% |  0.04276 |  93.05% |  99.80%
+WikiText-2         |  1022 |   6.0671 |   6.3036 |   +3.90% |  0.07209 |  89.14% |  99.61%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8001 |   2.8427 |   +1.52% |  0.05941 |  93.87% |  99.69%
+
+[RoqEngine] Loading /mnt/models/roq/qwen4-35b-a3b-pro.roq (25.88 GB, TP=2 on gfx1201, KV=0)...
+[VisionEncoder] Loaded 27-layer Qwen4 ViT from .roq on GPU 0 (codec=ROQ-FP8M)
+[RoqEngine] Loaded cleanly! VRAM used across 2 GPUs: 23.48 GB (PLE 8.32 GB zero-copy host-pinned, Vision=ON)
+=== Multi-Domain Held-Out Quality: qwen4-35b-a3b-pro.roq (25.88 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   2.4499 |   2.4422 |   -0.31% |  0.22856 |  88.65% |  97.55%
+Code               |  1022 |   1.2149 |   1.2554 |   +3.33% |  0.05625 |  97.26% |  99.61%
+Math               |  1022 |   1.3058 |   1.3418 |   +2.76% |  0.10724 |  95.69% |  99.80%
+Science            |  1022 |   4.8241 |   4.8950 |   +1.47% |  0.08535 |  89.24% |  99.71%
+MMLU-Pro           |  1022 |   4.2374 |   4.3490 |   +2.63% |  0.09514 |  90.90% |  99.22%
+WikiText-2         |  1022 |   6.0671 |   6.4315 |   +6.01% |  0.10004 |  86.11% |  99.02%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8001 |   2.8738 |   +2.63% |  0.11209 |  91.31% |  99.15%
+
+[RoqEngine] Loading /mnt/models/roq/qwen4-35b-a3b-turbo.roq (25.17 GB, TP=2 on gfx1201, KV=0)...
+[VisionEncoder] Loaded 27-layer Qwen4 ViT from .roq on GPU 0 (codec=ROQ-FP8M)
+[RoqEngine] Loaded cleanly! VRAM used across 2 GPUs: 24.82 GB (PLE 5.44 GB zero-copy host-pinned, Vision=ON)
+=== Multi-Domain Held-Out Quality: qwen4-35b-a3b-turbo.roq (25.17 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   2.4499 |   2.5557 |   +4.32% |  0.22947 |  89.73% |  97.95%
+Code               |  1022 |   1.2149 |   1.3470 |  +10.87% |  0.12254 |  95.50% |  99.22%
+Math               |  1022 |   1.3058 |   1.4790 |  +13.27% |  0.17685 |  93.93% |  99.80%
+Science            |  1022 |   4.8241 |   4.8626 |   +0.80% |  0.06212 |  91.10% |  99.71%
+MMLU-Pro           |  1022 |   4.2374 |   4.3374 |   +2.36% |  0.09450 |  89.33% |  99.22%
+WikiText-2         |  1022 |   6.0671 |   6.7611 |  +11.44% |  0.18802 |  84.05% |  96.97%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8001 |   2.9980 |   +7.07% |  0.14558 |  90.61% |  98.81%
+
+[RoqEngine] Loading /mnt/models/roq/qwen4-35b-a3b-ultra.roq (17.92 GB, TP=2 on gfx1201, KV=0)...
+[VisionEncoder] Loaded 27-layer Qwen4 ViT from .roq on GPU 0 (codec=ROQ-FP8M)
+[RoqEngine] Loaded cleanly! VRAM used across 2 GPUs: 17.63 GB (PLE 5.44 GB zero-copy host-pinned, Vision=ON)
+=== Multi-Domain Held-Out Quality: qwen4-35b-a3b-ultra.roq (17.92 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   2.4499 |   2.2455 |   -8.34% |  0.34376 |  86.89% |  97.26%
+Code               |  1022 |   1.2149 |   1.4107 |  +16.12% |  0.18589 |  94.62% |  99.12%
+Math               |  1022 |   1.3058 |   1.5054 |  +15.29% |  0.21937 |  92.27% |  99.41%
+Science            |  1022 |   4.8241 |   5.0406 |   +4.49% |  0.14204 |  86.01% |  98.83%
+MMLU-Pro           |  1022 |   4.2374 |   4.3747 |   +3.24% |  0.19814 |  84.64% |  97.36%
+WikiText-2         |  1022 |   6.0671 |   7.1571 |  +17.97% |  0.29898 |  80.43% |  95.69%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8001 |   3.0160 |   +7.71% |  0.23136 |  87.48% |  97.95%
+

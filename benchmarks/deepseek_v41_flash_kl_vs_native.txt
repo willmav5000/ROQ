@@ -1,0 +1,42 @@
+[DeepSeekV4] Loading Native Reference from /mnt/models/DeepSeek-V4.1-Flash-1214 (TP=2, max_ctx=128)...
+[DeepSeekV4] Rank 0 reference loaded (6.52 GB VRAM + zero-copy mmap experts & Engram)
+[DeepSeekV4] Rank 1 reference loaded (6.52 GB VRAM + zero-copy mmap experts & Engram)
+=== [Reference] Official BF16 deepseek_v4 (/mnt/models/DeepSeek-V4.1-Flash-1214) across 5 domains ===
+  [BF16] Tools              | toks=  63 | PPL=  5.4609
+  [BF16] Code               | toks=  63 | PPL=  2.3344
+  [BF16] Math               | toks=  63 | PPL=  2.0105
+  [BF16] Science            | toks=  63 | PPL=  3.6983
+  [BF16] MMLU-Pro           | toks=  63 | PPL= 12.1337
+[DeepSeekV4] Loading ROQ v4 checkpoint /mnt/models/roq/deepseek-v4.1-flash-v4-turbo.roq (TP=2, max_ctx=4096)...
+[DeepSeekV4] Rank 0: allocating single 25.42 GiB contiguous GTT slab...
+[DeepSeekV4] Rank 0 loaded: 27.10 GB VRAM + 25.42 GB GTT (experts: 14 VRAM, 16 GTT, 10 staged)
+[DeepSeekV4] Rank 1: allocating single 25.42 GiB contiguous GTT slab...
+[DeepSeekV4] Rank 1 loaded: 27.10 GB VRAM + 25.42 GB GTT (experts: 14 VRAM, 16 GTT, 10 staged)
+
+=== Multi-Domain Held-Out Quality: deepseek-v4.1-flash-v4-turbo.roq (250.14 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |    63 |   5.4609 |   5.8308 |   +6.77% |  0.58996 |  77.78% |  92.06%
+Code               |    63 |   2.3344 |   2.1661 |   -7.21% |  0.26230 |  93.65% |  96.83%
+Math               |    63 |   2.0105 |   2.5869 |  +28.67% |  0.31039 |  88.89% |  96.83%
+Science            |    63 |   3.6983 |   3.8338 |   +3.66% |  0.30042 |  87.30% |  98.41%
+MMLU-Pro           |    63 |  12.1337 |  18.5049 |  +52.51% |  0.75915 |  66.67% |  88.89%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |   315 |   4.0940 |   4.7100 |  +15.05% |  0.44445 |  82.86% |  94.60%
+
+[DeepSeekV4] Loading ROQ v4 checkpoint /mnt/models/roq/deepseek-v4.1-flash-v4-ultra.roq (TP=2, max_ctx=4096)...
+[DeepSeekV4] Rank 0: allocating single 25.46 GiB contiguous GTT slab...
+[DeepSeekV4] Rank 0 loaded: 26.57 GB VRAM + 25.46 GB GTT (experts: 19 VRAM, 21 GTT, 0 staged)
+[DeepSeekV4] Rank 1: allocating single 25.46 GiB contiguous GTT slab...
+[DeepSeekV4] Rank 1 loaded: 26.57 GB VRAM + 25.46 GB GTT (experts: 19 VRAM, 21 GTT, 0 staged)
+=== Multi-Domain Held-Out Quality: deepseek-v4.1-flash-v4-ultra.roq (213.53 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |    63 |   5.4609 |   6.4644 |  +18.38% |  0.97855 |  68.25% |  92.06%
+Code               |    63 |   2.3344 |   3.0976 |  +32.70% |  0.63342 |  80.95% |  90.48%
+Math               |    63 |   2.0105 |   4.4830 | +122.97% |  0.87922 |  76.19% |  92.06%
+Science            |    63 |   3.6983 |   7.4312 | +100.93% |  0.77860 |  61.90% |  95.24%
+MMLU-Pro           |    63 |  12.1337 |  40.2918 | +232.07% |  1.59115 |  47.62% |  74.60%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |   315 |   4.0940 |   7.6892 |  +87.82% |  0.97219 |  66.98% |  88.89%
+

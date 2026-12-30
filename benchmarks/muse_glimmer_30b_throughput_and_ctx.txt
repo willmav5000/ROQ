@@ -1,0 +1,58 @@
+========== TP=2 (2x AMD Radeon AI PRO R9700, 64 GB VRAM) — ROQ v3 ==========
+Loaded 5812 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-max.roq (19.49 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (9.72 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (9.72 GiB VRAM)
+muse-glimmer-30b-max.roq     |   19.49 |  19.45 |   1.4150 |  0.00000 |   0.00% |   0.00% |     1578.8 |       52.3 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-pro.roq (15.59 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (7.91 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (7.91 GiB VRAM)
+muse-glimmer-30b-pro.roq     |   15.59 |  15.82 |   1.5586 |  0.00000 |   0.00% |   0.00% |     1566.9 |       58.7 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-turbo.roq (12.20 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (6.02 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (6.02 GiB VRAM)
+muse-glimmer-30b-turbo.roq   |   12.20 |  12.03 |   1.7737 |  0.00000 |   0.00% |   0.00% |     1508.3 |       61.5 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-ultra.roq (9.59 GB, TP=2, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (4.81 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (4.81 GiB VRAM)
+muse-glimmer-30b-ultra.roq   |    9.59 |   9.61 |   2.3594 |  0.00000 |   0.00% |   0.00% |     1534.4 |       65.1 |        0.0 (acc=0%)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |         65.3 |         65.3 |      15.31 |     9.61 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+4        |         67.3 |         16.8 |      59.44 |     9.61 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+8        |        119.4 |         14.9 |      66.99 |     9.61 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+16       |        250.2 |         15.6 |      63.95 |     9.61 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+32       |        472.0 |         14.8 |      67.79 |     9.61 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+
+========== TP=1 (1x AMD Radeon AI PRO R9700, 32 GB VRAM) — ROQ v3 ==========
+Loaded 5812 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-max.roq (19.49 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (18.15 GiB VRAM)
+muse-glimmer-30b-max.roq     |   19.49 |  18.15 |   1.4051 |  0.00000 |   0.00% |   0.00% |      893.5 |       29.3 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-pro.roq (15.59 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (14.52 GiB VRAM)
+muse-glimmer-30b-pro.roq     |   15.59 |  14.52 |   1.5469 |  0.00000 |   0.00% |   0.00% |      893.0 |       33.9 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-turbo.roq (12.20 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (11.36 GiB VRAM)
+muse-glimmer-30b-turbo.roq   |   12.20 |  11.36 |   1.7814 |  0.00000 |   0.00% |   0.00% |      870.6 |       36.4 |        0.0 (acc=0%)
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-ultra.roq (9.59 GB, TP=1, max_ctx=32768)...
+[MuseGlimmer] Rank 0 loaded (8.94 GiB VRAM)
+muse-glimmer-30b-ultra.roq   |    9.59 |   8.94 |   2.3570 |  0.00000 |   0.00% |   0.00% |      895.5 |       39.4 |        0.0 (acc=0%)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |         39.4 |         39.4 |      25.41 |     8.94 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+4        |         37.5 |          9.4 |     106.62 |     8.94 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+8        |         72.0 |          9.0 |     111.04 |     8.94 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+16       |        134.4 |          8.4 |     119.05 |     8.94 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+32       |        259.6 |          8.1 |     123.28 |     8.94 | AMD RDNA 4 Wave32 and Infinity Cache benefit
+
+========== Official BF16 Reference (TP=2, 59.58 GB Disk / 54.40 GiB VRAM) ==========
+[Metrics] Prefill: 179 tok in 6279.1 ms (28.5 tok/s) | Decode: 128 tok in 7148.6 ms (17.8 tok/s) | MTP: OFF (accept=0.0%) | VRAM: 54.40 GB

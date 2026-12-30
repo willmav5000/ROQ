@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="520" viewBox="0 0 1120 520">
+<defs><style>
+  .bg { fill: #faf8f5; }
+  .card { fill: #ffffff; stroke: #e5e1d8; stroke-width: 1.2; rx: 12; }
+  .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b91c1c; letter-spacing: 1.4px; }
+  .title { font: 700 22px Georgia, "Times New Roman", serif; fill: #111827; }
+  .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #4b5563; }
+  .ptitle { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .dom { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1f2937; }
+  .num { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #111827; }
+  .sub { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+  .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+</style></defs>
+<rect width="1120" height="520" class="bg"/>
+<text x="36" y="34" class="eyebrow">EXACT FULL-VOCABULARY (151,552) DISTRIBUTION FIDELITY VS OFFICIAL NATIVE (510.29 GB)</text>
+<text x="36" y="62" class="title">DeepSeek-V4.1-Flash-1214 — 5-Domain KL Divergence, Top-5 Agreement &amp; %ΔPPL</text>
+<text x="36" y="83" class="subtitle">ROQ-v4-Turbo (250.14 GB, -51.0%) cuts KL 2.19× &amp; ΔPPL 5.8× vs ROQ-v4-Ultra (213.53 GB, -58.2%) via FT20/FT25 + L2 row-scale refit</text>
+<rect x="36" y="102" width="514" height="376" class="card"/>
+<text x="54" y="130" class="ptitle">Per-Domain KL Divergence vs Native (Lower is Better)</text>
+<rect x="54" y="142" width="10" height="10" rx="2" fill="#dc2626"/>
+<text x="69" y="151" class="sub">ROQ-v4-Turbo (Mean 0.4445 · Top-5 94.60%)</text>
+<rect x="332" y="142" width="10" height="10" rx="2" fill="#7c3aed"/>
+<text x="347" y="151" class="sub">ROQ-v4-Ultra (Mean 0.9722)</text>
+<text x="132" y="193" text-anchor="end" class="dom">Code</text>
+<rect x="142" y="175" width="40.1" height="13" rx="3" fill="#dc2626"/>
+<text x="188.1" y="186" class="num">0.2623 (96.8% T5)</text>
+<rect x="142" y="192" width="96.9" height="13" rx="3" fill="#7c3aed"/>
+<text x="244.9" y="203" class="sub">0.6334 (90.5% T5)</text>
+<text x="132" y="241" text-anchor="end" class="dom">Science</text>
+<rect x="142" y="223" width="45.9" height="13" rx="3" fill="#dc2626"/>
+<text x="193.9" y="234" class="num">0.3004 (98.4% T5)</text>
+<rect x="142" y="240" width="119.1" height="13" rx="3" fill="#7c3aed"/>
+<text x="267.1" y="251" class="sub">0.7786 (95.2% T5)</text>
+<text x="132" y="289" text-anchor="end" class="dom">Tools</text>
+<rect x="142" y="271" width="90.2" height="13" rx="3" fill="#dc2626"/>
+<text x="238.2" y="282" class="num">0.5900 (92.1% T5)</text>
+<rect x="142" y="288" width="149.7" height="13" rx="3" fill="#7c3aed"/>
+<text x="297.7" y="299" class="sub">0.9786 (92.1% T5)</text>
+<text x="132" y="337" text-anchor="end" class="dom">Math</text>
+<rect x="142" y="319" width="47.5" height="13" rx="3" fill="#dc2626"/>
+<text x="195.5" y="330" class="num">0.3104 (96.8% T5)</text>
+<rect x="142" y="336" width="134.5" height="13" rx="3" fill="#7c3aed"/>
+<text x="282.5" y="347" class="sub">0.8792 (92.1% T5)</text>
+<text x="132" y="385" text-anchor="end" class="dom">MMLU-Pro</text>
+<rect x="142" y="367" width="116.1" height="13" rx="3" fill="#dc2626"/>
+<text x="264.1" y="378" class="num">0.7591 (88.9% T5)</text>
+<rect x="142" y="384" width="243.4" height="13" rx="3" fill="#7c3aed"/>
+<text x="391.4" y="395" class="sub">1.5912 (74.6% T5)</text>
+<rect x="46" y="408" width="494" height="44" rx="6" fill="#fef2f2"/>
+<text x="132" y="433" text-anchor="end" class="dom">MEAN (ALL)</text>
+<rect x="142" y="415" width="68.0" height="13" rx="3" fill="#dc2626"/>
+<text x="216.0" y="426" class="num">0.4445 (94.6% T5)</text>
+<rect x="142" y="432" width="148.7" height="13" rx="3" fill="#7c3aed"/>
+<text x="296.7" y="443" class="sub">0.9722 (88.9% T5)</text>
+<rect x="568" y="102" width="516" height="376" class="card"/>
+<text x="586" y="130" class="ptitle">ROQ-v4-Turbo Top-1 &amp; Top-5 Agreement vs Native</text>
+<rect x="586" y="142" width="10" height="10" rx="2" fill="#0d9488"/>
+<text x="601" y="151" class="sub">Top-5 Token Match (%)</text>
+<rect x="764" y="142" width="10" height="10" rx="2" fill="#ea580c"/>
+<text x="779" y="151" class="sub">Top-1 Token Match (%) + %ΔPPL</text>
+<text x="664" y="193" text-anchor="end" class="dom">Code</text>
+<rect x="674" y="175" width="251.8" height="13" rx="3" fill="#0d9488"/>
+<text x="931.8" y="186" class="num">96.83%</text>
+<rect x="674" y="192" width="243.5" height="13" rx="3" fill="#ea580c"/>
+<text x="923.5" y="203" class="sub">93.65% (-7.2% ΔPPL)</text>
+<text x="664" y="241" text-anchor="end" class="dom">Science</text>
+<rect x="674" y="223" width="255.9" height="13" rx="3" fill="#0d9488"/>
+<text x="935.9" y="234" class="num">98.41%</text>
+<rect x="674" y="240" width="227.0" height="13" rx="3" fill="#ea580c"/>
+<text x="907.0" y="251" class="sub">87.30% (+3.7% ΔPPL)</text>
+<text x="664" y="289" text-anchor="end" class="dom">Tools</text>
+<rect x="674" y="271" width="239.4" height="13" rx="3" fill="#0d9488"/>
+<text x="919.4" y="282" class="num">92.06%</text>
+<rect x="674" y="288" width="202.2" height="13" rx="3" fill="#ea580c"/>
+<text x="882.2" y="299" class="sub">77.78% (+6.8% ΔPPL)</text>
+<text x="664" y="337" text-anchor="end" class="dom">Math</text>
+<rect x="674" y="319" width="251.8" height="13" rx="3" fill="#0d9488"/>
+<text x="931.8" y="330" class="num">96.83%</text>
+<rect x="674" y="336" width="231.1" height="13" rx="3" fill="#ea580c"/>
+<text x="911.1" y="347" class="sub">88.89% (+28.7% ΔPPL)</text>
+<text x="664" y="385" text-anchor="end" class="dom">MMLU-Pro</text>
+<rect x="674" y="367" width="231.1" height="13" rx="3" fill="#0d9488"/>
+<text x="911.1" y="378" class="num">88.89%</text>
+<rect x="674" y="384" width="173.3" height="13" rx="3" fill="#ea580c"/>
+<text x="853.3" y="395" class="sub">66.67% (+52.5% ΔPPL)</text>
+<rect x="578" y="408" width="496" height="44" rx="6" fill="#f0fdfa"/>
+<text x="664" y="433" text-anchor="end" class="dom">MEAN (ALL)</text>
+<rect x="674" y="415" width="246.0" height="13" rx="3" fill="#0d9488"/>
+<text x="926.0" y="426" class="num">94.60%</text>
+<rect x="674" y="432" width="215.4" height="13" rx="3" fill="#ea580c"/>
+<text x="895.4" y="443" class="sub">82.86% (+15.1% ΔPPL)</text>
+<text x="36" y="506" class="foot">Reference: deepseek-ai/DeepSeek-V4.1-Flash-1214 (510.29 GB native FP8/FP4) · 315 held-out tokens · Deterministic ref PPL</text>
+<text x="1084" y="506" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
+</svg>

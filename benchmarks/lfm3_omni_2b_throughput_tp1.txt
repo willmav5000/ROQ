@@ -1,0 +1,47 @@
+Loaded 5979 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[LFM3-Omni-2B] ROQ Rank 0 loaded (1.92 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+lfm3-omni-2b-max.roq         |    2.44 |   2.61 |   6.6361 |  0.00000 |   0.00% |   0.00% |     3331.2 |      266.5 |        0.0 (acc=0%)
+[LFM3-Omni-2B] ROQ Rank 0 loaded (1.11 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+lfm3-omni-2b-v4-pro.roq      |    1.66 |   1.75 |   6.4585 |  0.00000 |   0.00% |   0.00% |     4584.7 |      343.0 |        0.0 (acc=0%)
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.99 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+lfm3-omni-2b-turbo.roq       |    1.58 |   1.62 |   7.6017 |  0.00000 |   0.00% |   0.00% |     3620.9 |      323.4 |        0.0 (acc=0%)
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.94 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+lfm3-omni-2b-v4-turbo.roq    |    1.50 |   1.56 |   6.6293 |  0.00000 |   0.00% |   0.00% |     4823.2 |      381.7 |        0.0 (acc=0%)
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.74 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+lfm3-omni-2b-v4-ultra.roq    |    1.32 |   1.35 |   8.0276 |  0.00000 |   0.00% |   0.00% |     4988.0 |      427.5 |        0.0 (acc=0%)
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.59 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+lfm3-omni-2b-v4-nano.roq     |    1.18 |   1.19 |   8.1614 |  0.00000 |   0.00% |   0.00% |     5086.6 |      464.5 |        0.0 (acc=0%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 1.19 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (1.9 ms) | cap= 524288 | VRAM=1.19 GB | Live Sparse Decode = 79.4 tok/s (12.59 ms/tok)
+  [Ctx 1048500] grew=YES (7.9 ms) | cap=1048576 | VRAM=1.19 GB | Live Sparse Decode = 23.7 tok/s (42.15 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |        471.1 |        471.1 |       2.12 |     1.19 | AMD RDNA 4 Wave32 + Infinity Cache** is a po
+4        |       1040.1 |        260.0 |       3.85 |     1.19 | AMD RDNA 4 Wave32 + Infinity Cache** is a po
+8        |       1691.2 |        211.4 |       4.73 |     1.19 | AMD RDNA 4 Wave32 + Infinity Cache** is a po
+16       |       2836.9 |        177.3 |       5.64 |     1.19 | AMD RDNA 4 Wave32 + Infinity Cache** is a po
+32       |       4142.0 |        129.4 |       7.73 |     1.19 | AMD RDNA 4 Wave32 + Infinity Cache** is a po

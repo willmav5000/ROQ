@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620">
+<defs><style>
+  .bg { fill: #faf8f5; }
+  .card { fill: #ffffff; stroke: #e5e1d8; stroke-width: 1.2; rx: 12; }
+  .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b91c1c; letter-spacing: 1.4px; }
+  .title { font: 700 24px Georgia, "Times New Roman", serif; fill: #111827; }
+  .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #4b5563; }
+  .ptitle { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .kpi-lbl { font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; letter-spacing: 0.9px; }
+  .kpi-val { font: 700 24px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #111827; }
+  .kpi-val-red { font: 700 24px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #be123c; }
+  .kpi-sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #6b7280; }
+  .dom { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1f2937; }
+  .num { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #374151; }
+  .axis { font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+  .leg { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #374151; }
+  .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+</style></defs>
+<rect width="1120" height="620" class="bg"/>
+<text x="36" y="34" class="eyebrow">ROQ · EXACT FULL-VOCABULARY (262,144) HELD-OUT LOGIT FIDELITY</text>
+<text x="36" y="64" class="title">Mistral-5 Nano 95B-A7B — Per-Domain KL Divergence &amp; Perplexity Drift vs Native</text>
+<text x="36" y="86" class="subtitle">6 held-out domains (6,132 tokens, zero calibration overlap, BF16 DSA KV cache, zero NaNs across all 4 tiers)</text>
+<rect x="36" y="104" width="250" height="82" class="card"/>
+<text x="52" y="126" class="kpi-lbl">ROQ-MAX MEAN KL</text>
+<text x="52" y="156" class="kpi-val-red">0.00699</text>
+<text x="52" y="176" class="kpi-sub">10.0× lower than OXIL 0.070 · 100.00% Top-5</text>
+<rect x="302" y="104" width="250" height="82" class="card"/>
+<text x="318" y="126" class="kpi-lbl">ROQ-PRO MEAN KL</text>
+<text x="318" y="156" class="kpi-val">0.01711</text>
+<text x="318" y="176" class="kpi-sub">96.14% Top-1 · 99.98% Top-5 · +0.69% ΔPPL</text>
+<rect x="568" y="104" width="250" height="82" class="card"/>
+<text x="584" y="126" class="kpi-lbl">ROQ-MAX TOKEN MATCH</text>
+<text x="584" y="156" class="kpi-val">97.23%</text>
+<text x="584" y="176" class="kpi-sub">Top-1 match · 6,132/6,132 Ref Top-1 in Top-5</text>
+<rect x="834" y="104" width="250" height="82" class="card"/>
+<text x="850" y="126" class="kpi-lbl">ROQ-TURBO (34.68 GiB)</text>
+<text x="850" y="156" class="kpi-val">91.34% Top-1</text>
+<text x="850" y="176" class="kpi-sub">Smaller than OXIL 34.9 GiB · 99.54% Top-5</text>
+<rect x="44" y="202" width="11" height="11" rx="2" fill="#e11d48"/>
+<text x="60" y="212" class="leg">ROQ-Max (4.45 bpw · 54.87 GB)</text>
+<rect x="306" y="202" width="11" height="11" rx="2" fill="#0ea5e9"/>
+<text x="322" y="212" class="leg">ROQ-Pro (3.95 bpw · 48.68 GB)</text>
+<rect x="568" y="202" width="11" height="11" rx="2" fill="#f97316"/>
+<text x="584" y="212" class="leg">ROQ-Turbo (3.02 bpw · 37.24 GB)</text>
+<rect x="830" y="202" width="11" height="11" rx="2" fill="#8b5cf6"/>
+<text x="846" y="212" class="leg">ROQ-Ultra (2.53 bpw · 31.21 GB)</text>
+<rect x="36" y="226" width="560" height="352" class="card"/>
+<text x="54" y="254" class="ptitle">Per-Domain KL Divergence vs Native (Lower is Better)</text>
+<text x="578" y="254" text-anchor="end" class="axis">ROQ-Max Top-1 / Top-5</text>
+<line x1="140.0" y1="268" x2="140.0" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="140.0" y="564" text-anchor="middle" class="axis">0.00</text>
+<line x1="197.3" y1="268" x2="197.3" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="197.3" y="564" text-anchor="middle" class="axis">0.10</text>
+<line x1="283.2" y1="268" x2="283.2" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="283.2" y="564" text-anchor="middle" class="axis">0.25</text>
+<line x1="369.1" y1="268" x2="369.1" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="369.1" y="564" text-anchor="middle" class="axis">0.40</text>
+<line x1="455.0" y1="268" x2="455.0" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="455.0" y="564" text-anchor="middle" class="axis">0.55</text>
+<text x="130" y="297" text-anchor="end" class="dom">Code</text>
+<rect x="140" y="276" width="4.2" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="140" y="284" width="14.9" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="140" y="292" width="87.4" height="6.5" rx="2" fill="#f97316"/>
+<rect x="140" y="300" width="283.5" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="465" y="297" class="num">98.63% / 100.00%</text>
+<text x="130" y="343" text-anchor="end" class="dom">Science</text>
+<rect x="140" y="322" width="2.6" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="140" y="330" width="5.6" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="140" y="338" width="32.8" height="6.5" rx="2" fill="#f97316"/>
+<rect x="140" y="346" width="102.7" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="465" y="343" class="num">97.16% / 100.00%</text>
+<text x="130" y="389" text-anchor="end" class="dom">MMLU-Pro</text>
+<rect x="140" y="368" width="2.9" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="140" y="376" width="6.7" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="140" y="384" width="33.5" height="6.5" rx="2" fill="#f97316"/>
+<rect x="140" y="392" width="108.8" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="465" y="389" class="num">96.77% / 100.00%</text>
+<text x="130" y="435" text-anchor="end" class="dom">WikiText-2</text>
+<rect x="140" y="414" width="3.0" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="140" y="422" width="8.5" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="140" y="430" width="49.0" height="6.5" rx="2" fill="#f97316"/>
+<rect x="140" y="438" width="210.5" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="465" y="435" class="num">95.99% / 100.00%</text>
+<text x="130" y="481" text-anchor="end" class="dom">Math</text>
+<rect x="140" y="460" width="5.1" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="140" y="468" width="14.1" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="140" y="476" width="108.4" height="6.5" rx="2" fill="#f97316"/>
+<rect x="140" y="484" width="302.1" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="465" y="481" class="num">97.55% / 100.00%</text>
+<text x="130" y="527" text-anchor="end" class="dom">Tools</text>
+<rect x="140" y="506" width="6.3" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="140" y="514" width="9.0" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="140" y="522" width="52.9" height="6.5" rx="2" fill="#f97316"/>
+<rect x="140" y="530" width="159.5" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="465" y="527" class="num">97.26% / 100.00%</text>
+<rect x="612" y="226" width="472" height="352" class="card"/>
+<text x="630" y="254" class="ptitle">Perplexity Drift vs Native (% ΔPPL, Lower is Better)</text>
+<line x1="737.0" y1="268" x2="737.0" y2="546" stroke="#6b7280" stroke-width="1"/>
+<text x="737.0" y="564" text-anchor="middle" class="axis">+0%</text>
+<line x1="783.0" y1="268" x2="783.0" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="783.0" y="564" text-anchor="middle" class="axis">+10%</text>
+<line x1="852.0" y1="268" x2="852.0" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="852.0" y="564" text-anchor="middle" class="axis">+25%</text>
+<line x1="944.0" y1="268" x2="944.0" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="944.0" y="564" text-anchor="middle" class="axis">+45%</text>
+<line x1="1036.0" y1="268" x2="1036.0" y2="546" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="1036.0" y="564" text-anchor="middle" class="axis">+65%</text>
+<text x="700" y="297" text-anchor="end" class="dom">Code</text>
+<rect x="736.6" y="276" width="2.0" height="6.5" rx="2" fill="#0d9488"/>
+<rect x="737.0" y="284" width="7.0" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="737.0" y="292" width="58.3" height="6.5" rx="2" fill="#f97316"/>
+<rect x="737.0" y="300" width="264.0" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="1070" y="297" text-anchor="end" class="num">-0.08%</text>
+<text x="700" y="343" text-anchor="end" class="dom">Science</text>
+<rect x="736.8" y="322" width="2.0" height="6.5" rx="2" fill="#0d9488"/>
+<rect x="735.3" y="330" width="2.0" height="6.5" rx="2" fill="#0d9488"/>
+<rect x="736.0" y="338" width="2.0" height="6.5" rx="2" fill="#0d9488"/>
+<rect x="737.0" y="346" width="45.0" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="1070" y="343" text-anchor="end" class="num">-0.04%</text>
+<text x="700" y="389" text-anchor="end" class="dom">MMLU-Pro</text>
+<rect x="737.0" y="368" width="2.0" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="737.0" y="376" width="4.2" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="737.0" y="384" width="21.5" height="6.5" rx="2" fill="#f97316"/>
+<rect x="737.0" y="392" width="75.1" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="1070" y="389" text-anchor="end" class="num">+0.37%</text>
+<text x="700" y="435" text-anchor="end" class="dom">WikiText-2</text>
+<rect x="737.0" y="414" width="2.0" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="737.0" y="422" width="7.9" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="737.0" y="430" width="30.3" height="6.5" rx="2" fill="#f97316"/>
+<rect x="737.0" y="438" width="191.5" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="1070" y="435" text-anchor="end" class="num">+0.21%</text>
+<text x="700" y="481" text-anchor="end" class="dom">Math</text>
+<rect x="737.0" y="460" width="2.0" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="737.0" y="468" width="2.0" height="6.5" rx="2" fill="#0ea5e9"/>
+<rect x="737.0" y="476" width="79.2" height="6.5" rx="2" fill="#f97316"/>
+<rect x="737.0" y="484" width="295.5" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="1070" y="481" text-anchor="end" class="num">+0.18%</text>
+<text x="700" y="527" text-anchor="end" class="dom">Tools</text>
+<rect x="737.0" y="506" width="4.2" height="6.5" rx="2" fill="#e11d48"/>
+<rect x="736.9" y="514" width="2.0" height="6.5" rx="2" fill="#0d9488"/>
+<rect x="737.0" y="522" width="11.4" height="6.5" rx="2" fill="#f97316"/>
+<rect x="737.0" y="530" width="48.0" height="6.5" rx="2" fill="#8b5cf6"/>
+<text x="1070" y="527" text-anchor="end" class="num">+0.92%</text>
+<text x="36" y="604" class="foot">ROQ-Max (4.45 bpw): 0.00699 KL · 97.23% Top-1 · 100.00% Top-5 · +0.26% ΔPPL · 2× AMD R9700</text>
+<text x="1084" y="604" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
+</svg>

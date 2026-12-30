@@ -1,0 +1,66 @@
+[MuseGlimmer] Loading Official BF16 reference (52L dense 3:1 SWA-2048/NoPE, H=6656, I=19968, 32Q/2KV, TP=2)...
+[MuseGlimmer] Rank 0 loaded (27.20 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (27.20 GiB VRAM)
+=== [Reference] Official BF16 muse_glimmer (/mnt/models/Muse-Glimmer-1.5-30B) across 5 domains ===
+  [BF16] Code               | toks= 511 | PPL=  1.2566
+  [BF16] Math               | toks= 511 | PPL=  2.9951
+  [BF16] MMLU-Pro           | toks= 511 | PPL=  3.7614
+  [BF16] Science            | toks= 511 | PPL=  4.3156
+  [BF16] Tools              | toks= 511 | PPL=  2.2281
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-max.roq (19.49 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (9.72 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (9.72 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-max.roq (19.49 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   1.4150 |  +12.61% |  0.10292 |  94.91% |  99.80%
+Math               |   511 |   2.9951 |   3.0317 |   +1.22% |  0.04707 |  94.13% |  99.80%
+MMLU-Pro           |   511 |   3.7614 |   3.7698 |   +0.22% |  0.00857 |  96.28% | 100.00%
+Science            |   511 |   4.3156 |   4.3285 |   +0.30% |  0.01035 |  95.89% | 100.00%
+Tools              |   511 |   2.2281 |   2.2037 |   -1.09% |  0.02145 |  97.26% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   2.7394 |   +2.53% |  0.03807 |  95.69% |  99.92%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-pro.roq (15.59 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (7.91 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (7.91 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-pro.roq (15.59 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   1.5586 |  +24.04% |  0.17355 |  92.17% |  99.22%
+Math               |   511 |   2.9951 |   3.2070 |   +7.07% |  0.05962 |  94.32% |  99.41%
+MMLU-Pro           |   511 |   3.7614 |   3.7944 |   +0.88% |  0.01605 |  96.67% | 100.00%
+Science            |   511 |   4.3156 |   4.3947 |   +1.83% |  0.02082 |  92.76% |  99.80%
+Tools              |   511 |   2.2281 |   2.1772 |   -2.29% |  0.03860 |  96.48% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   2.8299 |   +5.92% |  0.06173 |  94.48% |  99.69%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-turbo.roq (12.20 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (6.02 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (6.02 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-turbo.roq (12.20 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   1.7737 |  +41.15% |  0.30583 |  88.85% |  98.43%
+Math               |   511 |   2.9951 |   3.1831 |   +6.28% |  0.11287 |  91.39% |  99.02%
+MMLU-Pro           |   511 |   3.7614 |   3.8805 |   +3.16% |  0.03873 |  92.95% | 100.00%
+Science            |   511 |   4.3156 |   4.3856 |   +1.62% |  0.04396 |  91.59% |  99.80%
+Tools              |   511 |   2.2281 |   2.1256 |   -4.60% |  0.06748 |  95.50% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   2.8975 |   +8.45% |  0.11377 |  92.05% |  99.45%
+
+[MuseGlimmer] Loading ROQ checkpoint /mnt/models/roq/muse-glimmer-30b-ultra.roq (9.59 GB, TP=2, max_ctx=4096)...
+[MuseGlimmer] Rank 0 loaded (4.81 GiB VRAM)
+[MuseGlimmer] Rank 1 loaded (4.81 GiB VRAM)
+=== Multi-Domain Held-Out Quality: muse-glimmer-30b-ultra.roq (9.59 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |   511 |   1.2566 |   2.3594 |  +87.76% |  0.57742 |  81.41% |  95.69%
+Math               |   511 |   2.9951 |   3.4691 |  +15.82% |  0.17086 |  88.45% |  98.63%
+MMLU-Pro           |   511 |   3.7614 |   4.0347 |   +7.26% |  0.09252 |  89.43% |  98.63%
+Science            |   511 |   4.3156 |   4.4917 |   +4.08% |  0.08880 |  86.69% |  98.63%
+Tools              |   511 |   2.2281 |   2.2501 |   +0.99% |  0.11567 |  90.61% |  99.61%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  2555 |   2.6717 |   3.1966 |  +19.65% |  0.20905 |  87.32% |  98.24%
+

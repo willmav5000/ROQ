@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="500" viewBox="0 0 1120 500">
+<defs><style>
+  .bg { fill: #faf8f5; }
+  .card { fill: #ffffff; stroke: #e5e1d8; stroke-width: 1.2; rx: 12; }
+  .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b91c1c; letter-spacing: 1.4px; }
+  .title { font: 700 22px Georgia, "Times New Roman", serif; fill: #111827; }
+  .subtitle { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #4b5563; }
+  .ptitle { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .dom { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #1f2937; }
+  .num { font: 600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #374151; }
+  .leg { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #374151; }
+  .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+</style></defs>
+<rect width="1120" height="500" class="bg"/>
+<text x="36" y="34" class="eyebrow">ROQ v4 · EXACT FULL-VOCABULARY (202,048) 5-DOMAIN HELD-OUT QUALITY VS OFFICIAL BF16</text>
+<text x="36" y="62" class="title">Muse-Glimmer-1.5-30B — ROQ v4 Per-Domain KL Divergence &amp; Top-5 Agreement vs BF16</text>
+<text x="36" y="84" class="subtitle">2,555 held-out tokens (5 domains × 511) evaluated against Official BF16 · ROQ-v4-Pro (14.20 GB) beats 19.49 GB ROQ-Max v3 by -13.9% KL</text>
+<rect x="36" y="98" width="12" height="12" rx="2" fill="#0ea5e9"/>
+<text x="54" y="109" class="leg">ROQ-v4-Pro (4.08 bpw · 14.20 GB)</text>
+<rect x="304" y="98" width="12" height="12" rx="2" fill="#f97316"/>
+<text x="322" y="109" class="leg">ROQ-Max v3 (5.60 bpw · 19.49 GB)</text>
+<rect x="572" y="98" width="12" height="12" rx="2" fill="#dc2626"/>
+<text x="590" y="109" class="leg">ROQ-v4-Turbo (3.01 bpw · 10.49 GB)</text>
+<rect x="840" y="98" width="12" height="12" rx="2" fill="#8b5cf6"/>
+<text x="858" y="109" class="leg">ROQ-v4-Ultra (2.48 bpw · 8.65 GB)</text>
+<rect x="36" y="122" width="515" height="342" class="card"/>
+<text x="54" y="148" class="ptitle">Per-Domain KL Divergence vs BF16 (Lower is Better)</text>
+<text x="121" y="192" text-anchor="end" class="dom">Code</text>
+<rect x="131" y="168" width="45.0" height="8" rx="2" fill="#0ea5e9"/>
+<text x="181.0" y="175.5" class="num">0.0993</text>
+<rect x="131" y="178" width="46.7" height="8" rx="2" fill="#f97316"/>
+<text x="182.7" y="185.5" class="num">0.1029</text>
+<rect x="131" y="188" width="200.1" height="8" rx="2" fill="#dc2626"/>
+<text x="336.1" y="195.5" class="num">0.4414</text>
+<rect x="131" y="198" width="329.1" height="8" rx="2" fill="#8b5cf6"/>
+<text x="465.1" y="205.5" class="num">0.7259</text>
+<text x="121" y="240" text-anchor="end" class="dom">Math</text>
+<rect x="131" y="216" width="13.5" height="8" rx="2" fill="#0ea5e9"/>
+<text x="149.5" y="223.5" class="num">0.0298</text>
+<rect x="131" y="226" width="21.3" height="8" rx="2" fill="#f97316"/>
+<text x="157.3" y="233.5" class="num">0.0471</text>
+<rect x="131" y="236" width="43.7" height="8" rx="2" fill="#dc2626"/>
+<text x="179.7" y="243.5" class="num">0.0963</text>
+<rect x="131" y="246" width="83.8" height="8" rx="2" fill="#8b5cf6"/>
+<text x="219.8" y="253.5" class="num">0.1848</text>
+<text x="121" y="288" text-anchor="end" class="dom">MMLU-Pro</text>
+<rect x="131" y="264" width="4.5" height="8" rx="2" fill="#0ea5e9"/>
+<text x="140.5" y="271.5" class="num">0.0098</text>
+<rect x="131" y="274" width="3.9" height="8" rx="2" fill="#f97316"/>
+<text x="139.9" y="281.5" class="num">0.0086</text>
+<rect x="131" y="284" width="17.1" height="8" rx="2" fill="#dc2626"/>
+<text x="153.1" y="291.5" class="num">0.0377</text>
+<rect x="131" y="294" width="41.9" height="8" rx="2" fill="#8b5cf6"/>
+<text x="177.9" y="301.5" class="num">0.0925</text>
+<text x="121" y="336" text-anchor="end" class="dom">Science</text>
+<rect x="131" y="312" width="4.6" height="8" rx="2" fill="#0ea5e9"/>
+<text x="140.6" y="319.5" class="num">0.0101</text>
+<rect x="131" y="322" width="4.7" height="8" rx="2" fill="#f97316"/>
+<text x="140.7" y="329.5" class="num">0.0103</text>
+<rect x="131" y="332" width="18.7" height="8" rx="2" fill="#dc2626"/>
+<text x="154.7" y="339.5" class="num">0.0413</text>
+<rect x="131" y="342" width="36.6" height="8" rx="2" fill="#8b5cf6"/>
+<text x="172.6" y="349.5" class="num">0.0808</text>
+<text x="121" y="384" text-anchor="end" class="dom">Tools</text>
+<rect x="131" y="360" width="6.8" height="8" rx="2" fill="#0ea5e9"/>
+<text x="142.8" y="367.5" class="num">0.0149</text>
+<rect x="131" y="370" width="9.7" height="8" rx="2" fill="#f97316"/>
+<text x="145.7" y="377.5" class="num">0.0215</text>
+<rect x="131" y="380" width="21.6" height="8" rx="2" fill="#dc2626"/>
+<text x="157.6" y="387.5" class="num">0.0476</text>
+<rect x="131" y="390" width="49.4" height="8" rx="2" fill="#8b5cf6"/>
+<text x="185.4" y="397.5" class="num">0.1090</text>
+<text x="121" y="432" text-anchor="end" class="dom">MEAN (ALL)</text>
+<rect x="131" y="408" width="14.9" height="8" rx="2" fill="#0ea5e9"/>
+<text x="150.9" y="415.5" class="num">0.0328</text>
+<rect x="131" y="418" width="17.3" height="8" rx="2" fill="#f97316"/>
+<text x="153.3" y="425.5" class="num">0.0381</text>
+<rect x="131" y="428" width="60.2" height="8" rx="2" fill="#dc2626"/>
+<text x="196.2" y="435.5" class="num">0.1329</text>
+<rect x="131" y="438" width="108.2" height="8" rx="2" fill="#8b5cf6"/>
+<text x="244.2" y="445.5" class="num">0.2386</text>
+<rect x="569" y="122" width="515" height="342" class="card"/>
+<text x="587" y="148" class="ptitle">Ref Top-1 in Quant Top-5 Agreement (202,048 Vocab)</text>
+<text x="654" y="192" text-anchor="end" class="dom">Code</text>
+<rect x="664" y="168" width="333.2" height="8" rx="2" fill="#0ea5e9"/>
+<text x="1002.2" y="175.5" class="num">99.80%</text>
+<rect x="664" y="178" width="333.2" height="8" rx="2" fill="#f97316"/>
+<text x="1002.2" y="185.5" class="num">99.80%</text>
+<rect x="664" y="188" width="220.3" height="8" rx="2" fill="#dc2626"/>
+<text x="889.3" y="195.5" class="num">96.48%</text>
+<rect x="664" y="198" width="146.9" height="8" rx="2" fill="#8b5cf6"/>
+<text x="815.9" y="205.5" class="num">94.32%</text>
+<text x="654" y="240" text-anchor="end" class="dom">Math</text>
+<rect x="664" y="216" width="333.2" height="8" rx="2" fill="#0ea5e9"/>
+<text x="1002.2" y="223.5" class="num">99.80%</text>
+<rect x="664" y="226" width="333.2" height="8" rx="2" fill="#f97316"/>
+<text x="1002.2" y="233.5" class="num">99.80%</text>
+<rect x="664" y="236" width="313.5" height="8" rx="2" fill="#dc2626"/>
+<text x="982.5" y="243.5" class="num">99.22%</text>
+<rect x="664" y="246" width="286.6" height="8" rx="2" fill="#8b5cf6"/>
+<text x="955.6" y="253.5" class="num">98.43%</text>
+<text x="654" y="288" text-anchor="end" class="dom">MMLU-Pro</text>
+<rect x="664" y="264" width="340.0" height="8" rx="2" fill="#0ea5e9"/>
+<text x="1009.0" y="271.5" class="num">100.00%</text>
+<rect x="664" y="274" width="340.0" height="8" rx="2" fill="#f97316"/>
+<text x="1009.0" y="281.5" class="num">100.00%</text>
+<rect x="664" y="284" width="333.2" height="8" rx="2" fill="#dc2626"/>
+<text x="1002.2" y="291.5" class="num">99.80%</text>
+<rect x="664" y="294" width="286.6" height="8" rx="2" fill="#8b5cf6"/>
+<text x="955.6" y="301.5" class="num">98.43%</text>
+<text x="654" y="336" text-anchor="end" class="dom">Science</text>
+<rect x="664" y="312" width="340.0" height="8" rx="2" fill="#0ea5e9"/>
+<text x="1009.0" y="319.5" class="num">100.00%</text>
+<rect x="664" y="322" width="340.0" height="8" rx="2" fill="#f97316"/>
+<text x="1009.0" y="329.5" class="num">100.00%</text>
+<rect x="664" y="332" width="313.5" height="8" rx="2" fill="#dc2626"/>
+<text x="982.5" y="339.5" class="num">99.22%</text>
+<rect x="664" y="342" width="319.9" height="8" rx="2" fill="#8b5cf6"/>
+<text x="988.9" y="349.5" class="num">99.41%</text>
+<text x="654" y="384" text-anchor="end" class="dom">Tools</text>
+<rect x="664" y="360" width="340.0" height="8" rx="2" fill="#0ea5e9"/>
+<text x="1009.0" y="367.5" class="num">100.00%</text>
+<rect x="664" y="370" width="340.0" height="8" rx="2" fill="#f97316"/>
+<text x="1009.0" y="377.5" class="num">100.00%</text>
+<rect x="664" y="380" width="340.0" height="8" rx="2" fill="#dc2626"/>
+<text x="1009.0" y="387.5" class="num">100.00%</text>
+<rect x="664" y="390" width="306.7" height="8" rx="2" fill="#8b5cf6"/>
+<text x="975.7" y="397.5" class="num">99.02%</text>
+<text x="654" y="432" text-anchor="end" class="dom">MEAN (ALL)</text>
+<rect x="664" y="408" width="337.3" height="8" rx="2" fill="#0ea5e9"/>
+<text x="1006.3" y="415.5" class="num">99.92%</text>
+<rect x="664" y="418" width="337.3" height="8" rx="2" fill="#f97316"/>
+<text x="1006.3" y="425.5" class="num">99.92%</text>
+<rect x="664" y="428" width="304.0" height="8" rx="2" fill="#dc2626"/>
+<text x="973.0" y="435.5" class="num">98.94%</text>
+<rect x="664" y="438" width="269.6" height="8" rx="2" fill="#8b5cf6"/>
+<text x="938.6" y="445.5" class="num">97.93%</text>
+<text x="36" y="486" class="foot">ROQ v4: v4-Pro (14.20 GB) 0.0328 KL / 99.92% T5 | v4-Turbo (10.49 GB) MMLU=0.0377, Sci=0.0413, Tools=0.0476 (100% T5) | v4-Ultra (8.65 GB) beats 9.59 GB v3-Ultra on 4/5 domains</text>
+<text x="1084" y="486" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
+</svg>

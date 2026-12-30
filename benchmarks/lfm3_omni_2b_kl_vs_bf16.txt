@@ -1,0 +1,101 @@
+[LFM3-Omni-2B] BF16 Ref Rank 0 loaded (3.71 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL 14L) loaded (0.38 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (17L LFM2) loaded (0.23 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== [Reference] Official BF16 lfm3 (/mnt/models/LFM3-Omni-2B) across 5 domains ===
+  [BF16] Code               | toks=1022 | PPL=  6.4236
+  [BF16] Math               | toks=1022 | PPL=  8.1014
+  [BF16] Tools              | toks=1022 | PPL=  9.4119
+  [BF16] Science            | toks=1022 | PPL= 10.7036
+  [BF16] MMLU-Pro           | toks=1022 | PPL= 11.3510
+
+[LFM3-Omni-2B] ROQ Rank 0 loaded (1.92 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== Multi-Domain Held-Out Quality: lfm3-omni-2b-max.roq (2.44 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |  1022 |   6.4236 |   6.6691 |   +3.82% |  0.01524 |  95.21% |  99.80%
+Math               |  1022 |   8.1014 |   8.1948 |   +1.15% |  0.01508 |  95.30% | 100.00%
+Tools              |  1022 |   9.4119 |   9.6696 |   +2.74% |  0.06209 |  91.29% |  99.71%
+Science            |  1022 |  10.7036 |  11.1260 |   +3.95% |  0.02117 |  92.66% | 100.00%
+MMLU-Pro           |  1022 |  11.3510 |  11.7330 |   +3.37% |  0.02189 |  93.84% |  99.90%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  5110 |   9.0140 |   9.2844 |   +3.00% |  0.02709 |  93.66% |  99.88%
+
+[LFM3-Omni-2B] ROQ Rank 0 loaded (1.11 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== Multi-Domain Held-Out Quality: lfm3-omni-2b-v4-pro.roq (1.66 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |  1022 |   6.4236 |   6.4706 |   +0.73% |  0.02744 |  95.40% |  99.90%
+Math               |  1022 |   8.1014 |   8.1378 |   +0.45% |  0.02921 |  94.62% | 100.00%
+Tools              |  1022 |   9.4119 |  10.1464 |   +7.80% |  0.05681 |  91.00% |  99.80%
+Science            |  1022 |  10.7036 |  11.4097 |   +6.60% |  0.04329 |  90.41% |  99.90%
+MMLU-Pro           |  1022 |  11.3510 |  11.1865 |   -1.45% |  0.05095 |  92.56% |  99.61%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  5110 |   9.0140 |   9.2629 |   +2.76% |  0.04154 |  92.80% |  99.84%
+
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.99 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== Multi-Domain Held-Out Quality: lfm3-omni-2b-turbo.roq (1.58 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |  1022 |   6.4236 |   7.5925 |  +18.20% |  0.25375 |  84.83% |  98.04%
+Math               |  1022 |   8.1014 |   8.6698 |   +7.02% |  0.17425 |  86.11% |  98.83%
+Tools              |  1022 |   9.4119 |   7.9955 |  -15.05% |  0.48273 |  77.89% |  94.13%
+Science            |  1022 |  10.7036 |  14.1838 |  +32.51% |  0.35407 |  77.10% |  96.38%
+MMLU-Pro           |  1022 |  11.3510 |  14.1178 |  +24.37% |  0.32283 |  81.70% |  95.69%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  5110 |   9.0140 |  10.1055 |  +12.11% |  0.31753 |  81.53% |  96.61%
+
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.94 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== Multi-Domain Held-Out Quality: lfm3-omni-2b-v4-turbo.roq (1.50 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |  1022 |   6.4236 |   6.6071 |   +2.86% |  0.09163 |  90.12% |  99.12%
+Math               |  1022 |   8.1014 |   8.2800 |   +2.20% |  0.07704 |  91.19% |  99.61%
+Tools              |  1022 |   9.4119 |  10.5821 |  +12.43% |  0.16301 |  86.50% |  98.73%
+Science            |  1022 |  10.7036 |  11.4313 |   +6.80% |  0.08882 |  86.59% |  99.61%
+MMLU-Pro           |  1022 |  11.3510 |  11.8795 |   +4.66% |  0.10265 |  89.24% |  99.02%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  5110 |   9.0140 |   9.5302 |   +5.73% |  0.10463 |  88.73% |  99.22%
+
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.74 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== Multi-Domain Held-Out Quality: lfm3-omni-2b-v4-ultra.roq (1.32 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |  1022 |   6.4236 |   8.0749 |  +25.71% |  0.28940 |  82.29% |  97.46%
+Math               |  1022 |   8.1014 |   9.6247 |  +18.80% |  0.28275 |  82.29% |  97.85%
+Tools              |  1022 |   9.4119 |  12.5568 |  +33.41% |  0.45002 |  77.40% |  95.89%
+Science            |  1022 |  10.7036 |  13.3045 |  +24.30% |  0.31651 |  75.34% |  96.58%
+MMLU-Pro           |  1022 |  11.3510 |  12.1230 |   +6.80% |  0.29230 |  80.72% |  96.67%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  5110 |   9.0140 |  10.9497 |  +21.47% |  0.32620 |  79.61% |  96.89%
+
+[LFM3-Omni-2B] ROQ Rank 0 loaded (0.59 GiB VRAM)
+[LFM3-Omni-2B] Vision Tower (LFM3-VL ROQ-FP8M) loaded (0.20 GB VRAM)
+[LFM3-Omni-2B] Audio Encoder (LFM3-Omni ROQ-FP8M) loaded (0.12 GB VRAM)
+[LFM3-Omni-2B] Speech Output (DepthDec + LiquidCodec=ON) loaded (0.24 GB VRAM)
+=== Multi-Domain Held-Out Quality: lfm3-omni-2b-v4-nano.roq (1.18 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Code               |  1022 |   6.4236 |   8.1403 |  +26.72% |  0.55668 |  74.36% |  92.47%
+Math               |  1022 |   8.1014 |  12.3530 |  +52.48% |  0.71072 |  71.33% |  92.76%
+Tools              |  1022 |   9.4119 |  23.8904 | +153.83% |  1.25144 |  61.74% |  85.91%
+Science            |  1022 |  10.7036 |  20.0319 |  +87.15% |  0.93037 |  60.37% |  87.67%
+MMLU-Pro           |  1022 |  11.3510 |  14.0380 |  +23.67% |  0.64184 |  74.07% |  91.19%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  5110 |   9.0140 |  14.6532 |  +62.56% |  0.81821 |  68.38% |  90.00%
+

@@ -1,0 +1,72 @@
+=== [1/5] Official Native MXFP4/BF16 Reference (TP=2) ===
+[Mistral5] Loading native MXFP4/BF16 reference (40 blocks: 32 GDP + 8 DSA + 28 MoE + 4 Dense) on TP=2...
+[Mistral5] Rank 0 loaded (26.41 GB VRAM)
+[Mistral5] Rank 1 loaded (26.41 GB VRAM)
+[roq-cli] Loaded arch=mistral5 (NemoChonk-Nano-95B-A7B-Preview) | tokenizer=mistral-tekken-v15 | vocab=262144 | layers=40
+
+Prompt (24 text tokens, 0 images): Write a concise technical overview of why Walsh-Hadamard incoherence improves 3-bit vector quantization.
+---
+[THINK]I need respond to user: "Write a concise technical overview of why Walsh-Hadamard incoherence improves 3-bit vector quantization."
+
+Should think deeply to ensure accurate. Should produce concise technical overview. Should understand context: Walsh-Hadamard transform (WHT) incoherence improves 3-bit vector quantization. Likely in vector quantization, e.g. neural network quantization? 3-bit vector quantization perhaps VQ with codebooks, WHT used to make data incoherent with codebook, improve quantization. Should explain: WHT is orthogonal, energy-preserving, dense mixing; transforms structured/sparse
+---
+[Metrics] Prefill: 24 tok in 104.9 ms (228.9 tok/s) | Decode: 128 tok in 1982.3 ms (64.1 tok/s) | MTP: OFF (accept=0.0%) | VRAM: 52.82 GB
+
+=== [2/5] All 4 ROQ Tiers (TP=2): Plain, MTP-2, 8K Needle, 256K->1M Ctx, B=1..32 ===
+Loaded 441 evaluation tokens for PPL / KL-divergence.
+
+Model                        |  DiskGB | VRAMGB |      PPL | KL-vsRef |   Top1% |   Top5% |  Prefill/s |   RawDec/s |   MTPDec/s
+-----------------------------------------------------------------------------------------------------------------------------
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-max.roq (TP=2, MTP=ON, max_ctx=32768)...
+[Mistral5] Rank 0 loaded (26.06 GB VRAM)
+[Mistral5] Rank 1 loaded (26.06 GB VRAM)
+nemochonk-nano-95b-max.roq   |   54.87 |  52.11 |   5.5219 |  0.00000 |   0.00% |   0.00% |      695.6 |      104.6 |      122.0 (acc=41%)
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-pro.roq (TP=2, MTP=ON, max_ctx=32768)...
+[Mistral5] Rank 0 loaded (23.00 GB VRAM)
+[Mistral5] Rank 1 loaded (23.00 GB VRAM)
+nemochonk-nano-95b-pro.roq   |   48.68 |  46.01 |   5.4091 |  0.00000 |   0.00% |   0.00% |      694.3 |      104.8 |      116.8 (acc=36%)
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-turbo.roq (TP=2, MTP=ON, max_ctx=32768)...
+[Mistral5] Rank 0 loaded (17.67 GB VRAM)
+[Mistral5] Rank 1 loaded (17.67 GB VRAM)
+nemochonk-nano-95b-turbo.roq |   37.24 |  35.34 |   5.6757 |  0.00000 |   0.00% |   0.00% |      736.0 |      106.6 |      128.1 (acc=42%)
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-ultra.roq (TP=2, MTP=ON, max_ctx=32768)...
+[Mistral5] Rank 0 loaded (14.86 GB VRAM)
+[Mistral5] Rank 1 loaded (14.86 GB VRAM)
+nemochonk-nano-95b-ultra.roq |   31.21 |  29.73 |   7.2283 |  0.00000 |   0.00% |   0.00% |      758.7 |      118.1 |      143.6 (acc=52%)
+
+=== Phase 4 Full-Context Dynamic Growth & Sparse Decode Verification (256K -> 1,048,576 tokens) ===
+  [Init 16K dynamic cap] VRAM = 29.73 GB (hard_max = 1048576, cur_cap = 16384)
+  [Ctx  262144] grew=YES (23.9 ms) | cap= 524288 | VRAM=29.73 GB | Live Sparse Decode = 61.9 tok/s (16.14 ms/tok)
+  [Ctx 1048500] grew=YES (42.1 ms) | cap=1048576 | VRAM=29.73 GB | Live Sparse Decode = 28.4 tok/s (35.20 ms/tok)
+
+=== Phase 4 Continuous-Batched Decode Throughput (B = 1, 4, 8, 16, 32) ===
+Batch B  | Aggreg tok/s |  Per-User /s |    Step ms |  VRAM GB | Coherence
+1        |        120.5 |        120.5 |       8.30 |    29.73 | I need respond to user: "Summarize AMD RDNA 
+4        |        258.8 |         64.7 |      15.46 |    29.73 | I need respond to user: "Summarize AMD RDNA 
+8        |        357.2 |         44.6 |      22.40 |    29.73 | I need respond to user: "Summarize AMD RDNA 
+16       |        582.8 |         36.4 |      27.46 |    29.73 | I need respond to user: "Summarize AMD RDNA 
+32       |        822.3 |         25.7 |      38.91 |    29.73 | I need respond to user: "Summarize AMD RDNA 
+
+=== [3/5] Single-GPU (1x 32GB AMD R9700, TP=1) ROQ-Ultra ===
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-ultra.roq (TP=1, MTP=ON, max_ctx=1048576)...
+[Mistral5] Rank 0 loaded (29.07 GB VRAM)
+[roq-cli] Loaded arch=mistral5 (NemoChonk-Nano-95B-A7B-Preview) | tokenizer=mistral-tekken-v15 | vocab=262144 | layers=40
+
+Prompt (24 text tokens, 0 images): Write a concise technical overview of why Walsh-Hadamard incoherence improves 3-bit vector quantization.
+---
+[THINK]I need respond to user: "Write a concise technical overview of why Walsh-Hadamard incoherence improves 3-bit vector quantization." Should understand context. Should produce concise technical overview. Should reason about Walsh-Hadamard incoherence and 3-bit vector quantization. Should infer likely from some paper? Should be accurate, not hallucinate. Should explore concepts.
+
+Walsh-Hadamard transform (WHT) is orthogonal transform, Hadamard matrix, used in signal processing, perhaps "incoherence" refers to randomization of vectors to improve quantization? 3-bit vector quantization perhaps in neural network
+---
+[Metrics] Prefill: 24 tok in 65.5 ms (366.6 tok/s) | Decode: 128 tok in 1374.4 ms (92.4 tok/s) | MTP: OFF (accept=0.0%) | VRAM: 29.07 GB
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-ultra.roq (TP=1, MTP=ON, max_ctx=1048576)...
+[Mistral5] Rank 0 loaded (29.07 GB VRAM)
+[roq-cli] Loaded arch=mistral5 (NemoChonk-Nano-95B-A7B-Preview) | tokenizer=mistral-tekken-v15 | vocab=262144 | layers=40
+
+Prompt (24 text tokens, 0 images): Write a concise technical overview of why Walsh-Hadamard incoherence improves 3-bit vector quantization.
+---
+[THINK]I need respond to user: "Write a concise technical overview of why Walsh-Hadamard incoherence improves 3-bit vector quantization." Should understand context. Should produce concise technical overview. Should reason about Walsh-Hadamard incoherence and 3-bit vector quantization. Should infer likely from some paper? Should be accurate, not hallucinate. Should explore concepts.
+
+Walsh-Hadamard transform (WHT) is orthogonal transform, often used in quantum computing? "incoherence" perhaps "Walsh-Hadamard incoherence" in context of vector quantization, 3-bit? Could be related to
+---
+[Metrics] Prefill: 24 tok in 67.5 ms (355.7 tok/s) | Decode: 128 tok in 1308.1 ms (97.1 tok/s) | MTP: ON (accept=54.9%) | VRAM: 29.07 GB

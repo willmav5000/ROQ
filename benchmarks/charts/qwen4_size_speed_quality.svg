@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="480" viewBox="0 0 1120 480">
+<defs><style>
+  .bg { fill: #faf8f5; }
+  .card { fill: #ffffff; stroke: #e5e1d8; stroke-width: 1.2; rx: 12; }
+  .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #b91c1c; letter-spacing: 1.4px; }
+  .title { font: 700 22px Georgia, "Times New Roman", serif; fill: #111827; }
+  .ptitle { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .axis { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+  .lbl { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #111827; }
+  .sub { font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #4b5563; }
+  .foot { font: 400 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6b7280; }
+</style></defs>
+<rect width="1120" height="480" class="bg"/>
+<text x="36" y="34" class="eyebrow">ROQ · SIZE, QUALITY &amp; THROUGHPUT FRONTIER (2× AMD RADEON AI PRO R9700)</text>
+<text x="36" y="62" class="title">Compression vs Accuracy &amp; Live Decode Throughput vs Original BF16</text>
+<rect x="36" y="84" width="510" height="356" class="card"/>
+<text x="54" y="112" class="ptitle">Disk Footprint (GB) vs 6-Suite Mean Accuracy (%)</text>
+<line x1="94" y1="388.0" x2="520" y2="388.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="392.0" text-anchor="end" class="axis">70%</text>
+<line x1="94" y1="336.8" x2="520" y2="336.8" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="340.8" text-anchor="end" class="axis">75%</text>
+<line x1="94" y1="285.6" x2="520" y2="285.6" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="289.6" text-anchor="end" class="axis">80%</text>
+<line x1="94" y1="234.4" x2="520" y2="234.4" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="238.4" text-anchor="end" class="axis">85%</text>
+<line x1="94" y1="183.2" x2="520" y2="183.2" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="187.2" text-anchor="end" class="axis">90%</text>
+<line x1="94" y1="132.0" x2="520" y2="132.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="86" y="136.0" text-anchor="end" class="axis">95%</text>
+<line x1="94.0" y1="132" x2="94.0" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="94.0" y="406" text-anchor="middle" class="axis">0 GB</text>
+<line x1="179.2" y1="132" x2="179.2" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="179.2" y="406" text-anchor="middle" class="axis">25 GB</text>
+<line x1="264.4" y1="132" x2="264.4" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="264.4" y="406" text-anchor="middle" class="axis">50 GB</text>
+<line x1="349.6" y1="132" x2="349.6" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="349.6" y="406" text-anchor="middle" class="axis">75 GB</text>
+<line x1="434.8" y1="132" x2="434.8" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="434.8" y="406" text-anchor="middle" class="axis">100 GB</text>
+<line x1="520.0" y1="132" x2="520.0" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
+<text x="520.0" y="406" text-anchor="middle" class="axis">125 GB</text>
+<line x1="94" y1="203.7" x2="520" y2="203.7" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>
+<circle cx="481.3" cy="203.7" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
+<text x="347.3" y="189.7" class="lbl">Original BF16 (88.0%)</text>
+<text x="347.3" y="202.7" class="sub">16.00 bpw · 113.65 GB</text>
+<circle cx="196.0" cy="188.3" r="9" fill="#e11d48" stroke="#ffffff" stroke-width="2"/>
+<text x="208.0" y="176.3" class="lbl">ROQ-Max (89.5%)</text>
+<text x="208.0" y="189.3" class="sub">4.21 bpw · 29.94 GB</text>
+<circle cx="179.8" cy="249.2" r="7" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
+<text x="191.8" y="239.2" class="lbl">ROQ-Turbo (83.6%)</text>
+<text x="191.8" y="252.2" class="sub">3.54 bpw · 25.17 GB</text>
+<circle cx="182.2" cy="274.8" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
+<text x="194.2" y="282.8" class="lbl">ROQ-Pro (81.1%)</text>
+<text x="194.2" y="295.8" class="sub">3.64 bpw · 25.88 GB</text>
+<circle cx="155.1" cy="310.6" r="7" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
+<text x="167.1" y="314.6" class="lbl">ROQ-Ultra (77.6%)</text>
+<text x="167.1" y="327.6" class="sub">2.52 bpw · 17.92 GB</text>
+<rect x="566" y="84" width="518" height="356" class="card"/>
+<text x="584" y="112" class="ptitle">Live Throughput on 2× AMD R9700 (tok/s)</text>
+<text x="786" y="154" text-anchor="end" class="sub">Original BF16 (113.65 GB · B=4)</text>
+<rect x="796" y="140" width="17.0" height="20" rx="4" fill="#64748b"/>
+<text x="819.0" y="154" class="lbl">45.5</text>
+<text x="786" y="194" text-anchor="end" class="sub">ROQ-Max (4.21 bpw · 29.94 GB · Raw)</text>
+<rect x="796" y="180" width="56.7" height="20" rx="4" fill="#fb7185"/>
+<text x="858.7" y="194" class="lbl">151.6</text>
+<text x="786" y="234" text-anchor="end" class="sub">ROQ-Turbo (3.54 bpw · 25.17 GB · Raw)</text>
+<rect x="796" y="220" width="68.3" height="20" rx="4" fill="#fb923c"/>
+<text x="870.3" y="234" class="lbl">182.6</text>
+<text x="786" y="274" text-anchor="end" class="sub">ROQ-Max (4.21 bpw · 29.94 GB · MTP-3)</text>
+<rect x="796" y="260" width="78.2" height="20" rx="4" fill="#e11d48"/>
+<text x="880.2" y="274" class="lbl">209.1</text>
+<text x="786" y="314" text-anchor="end" class="sub">ROQ-Turbo (3.54 bpw · 25.17 GB · MTP-3)</text>
+<rect x="796" y="300" width="84.8" height="20" rx="4" fill="#ea580c"/>
+<text x="886.8" y="314" class="lbl">226.5</text>
+<text x="786" y="354" text-anchor="end" class="sub">ROQ-Turbo (25.17 GB · Batched B=32)</text>
+<rect x="796" y="340" width="208.0" height="20" rx="4" fill="#f97316"/>
+<text x="1010.0" y="354" class="lbl">555.8</text>
+<text x="786" y="394" text-anchor="end" class="sub">ROQ-Max (29.94 GB · Batched B=32)</text>
+<rect x="796" y="380" width="224.1" height="20" rx="4" fill="#be123c"/>
+<text x="1026.1" y="394" class="lbl">598.8</text>
+<text x="36" y="464" class="foot">ROQ-Max (4.21 bpw · 29.94 GB): 3.80× smaller · 5.0× faster batched (227.3 vs 45.5 tok/s) · +1.50 pt vs BF16</text>
+<text x="1084" y="464" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
+</svg>

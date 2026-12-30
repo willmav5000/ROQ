@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="420" viewBox="0 0 980 420">
+  <rect width="980" height="420" rx="12" fill="#0d1117"/>
+  <text x="28" y="36" fill="#f0f6fc" font-family="system-ui,sans-serif" font-size="18" font-weight="700">LiquidAI/LFM3-Omni-2B — ROQ v4 / v3 vs Official BF16 (4.48 GB) on AMD R9700</text>
+  <text x="28" y="56" fill="#8b949e" font-family="system-ui,sans-serif" font-size="12">All checkpoints bundle 24L LFM3 + 14L Vision/Video + 17L Audio Encoder + 3L Depth Decoder + 8L LiquidCodec 24 kHz | 5,110 held-out tokens (5 domains)</text>
+
+  <!-- Left panel: Disk Size & KL Divergence -->
+  <rect x="24" y="74" width="456" height="322" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="40" y="98" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="14" font-weight="600">Footprint (GB) &amp; 5-Domain Mean KL vs BF16 (Lower = Better)</text>
+  <text x="40" y="126" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">Official BF16</text>
+  <rect x="165" y="114" width="177" height="16" rx="3" fill="#6e7681"/>
+  <text x="349" y="126" fill="#e6edf3" font-family="monospace" font-size="11">4.48 GB | REF | T5 100.0%</text>
+  <text x="40" y="164" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-Max (FP8M)</text>
+  <rect x="165" y="152" width="96" height="16" rx="3" fill="#58a6ff"/>
+  <text x="268" y="164" fill="#e6edf3" font-family="monospace" font-size="11">2.44 GB | KL 0.0271 | T5 99.88%</text>
+  <text x="40" y="202" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Pro</text>
+  <rect x="165" y="190" width="65" height="16" rx="3" fill="#3fb950"/>
+  <text x="237" y="202" fill="#e6edf3" font-family="monospace" font-size="11">1.66 GB | KL 0.0415 | T5 99.84%</text>
+  <text x="40" y="240" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Turbo</text>
+  <rect x="165" y="228" width="59" height="16" rx="3" fill="#2ea043"/>
+  <text x="231" y="240" fill="#e6edf3" font-family="monospace" font-size="11">1.50 GB | KL 0.1046 | T5 99.22%</text>
+  <text x="40" y="278" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-Turbo (NF4)</text>
+  <rect x="165" y="266" width="62" height="16" rx="3" fill="#d29922"/>
+  <text x="234" y="278" fill="#e6edf3" font-family="monospace" font-size="11">1.58 GB | KL 0.3175 | T5 96.61%</text>
+  <text x="40" y="316" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Ultra</text>
+  <rect x="165" y="304" width="52" height="16" rx="3" fill="#a371f7"/>
+  <text x="224" y="316" fill="#e6edf3" font-family="monospace" font-size="11">1.32 GB | KL 0.3262 | T5 96.89%</text>
+  <text x="40" y="354" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Nano</text>
+  <rect x="165" y="342" width="46" height="16" rx="3" fill="#f85149"/>
+  <text x="218" y="354" fill="#e6edf3" font-family="monospace" font-size="11">1.18 GB | KL 0.8182 | T5 90.00%</text>
+
+  <!-- Right panel: Throughput TP=1 vs TP=2 & Batched Decode -->
+  <rect x="498" y="74" width="458" height="322" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="514" y="98" fill="#e6edf3" font-family="system-ui,sans-serif" font-size="14" font-weight="600">Decode Throughput (tok/s) — 1× vs 2× R9700 (gfx1201)</text>
+  <text x="514" y="128" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-Max</text>
+  <rect x="615" y="116" width="118" height="8" rx="2" fill="#58a6ff" opacity="0.65"/>
+  <rect x="615" y="126" width="152" height="8" rx="2" fill="#58a6ff"/>
+  <text x="774" y="130" fill="#e6edf3" font-family="monospace" font-size="11">267 / 345 tok/s</text>
+  <text x="514" y="166" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Pro</text>
+  <rect x="615" y="154" width="151" height="8" rx="2" fill="#3fb950" opacity="0.65"/>
+  <rect x="615" y="164" width="158" height="8" rx="2" fill="#3fb950"/>
+  <text x="780" y="168" fill="#e6edf3" font-family="monospace" font-size="11">343 / 359 tok/s</text>
+  <text x="514" y="204" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Turbo</text>
+  <rect x="615" y="192" width="168" height="8" rx="2" fill="#2ea043" opacity="0.65"/>
+  <rect x="615" y="202" width="169" height="8" rx="2" fill="#2ea043"/>
+  <text x="791" y="206" fill="#e6edf3" font-family="monospace" font-size="11">382 / 382 tok/s</text>
+  <text x="514" y="242" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-Turbo</text>
+  <rect x="615" y="230" width="143" height="8" rx="2" fill="#d29922" opacity="0.65"/>
+  <rect x="615" y="240" width="165" height="8" rx="2" fill="#d29922"/>
+  <text x="787" y="244" fill="#e6edf3" font-family="monospace" font-size="11">323 / 375 tok/s</text>
+  <text x="514" y="280" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Ultra</text>
+  <rect x="615" y="268" width="189" height="8" rx="2" fill="#a371f7" opacity="0.65"/>
+  <rect x="615" y="278" width="180" height="8" rx="2" fill="#a371f7"/>
+  <text x="811" y="282" fill="#e6edf3" font-family="monospace" font-size="11">428 / 409 tok/s</text>
+  <text x="514" y="318" fill="#c9d1d9" font-family="system-ui,sans-serif" font-size="12">ROQ-v4-Nano</text>
+  <rect x="615" y="306" width="205" height="8" rx="2" fill="#f85149" opacity="0.65"/>
+  <rect x="615" y="316" width="186" height="8" rx="2" fill="#f85149"/>
+  <text x="827" y="320" fill="#e6edf3" font-family="monospace" font-size="11">465 / 422 tok/s</text>
+  <text x="514" y="364" fill="#8b949e" font-family="system-ui,sans-serif" font-size="11">Top: TP=1 · Bottom: TP=2 · 1K Prefill: 25.3K tok/s · TTFT: 9.0 ms · B=32: 4,142 tok/s</text>
+  <text x="514" y="384" fill="#3fb950" font-family="system-ui,sans-serif" font-size="11">Live 262K: 79.4 tok/s · Live 1M: 23.7 tok/s · Vision OCR + Video + 24 kHz Speech + ASR PASS</text>
+</svg>

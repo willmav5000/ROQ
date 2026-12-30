@@ -1,0 +1,24 @@
+# Build & profiling artifacts
+build/
+.rocprofv3/
+*.o
+*.a
+*.so
+
+# Model weights, checkpoints & large downloaded datasets
+*.roq
+*.safetensors
+*.bin
+*.gguf
+*.pt
+*.pth
+calib_corpus.txt
+wikitext2_test.txt
+benchmarks/datasets/
+
+# Python & misc
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+info.md

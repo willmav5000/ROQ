@@ -1,0 +1,71 @@
+[Mistral5] Loading native MXFP4/BF16 reference (40 blocks: 32 GDP + 8 DSA + 28 MoE + 4 Dense) on TP=2...
+[Mistral5] Rank 0 loaded (26.41 GB VRAM)
+[Mistral5] Rank 1 loaded (26.41 GB VRAM)
+=== [Reference] Official BF16 mistral5 (/mnt/models/tensorfold/NemoChonk-Nano-95B-A7B-Preview) across 6 domains ===
+  [BF16] Tools              | toks=1022 | PPL=  1.9591
+  [BF16] Code               | toks=1022 | PPL=  1.3990
+  [BF16] Math               | toks=1022 | PPL=  1.6311
+  [BF16] Science            | toks=1022 | PPL=  4.5083
+  [BF16] MMLU-Pro           | toks=1022 | PPL=  3.8259
+  [BF16] WikiText-2         | toks=1022 | PPL=  7.4730
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-max.roq (TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (26.06 GB VRAM)
+[Mistral5] Rank 1 loaded (26.06 GB VRAM)
+=== Multi-Domain Held-Out Quality: nemochonk-nano-95b-max.roq (54.87 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   1.9591 |   1.9771 |   +0.92% |  0.01099 |  97.26% | 100.00%
+Code               |  1022 |   1.3990 |   1.3978 |   -0.08% |  0.00728 |  98.63% | 100.00%
+Math               |  1022 |   1.6311 |   1.6340 |   +0.18% |  0.00885 |  97.55% | 100.00%
+Science            |  1022 |   4.5083 |   4.5065 |   -0.04% |  0.00455 |  97.16% | 100.00%
+MMLU-Pro           |  1022 |   3.8259 |   3.8400 |   +0.37% |  0.00500 |  96.77% | 100.00%
+WikiText-2         |  1022 |   7.4730 |   7.4890 |   +0.21% |  0.00530 |  95.99% | 100.00%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8847 |   2.8922 |   +0.26% |  0.00699 |  97.23% | 100.00%
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-pro.roq (TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (23.00 GB VRAM)
+[Mistral5] Rank 1 loaded (23.00 GB VRAM)
+=== Multi-Domain Held-Out Quality: nemochonk-nano-95b-pro.roq (48.68 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   1.9591 |   1.9585 |   -0.03% |  0.01575 |  97.16% | 100.00%
+Code               |  1022 |   1.3990 |   1.4202 |   +1.52% |  0.02603 |  97.85% | 100.00%
+Math               |  1022 |   1.6311 |   1.6380 |   +0.43% |  0.02455 |  96.87% | 100.00%
+Science            |  1022 |   4.5083 |   4.4916 |   -0.37% |  0.00983 |  95.99% | 100.00%
+MMLU-Pro           |  1022 |   3.8259 |   3.8609 |   +0.91% |  0.01174 |  95.11% | 100.00%
+WikiText-2         |  1022 |   7.4730 |   7.6005 |   +1.71% |  0.01478 |  93.84% |  99.90%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8847 |   2.9046 |   +0.69% |  0.01711 |  96.14% |  99.98%
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-turbo.roq (TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (17.67 GB VRAM)
+[Mistral5] Rank 1 loaded (17.67 GB VRAM)
+=== Multi-Domain Held-Out Quality: nemochonk-nano-95b-turbo.roq (37.24 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   1.9591 |   2.0077 |   +2.48% |  0.09230 |  93.15% |  99.61%
+Code               |  1022 |   1.3990 |   1.5764 |  +12.68% |  0.15261 |  92.66% |  99.71%
+Math               |  1022 |   1.6311 |   1.9118 |  +17.21% |  0.18931 |  90.12% |  99.41%
+Science            |  1022 |   4.5083 |   4.4987 |   -0.21% |  0.05727 |  91.49% |  99.61%
+MMLU-Pro           |  1022 |   3.8259 |   4.0045 |   +4.67% |  0.05853 |  91.29% |  99.61%
+WikiText-2         |  1022 |   7.4730 |   7.9657 |   +6.59% |  0.08550 |  89.33% |  99.32%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8847 |   3.0887 |   +7.07% |  0.10592 |  91.34% |  99.54%
+
+[Mistral5] Loading ROQ checkpoint /mnt/models/roq/nemochonk-nano-95b-ultra.roq (TP=2, MTP=ON, max_ctx=4096)...
+[Mistral5] Rank 0 loaded (14.86 GB VRAM)
+[Mistral5] Rank 1 loaded (14.86 GB VRAM)
+=== Multi-Domain Held-Out Quality: nemochonk-nano-95b-ultra.roq (31.21 GB) ===
+Domain             |  Toks |   RefPPL |   QntPPL |    dPPL% | KL-vsRef |  Top-1% |  Top-5%
+---------------------------------------------------------------------------------------
+Tools              |  1022 |   1.9591 |   2.1636 |  +10.43% |  0.27843 |  88.55% |  98.04%
+Code               |  1022 |   1.3990 |   2.2019 |  +57.39% |  0.49498 |  84.15% |  96.77%
+Math               |  1022 |   1.6311 |   2.6790 |  +64.25% |  0.52752 |  79.16% |  96.87%
+Science            |  1022 |   4.5083 |   4.9495 |   +9.79% |  0.17930 |  85.13% |  98.14%
+MMLU-Pro           |  1022 |   3.8259 |   4.4501 |  +16.32% |  0.19000 |  85.42% |  96.28%
+WikiText-2         |  1022 |   7.4730 |  10.5832 |  +41.62% |  0.36760 |  75.73% |  95.69%
+---------------------------------------------------------------------------------------
+MEAN (ALL)         |  6132 |   2.8847 |   3.7924 |  +31.47% |  0.33964 |  83.02% |  96.97%
+
