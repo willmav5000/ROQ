@@ -3,9 +3,11 @@
 
 #include "roq/hip_utils.h"
 #include "roq/muse_glimmer_kernels.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -263,6 +265,358 @@ int main() {
             check(mx < 1e-3f, lbl, mx);
             (void)hipFree(dx); (void)hipFree(dw); (void)hipFree(dy);
         }
+    }
+
+    // 5. DFlash-2 Fused Residual Add + Standard Qwen3 RMSNorm parity
+    {
+        const int T = 16, H = 6656;
+        const float eps = 1e-5f;
+        std::vector<float> res(T * H), sub(T * H), w(H);
+        for (auto& v : res) v = rbf16(dist(rng));
+        for (auto& v : sub) v = rbf16(0.5f * dist(rng));
+        for (auto& v : w)   v = rbf16(0.8f + 0.2f * dist(rng));
+        std::vector<float> ref_res = res, ref_out(T * H);
+        for (int t = 0; t < T; ++t) {
+            double ss = 0.0;
+            for (int d = 0; d < H; ++d) {
+                float rv = rbf16(ref_res[t * H + d] + sub[t * H + d]);
+                ref_res[t * H + d] = rv;
+                ss += static_cast<double>(rv) * rv;
+            }
+            float rs = 1.0f / std::sqrt(static_cast<float>(ss / H) + eps);
+            for (int d = 0; d < H; ++d) ref_out[t * H + d] = rbf16(ref_res[t * H + d] * rs * w[d]);
+        }
+        float *dr, *ds, *dw, *dout;
+        ROQ_HIP_CHECK(hipMalloc(&dr, res.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&ds, sub.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dw, w.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dout, ref_out.size() * 4));
+        ROQ_HIP_CHECK(hipMemcpy(dr, res.data(), res.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(ds, sub.data(), sub.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dw, w.data(), w.size() * 4, hipMemcpyHostToDevice));
+        launch_mg_dflash_res_add_std_rmsnorm(dr, ds, dw, dout, T, H, eps, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> gr(T * H), go(T * H);
+        ROQ_HIP_CHECK(hipMemcpy(gr.data(), dr, gr.size() * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(go.data(), dout, go.size() * 4, hipMemcpyDeviceToHost));
+        float err = 0.0f;
+        for (size_t i = 0; i < gr.size(); ++i) {
+            err = std::max(err, std::fabs(gr[i] - ref_res[i]));
+            err = std::max(err, std::fabs(go[i] - ref_out[i]));
+        }
+        check(err < 1e-2f, "DFlash-2 Residual Add + Standard RMSNorm parity", err);
+        (void)hipFree(dr); (void)hipFree(ds); (void)hipFree(dw); (void)hipFree(dout);
+    }
+
+    // 6. DFlash-2 Grouped Dynamic Causal Conv (side=0 & side=1, taps=2, group=16, block=16) parity
+    {
+        const int T = 16, H = 6656, grp = 16, G = H / grp, blk = 16;
+        std::vector<float> x(T * H), coeff(T * 4 * G), base(4 * H);
+        for (auto& v : x)     v = rbf16(0.5f * dist(rng));
+        for (auto& v : coeff) v = rbf16(0.1f * dist(rng));
+        for (auto& v : base)  v = rbf16(0.3f * dist(rng));
+
+        float *dx, *dc, *db, *dout;
+        ROQ_HIP_CHECK(hipMalloc(&dx, x.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dc, coeff.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&db, base.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dout, x.size() * 4));
+        ROQ_HIP_CHECK(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dc, coeff.data(), coeff.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(db, base.data(), base.size() * 4, hipMemcpyHostToDevice));
+
+        for (int side = 0; side < 2; ++side) {
+            launch_mg_dflash_grouped_conv(dx, dc, db, dout, side, T, H, grp, blk, stream);
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> got(T * H);
+            ROQ_HIP_CHECK(hipMemcpy(got.data(), dout, got.size() * 4, hipMemcpyDeviceToHost));
+            float err = 0.0f;
+            for (int r = 0; r < T; ++r) {
+                for (int c = 0; c < H; ++c) {
+                    int g = c / grp;
+                    float b0 = base[(side * 2 + 0) * H + c];
+                    float d0 = coeff[(r * 4 + side * 2 + 0) * G + g];
+                    float acc = (b0 + d0) * x[r * H + c];
+                    if ((r % blk) >= 1) {
+                        float b1 = base[(side * 2 + 1) * H + c];
+                        float d1 = coeff[(r * 4 + side * 2 + 1) * G + g];
+                        acc += (b1 + d1) * x[(r - 1) * H + c];
+                    }
+                    err = std::max(err, std::fabs(got[r * H + c] - rbf16(acc)));
+                }
+            }
+            char lbl[96];
+            snprintf(lbl, sizeof(lbl), "DFlash-2 Grouped Dynamic Conv (side=%d) parity", side);
+            check(err < 1e-3f, lbl, err);
+        }
+        (void)hipFree(dx); (void)hipFree(dc); (void)hipFree(db); (void)hipFree(dout);
+    }
+
+    // 7. DFlash-2 Context KV Ring Store + Query Norm/RoPE + Non-Causal SWA WMMA Attention (with wrapped ring & d_pos_ptr!)
+    {
+        const int num_layers = 2, ring_cap = 64, sw = 48;
+        const int local_q = 16, local_kv = 4, T_ctx = 95, T_q = 16;
+        const float eps = 1e-5f, rope_theta = 500000.0f;
+        const int ctx_stride = num_layers * 2 * local_kv * 128;
+        const int qkv_stride = (local_q + 2 * local_kv) * 128;
+
+        std::vector<float> h_ctx_kv(static_cast<size_t>(T_ctx) * ctx_stride);
+        std::vector<float> h_qkv(static_cast<size_t>(T_q) * qkv_stride);
+        std::vector<float> h_knorms(num_layers * 128), h_qnorm(128);
+        for (auto& v : h_ctx_kv) v = rbf16(0.25f * dist(rng));
+        for (auto& v : h_qkv)    v = rbf16(0.25f * dist(rng));
+        for (auto& v : h_knorms) v = rbf16(0.9f + 0.1f * dist(rng));
+        for (auto& v : h_qnorm)  v = rbf16(0.9f + 0.1f * dist(rng));
+
+        auto norm_rope_cpu = [&](const float* in, const float* w, int pos, float out[128]) {
+            double ss = 0.0;
+            for (int d = 0; d < 128; ++d) { float v = rbf16(in[d]); ss += static_cast<double>(v) * v; }
+            float rs = 1.0f / std::sqrt(static_cast<float>(ss / 128.0) + eps);
+            float tmp[128];
+            for (int d = 0; d < 128; ++d) tmp[d] = rbf16(rbf16(in[d]) * rs * w[d]);
+            for (int i = 0; i < 64; ++i) {
+                float freq = static_cast<float>(pos) * std::pow(rope_theta, -static_cast<float>(2 * i) / 128.0f);
+                float c = std::cos(freq), s = std::sin(freq);
+                out[i]      = rbf16(tmp[i] * c - tmp[i + 64] * s);
+                out[i + 64] = rbf16(tmp[i + 64] * c + tmp[i] * s);
+            }
+        };
+
+        // CPU reference for layer 1
+        const int test_l = 1;
+        std::vector<float> ref_k_all(static_cast<size_t>(T_ctx + T_q) * local_kv * 128, 0.0f);
+        std::vector<float> ref_v_all(static_cast<size_t>(T_ctx + T_q) * local_kv * 128, 0.0f);
+        std::vector<float> ref_q_all(static_cast<size_t>(T_q) * local_q * 128, 0.0f);
+        for (int p = 0; p < T_ctx; ++p) {
+            for (int hk = 0; hk < local_kv; ++hk) {
+                const float* ksrc = &h_ctx_kv[static_cast<size_t>(p) * ctx_stride + test_l * 2 * local_kv * 128 + hk * 128];
+                const float* vsrc = ksrc + local_kv * 128;
+                norm_rope_cpu(ksrc, &h_knorms[test_l * 128], p, &ref_k_all[(static_cast<size_t>(p) * local_kv + hk) * 128]);
+                for (int d = 0; d < 128; ++d) ref_v_all[(static_cast<size_t>(p) * local_kv + hk) * 128 + d] = rbf16(vsrc[d]);
+            }
+        }
+        for (int r = 0; r < T_q; ++r) {
+            const float* row = &h_qkv[static_cast<size_t>(r) * qkv_stride];
+            for (int h = 0; h < local_q; ++h) {
+                norm_rope_cpu(row + h * 128, h_qnorm.data(), T_ctx + r, &ref_q_all[(static_cast<size_t>(r) * local_q + h) * 128]);
+            }
+            for (int hk = 0; hk < local_kv; ++hk) {
+                norm_rope_cpu(row + (local_q + hk) * 128, &h_knorms[test_l * 128], T_ctx + r,
+                              &ref_k_all[(static_cast<size_t>(T_ctx + r) * local_kv + hk) * 128]);
+                for (int d = 0; d < 128; ++d) {
+                    ref_v_all[(static_cast<size_t>(T_ctx + r) * local_kv + hk) * 128 + d] =
+                        rbf16(row[(local_q + local_kv + hk) * 128 + d]);
+                }
+            }
+        }
+        std::vector<float> ref_out(static_cast<size_t>(T_q) * local_q * 128, 0.0f);
+        const float sc = 1.0f / std::sqrt(128.0f);
+        for (int r = 0; r < T_q; ++r) {
+            int q_pos = T_ctx + r;
+            int k0 = std::max(0, q_pos - sw + 1);
+            int k1 = T_ctx + T_q; // non-causal: attends to all 16 query tokens!
+            for (int h = 0; h < local_q; ++h) {
+                int hk = h / (local_q / local_kv);
+                const float* qp = &ref_q_all[(static_cast<size_t>(r) * local_q + h) * 128];
+                std::vector<float> scores(k1 - k0);
+                float mx = -1e30f;
+                for (int p = k0; p < k1; ++p) {
+                    const float* kp = &ref_k_all[(static_cast<size_t>(p) * local_kv + hk) * 128];
+                    double dot = 0.0;
+                    for (int d = 0; d < 128; ++d) dot += static_cast<double>(qp[d]) * kp[d];
+                    scores[p - k0] = static_cast<float>(dot) * sc;
+                    mx = std::max(mx, scores[p - k0]);
+                }
+                double lsum = 0.0;
+                for (float& s : scores) { s = std::exp(s - mx); lsum += s; }
+                for (int d = 0; d < 128; ++d) {
+                    double acc = 0.0;
+                    for (int p = k0; p < k1; ++p) {
+                        acc += scores[p - k0] * ref_v_all[(static_cast<size_t>(p) * local_kv + hk) * 128 + d];
+                    }
+                    ref_out[(static_cast<size_t>(r) * local_q + h) * 128 + d] = rbf16(static_cast<float>(acc / lsum));
+                }
+            }
+        }
+
+        float *d_ctx_kv, *d_qkv, *d_knorms, *d_qnorm, *d_out;
+        uint16_t *d_kr, *d_vr;
+        int32_t *d_pos;
+        const size_t ring_elems = static_cast<size_t>(num_layers) * ring_cap * local_kv * 128;
+        ROQ_HIP_CHECK(hipMalloc(&d_ctx_kv, h_ctx_kv.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_qkv, h_qkv.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_knorms, h_knorms.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_qnorm, h_qnorm.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_out, ref_out.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_kr, ring_elems * 2));
+        ROQ_HIP_CHECK(hipMalloc(&d_vr, ring_elems * 2));
+        ROQ_HIP_CHECK(hipMalloc(&d_pos, sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMemcpy(d_ctx_kv, h_ctx_kv.data(), h_ctx_kv.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_knorms, h_knorms.data(), h_knorms.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_qnorm, h_qnorm.data(), h_qnorm.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_pos, &T_ctx, sizeof(int32_t), hipMemcpyHostToDevice));
+
+        launch_mg_dflash_ctx_kv_store(d_ctx_kv, d_knorms, d_kr, d_vr, num_layers, ring_cap,
+                                      T_ctx, 0, nullptr, local_kv, eps, rope_theta, stream);
+        launch_mg_dflash_qkv_norm_rope(d_qkv, d_qnorm, d_knorms + test_l * 128,
+                                       T_q, 0, d_pos, local_q, local_kv, eps, rope_theta, stream);
+        const size_t layer_off = static_cast<size_t>(test_l) * ring_cap * local_kv * 128;
+        launch_mg_dflash_attn_wmma(d_qkv, d_kr + layer_off, d_vr + layer_off, d_out,
+                                   ring_cap, sw, T_q, 0, d_pos, local_q, local_kv, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> got(ref_out.size());
+        ROQ_HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 4, hipMemcpyDeviceToHost));
+        float err = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) err = std::max(err, std::fabs(got[i] - ref_out[i]));
+        check(err < 1.5e-2f, "DFlash-2 Ring Store + QKV Norm/RoPE + Non-Causal SWA WMMA Attn parity", err);
+        (void)hipFree(d_ctx_kv); (void)hipFree(d_qkv); (void)hipFree(d_knorms); (void)hipFree(d_qnorm);
+        (void)hipFree(d_out); (void)hipFree(d_kr); (void)hipFree(d_vr); (void)hipFree(d_pos);
+    }
+
+    // 8. Target T=16 WMMA FA2 with dynamic d_pos_ptr (for Static HIP Graph DFlash-2 verify!)
+    {
+        const int local_q = 16, local_kv = 1, pos0 = 70, T = 16, sw = 64, cap = 128;
+        const int stride = (local_q * 2 + local_kv * 2) * 128;
+        std::vector<float> qkvg(static_cast<size_t>(pos0 + T) * stride);
+        for (auto& v : qkvg) v = rbf16(0.25f * dist(rng));
+        MuseGlimmerLayerKVCache kv;
+        kv.allocate(cap, cap, local_kv, true, KVCodec::FP8, 0);
+        float *dq, *dwmma, *dref; int32_t *dpos;
+        ROQ_HIP_CHECK(hipMalloc(&dq, qkvg.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dwmma, static_cast<size_t>(T) * local_q * 128 * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dref,  static_cast<size_t>(T) * local_q * 128 * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dpos, sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMemcpy(dq, qkvg.data(), qkvg.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dpos, &pos0, sizeof(int32_t), hipMemcpyHostToDevice));
+
+        launch_mg_qkv_prep_and_kv_write(dq, kv, pos0, 0, nullptr, local_q, local_kv, 1e-5f, 3.87f, 500000.0f, stream);
+        launch_mg_qkv_prep_and_kv_write(dq + static_cast<size_t>(pos0) * stride, kv, T, 0, dpos,
+                                        local_q, local_kv, 1e-5f, 3.87f, 500000.0f, stream);
+        launch_mg_gqa_attn_gate(dq + static_cast<size_t>(pos0) * stride, kv, dwmma, nullptr,
+                                T, 0, dpos, local_q, local_kv, sw, stream);
+        for (int t = 0; t < T; ++t) {
+            launch_mg_gqa_attn_gate(dq + static_cast<size_t>(pos0 + t) * stride, kv,
+                                    dref + static_cast<size_t>(t) * local_q * 128, nullptr,
+                                    1, pos0 + t, nullptr, local_q, local_kv, sw, stream);
+        }
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> o1(static_cast<size_t>(T) * local_q * 128), o2(o1.size());
+        ROQ_HIP_CHECK(hipMemcpy(o1.data(), dwmma, o1.size() * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(o2.data(), dref,  o2.size() * 4, hipMemcpyDeviceToHost));
+        float err = 0.0f;
+        for (size_t i = 0; i < o1.size(); ++i) err = std::max(err, std::fabs(o1[i] - o2[i]));
+        check(err < 1.5e-2f, "Target T=16 WMMA FA2 dynamic d_pos_ptr parity", err);
+        kv.free_all(0);
+        (void)hipFree(dq); (void)hipFree(dwmma); (void)hipFree(dref); (void)hipFree(dpos);
+    }
+
+    // 9. Exact Top-16 Extractor + Single-Launch 512-Thread Rank-256 Sequential 15-Step Candidate Selector Walk
+    {
+        const int M = 15, V = 101024, K = 16, R = 256;
+        std::vector<float> h_logits(static_cast<size_t>(M) * V);
+        for (auto& v : h_logits) v = dist(rng);
+        // Deliberately inject clustered adjacent + 256-strided spikes in row 0 to stress stage-1 top-4/thread!
+        for (int k = 0; k < 12; ++k) h_logits[500 + k] = 20.0f + k;
+        for (int k = 0; k < 4; ++k)  h_logits[1000 + k * 256] = 40.0f + k;
+
+        float *d_lg, *d_bv, *d_ov; int32_t *d_bi, *d_oi;
+        ROQ_HIP_CHECK(hipMalloc(&d_lg, h_logits.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_bv, static_cast<size_t>(M) * 32 * K * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_bi, static_cast<size_t>(M) * 32 * K * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_ov, static_cast<size_t>(M) * K * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_oi, static_cast<size_t>(M) * K * 4));
+        ROQ_HIP_CHECK(hipMemcpy(d_lg, h_logits.data(), h_logits.size() * 4, hipMemcpyHostToDevice));
+        launch_mg_logits_topk16(d_lg, M, V, d_bv, d_bi, d_ov, d_oi, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+
+        std::vector<float> got_v(M * K);
+        std::vector<int32_t> got_i(M * K);
+        ROQ_HIP_CHECK(hipMemcpy(got_v.data(), d_ov, got_v.size() * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(got_i.data(), d_oi, got_i.size() * 4, hipMemcpyDeviceToHost));
+
+        float tk_err = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            std::vector<int32_t> idx(V);
+            std::iota(idx.begin(), idx.end(), 0);
+            const float* row = h_logits.data() + static_cast<size_t>(m) * V;
+            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                              [&](int32_t a, int32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+            for (int k = 0; k < K; ++k) {
+                if (got_i[m * K + k] != idx[k]) tk_err = 1e6f;
+                tk_err = std::max(tk_err, std::fabs(got_v[m * K + k] - row[idx[k]]));
+            }
+        }
+        check(tk_err < 1e-6f, "DFlash-2 Exact Top-16 Extractor (M=15, V=101024, clustered spikes)", tk_err);
+
+        // Now test 15-step Rank-256 Candidate Selector Walk on compact vocab=2048
+        const int V_sel = 2048;
+        std::vector<int32_t> cids(M * K);
+        std::vector<float> unary(M * K), hproj(M * R);
+        std::vector<uint16_t> pred_cb(V_sel * R), succ_cb(V_sel * R);
+        auto to_bf16 = [](float x) {
+            uint32_t b; std::memcpy(&b, &x, 4);
+            return static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
+        };
+        auto from_bf16 = [](uint16_t h) {
+            uint32_t b = static_cast<uint32_t>(h) << 16;
+            float f; std::memcpy(&f, &b, 4); return f;
+        };
+        for (int i = 0; i < M * K; ++i) { cids[i] = static_cast<int32_t>(rng() % V_sel); unary[i] = rbf16(dist(rng)); }
+        for (auto& v : hproj) v = rbf16(0.5f * dist(rng));
+        for (auto& v : pred_cb) v = to_bf16(0.25f * dist(rng));
+        for (auto& v : succ_cb) v = to_bf16(0.25f * dist(rng));
+
+        int32_t anchor = 137;
+        std::vector<int32_t> ref_drafts(M);
+        std::vector<float> ref_scores(M * K);
+        int32_t prev = anchor;
+        for (int s = 0; s < M; ++s) {
+            float bv = -1e30f; int bc = 0;
+            for (int c = 0; c < K; ++c) {
+                int32_t ct = cids[s * K + c];
+                double dot = 0.0;
+                for (int d = 0; d < R; ++d) {
+                    float w = rbf16(from_bf16(pred_cb[prev * R + d]) * hproj[s * R + d]);
+                    dot += static_cast<double>(w) * from_bf16(succ_cb[ct * R + d]);
+                }
+                float sc = unary[s * K + c] + static_cast<float>(dot);
+                ref_scores[s * K + c] = sc;
+                if (sc > bv) { bv = sc; bc = c; }
+            }
+            ref_drafts[s] = cids[s * K + bc];
+            prev = ref_drafts[s];
+        }
+
+        int32_t *d_cids, *d_drafts; float *d_un, *d_hp, *d_sc; uint16_t *d_pcb, *d_scb;
+        ROQ_HIP_CHECK(hipMalloc(&d_cids, cids.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_un, unary.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_hp, hproj.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_pcb, pred_cb.size() * 2));
+        ROQ_HIP_CHECK(hipMalloc(&d_scb, succ_cb.size() * 2));
+        ROQ_HIP_CHECK(hipMalloc(&d_drafts, M * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_sc, M * K * 4));
+        ROQ_HIP_CHECK(hipMemcpy(d_cids, cids.data(), cids.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_un, unary.data(), unary.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_hp, hproj.data(), hproj.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_pcb, pred_cb.data(), pred_cb.size() * 2, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_scb, succ_cb.data(), succ_cb.size() * 2, hipMemcpyHostToDevice));
+
+        launch_mg_dflash2_selector_walk(d_cids, d_un, d_hp, d_pcb, d_scb, anchor, nullptr,
+                                        M, K, R, V_sel, 0.0f, 42ULL, d_drafts, d_sc, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<int32_t> got_dr(M);
+        std::vector<float> got_sc(M * K);
+        ROQ_HIP_CHECK(hipMemcpy(got_dr.data(), d_drafts, M * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(got_sc.data(), d_sc, M * K * 4, hipMemcpyDeviceToHost));
+        float sel_err = 0.0f;
+        for (int i = 0; i < M; ++i) if (got_dr[i] != ref_drafts[i]) sel_err = 1e6f;
+        for (int i = 0; i < M * K; ++i) sel_err = std::max(sel_err, std::fabs(got_sc[i] - ref_scores[i]));
+        check(sel_err < 1e-4f, "DFlash-2 512-Thread Rank-256 15-Step Selector Walk parity", sel_err);
+
+        (void)hipFree(d_lg); (void)hipFree(d_bv); (void)hipFree(d_bi); (void)hipFree(d_ov); (void)hipFree(d_oi);
+        (void)hipFree(d_cids); (void)hipFree(d_un); (void)hipFree(d_hp); (void)hipFree(d_pcb);
+        (void)hipFree(d_scb); (void)hipFree(d_drafts); (void)hipFree(d_sc);
     }
 
     ROQ_HIP_CHECK(hipStreamDestroy(stream));

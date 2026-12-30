@@ -256,10 +256,116 @@ void MgScratchGPU::free_all(int dev) {
     free_ptr_on(dev, d_b_pos);      free_ptr_on(dev, d_b_cap);
 }
 
+void MgDFlashWeightsGPU::free_all(int dev) {
+    auto free_dm = [&](DeviceMatrix& m) {
+        if (m.d_ptr) { (void)hipSetDevice(dev); (void)hipFree(m.d_ptr); m.d_ptr = nullptr; }
+    };
+    free_dm(fc);
+    free_ptr_on(dev, d_hidden_norm);
+    free_dm(all_ctx_kv);
+    free_ptr_on(dev, d_k_norms_packed);
+    for (auto& l : layers) {
+        free_ptr_on(dev, l.d_in_norm);
+        free_ptr_on(dev, l.d_post_attn_norm);
+        free_ptr_on(dev, l.d_q_norm);
+        free_ptr_on(dev, l.d_k_norm);
+        free_ptr_on(dev, l.d_attn_conv_base);
+        free_dm(l.attn_conv_proj);
+        free_ptr_on(dev, l.d_mlp_conv_base);
+        free_dm(l.mlp_conv_proj);
+        free_dm(l.qkv);
+        free_dm(l.wo);
+        free_dm(l.mlp_gate_up);
+        free_dm(l.mlp_down);
+    }
+    layers.clear();
+    free_ptr_on(dev, d_final_norm);
+    free_dm(sel_hidden_proj);
+    free_ptr_on(dev, d_pred_cb);
+    free_ptr_on(dev, d_succ_cb);
+    loaded = false;
+}
+
+void MgDFlashScratchGPU::allocate(const MuseGlimmerConfig& cfg, const MuseGlimmerDFlashConfig& df,
+                                  int tp, int max_tok, int dev, bool is_rank0) {
+    free_all(dev);
+    ROQ_HIP_CHECK(hipSetDevice(dev));
+    const int H = df.hidden_size;
+    const int I_local = df.intermediate_size / tp;
+    const int local_q = df.num_attention_heads / tp;
+    const int local_kv = df.num_key_value_heads / tp;
+    const int B = df.block_size;
+    const int S = df.num_spec_tokens();
+    const int K = df.selector_top_k;
+    const int R = df.selector_rank;
+    const int n_feat = df.num_target_features();
+    const int full_fc_cols = n_feat * cfg.hidden_size;
+    fc_cols = full_fc_cols / tp;
+    max_aux_rows = std::max(max_tok, B);
+
+    ROQ_HIP_CHECK(hipMalloc(&d_df_tokens,     static_cast<size_t>(B) * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_pos,        sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_aux_cat,       static_cast<size_t>(max_aux_rows) * fc_cols * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_ctx_h,         static_cast<size_t>(kMaxCtxChunk) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_ctx_norm,      static_cast<size_t>(kMaxCtxChunk) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_ctx_kv,        static_cast<size_t>(kMaxCtxChunk) * df.num_hidden_layers * 2 * local_kv * 128 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_res,        static_cast<size_t>(B) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_norm,       static_cast<size_t>(B) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_conv_in,    static_cast<size_t>(B) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_conv_coeff, static_cast<size_t>(B) * 4 * df.conv_num_groups() * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_qkv,        static_cast<size_t>(B) * (local_q + 2 * local_kv) * 128 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_attn_out,   static_cast<size_t>(B) * local_q * 128 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_sub,        static_cast<size_t>(B) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_sub_conv,   static_cast<size_t>(B) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_mlp_gu,     static_cast<size_t>(B) * 2 * I_local * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_mlp_act,    static_cast<size_t>(B) * I_local * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_blk_v, static_cast<size_t>(S) * 32 * K * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_blk_i, static_cast<size_t>(S) * 32 * K * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_v,     static_cast<size_t>(S) * K * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_i,     static_cast<size_t>(S) * K * sizeof(int32_t)));
+    if (is_rank0) {
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_h_proj,     static_cast<size_t>(S) * R * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_cand_ids,   static_cast<size_t>(S) * K * sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_unary,      static_cast<size_t>(S) * K * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_draft_toks, static_cast<size_t>(S) * sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_scores,     static_cast<size_t>(S) * K * sizeof(float)));
+    }
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_max,  static_cast<size_t>(B) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_sum,  static_cast<size_t>(B) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_vals, static_cast<size_t>(B) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_idx,  static_cast<size_t>(B) * 64 * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_max,  static_cast<size_t>(B) * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_sum,  static_cast<size_t>(B) * sizeof(float)));
+    allocated = true;
+}
+
+void MgDFlashScratchGPU::free_all(int dev) {
+    if (!allocated) return;
+    free_ptr_on(dev, d_df_tokens);     free_ptr_on(dev, d_df_pos);
+    free_ptr_on(dev, d_aux_cat);       free_ptr_on(dev, d_ctx_h);
+    free_ptr_on(dev, d_ctx_norm);      free_ptr_on(dev, d_ctx_kv);
+    free_ptr_on(dev, d_df_res);        free_ptr_on(dev, d_df_norm);
+    free_ptr_on(dev, d_df_conv_in);    free_ptr_on(dev, d_df_conv_coeff);
+    free_ptr_on(dev, d_df_qkv);        free_ptr_on(dev, d_df_attn_out);
+    free_ptr_on(dev, d_df_sub);        free_ptr_on(dev, d_df_sub_conv);
+    free_ptr_on(dev, d_df_mlp_gu);     free_ptr_on(dev, d_df_mlp_act);
+    free_ptr_on(dev, d_df_topk_blk_v); free_ptr_on(dev, d_df_topk_blk_i);
+    free_ptr_on(dev, d_df_topk_v);     free_ptr_on(dev, d_df_topk_i);
+    free_ptr_on(dev, d_sel_h_proj);    free_ptr_on(dev, d_sel_cand_ids);
+    free_ptr_on(dev, d_sel_unary);     free_ptr_on(dev, d_sel_draft_toks);
+    free_ptr_on(dev, d_sel_scores);
+    free_ptr_on(dev, d_v16_blk_max);   free_ptr_on(dev, d_v16_blk_sum);
+    free_ptr_on(dev, d_v16_out_vals);  free_ptr_on(dev, d_v16_out_idx);
+    free_ptr_on(dev, d_v16_out_max);   free_ptr_on(dev, d_v16_out_sum);
+    allocated = false;
+}
+
 void MgRankState::free_all() {
     auto free_dm = [&](DeviceMatrix& m) {
         if (m.d_ptr) { (void)hipSetDevice(device_id); (void)hipFree(m.d_ptr); m.d_ptr = nullptr; }
     };
+    df_scratch.free_all(device_id);
+    dflash.free_all(device_id);
     scratch.free_all(device_id);
     for (auto& l : layers) {
         free_ptr_on(device_id, l.d_in_norm);
@@ -305,16 +411,43 @@ void MuseGlimmerSequenceState::allocate(const MuseGlimmerConfig& cfg, int tp, in
             ranks[r].kv[l].allocate(init_c, max_c, local_kv, loc, kv_codec, r);
         }
     }
+    if (cfg.dflash.enabled) {
+        ensure_dflash_kv(cfg.dflash);
+    }
+}
+
+void MuseGlimmerSequenceState::ensure_dflash_kv(const MuseGlimmerDFlashConfig& df) {
+    if (has_dflash_kv || !df.enabled) return;
+    df_num_layers = df.num_hidden_layers;
+    df_ring_cap   = 4096;
+    df_local_kv   = df.num_key_value_heads / tp_size;
+    const size_t bytes = static_cast<size_t>(df_num_layers) * df_ring_cap * df_local_kv * 128 * sizeof(uint16_t);
+    for (int r = 0; r < tp_size; ++r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        ROQ_HIP_CHECK(hipMalloc(&ranks[r].d_df_k_ring, bytes));
+        ROQ_HIP_CHECK(hipMalloc(&ranks[r].d_df_v_ring, bytes));
+        ROQ_HIP_CHECK(hipMemset(ranks[r].d_df_k_ring, 0, bytes));
+        ROQ_HIP_CHECK(hipMemset(ranks[r].d_df_v_ring, 0, bytes));
+    }
+    has_dflash_kv = true;
+    dflash_synced_pos = 0;
 }
 
 void MuseGlimmerSequenceState::reset_state() {
     cur_pos = 0;
+    dflash_synced_pos = 0;
     for (int r = 0; r < tp_size; ++r) {
         for (auto& kv : ranks[r].kv) kv.clear(r);
+        if (has_dflash_kv && ranks[r].d_df_k_ring) {
+            const size_t bytes = static_cast<size_t>(df_num_layers) * df_ring_cap * df_local_kv * 128 * sizeof(uint16_t);
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            ROQ_HIP_CHECK(hipMemset(ranks[r].d_df_k_ring, 0, bytes));
+            ROQ_HIP_CHECK(hipMemset(ranks[r].d_df_v_ring, 0, bytes));
+        }
     }
 }
 
-int MuseGlimmerSequenceState::best_reusable_prefix(int lcp, bool /*want_mtp*/) const {
+int MuseGlimmerSequenceState::best_reusable_prefix(int lcp, bool want_mtp) const {
     if (lcp <= 0 || cur_pos <= 0) return 0;
     int cand = std::min(lcp, cur_pos);
     int local_ring = 0;
@@ -324,6 +457,11 @@ int MuseGlimmerSequenceState::best_reusable_prefix(int lcp, bool /*want_mtp*/) c
     if (local_ring > 0) {
         int oldest_needed = std::max(0, cand - sliding_window);
         if (cur_pos > oldest_needed + local_ring) return 0;
+    }
+    if (want_mtp) {
+        if (!has_dflash_kv || dflash_synced_pos < cand) return 0;
+        int oldest_needed = std::max(0, cand - sliding_window);
+        if (cur_pos > oldest_needed + df_ring_cap) return 0;
     }
     return cand;
 }
@@ -338,6 +476,14 @@ bool MuseGlimmerSequenceState::truncate_to(int new_pos) {
     if (local_ring > 0) {
         int oldest_needed = std::max(0, new_pos - sliding_window);
         if (cur_pos > oldest_needed + local_ring) return false;
+    }
+    if (has_dflash_kv) {
+        int oldest_needed = std::max(0, new_pos - sliding_window);
+        if (dflash_synced_pos >= new_pos && cur_pos <= oldest_needed + df_ring_cap) {
+            dflash_synced_pos = new_pos;
+        } else {
+            dflash_synced_pos = 0;
+        }
     }
     cur_pos = new_pos;
     return true;
@@ -365,7 +511,11 @@ void MuseGlimmerSequenceState::free_all() {
     for (int r = 0; r < tp_size; ++r) {
         for (auto& kv : ranks[r].kv) kv.free_all(r);
         ranks[r].kv.clear();
+        free_ptr_on(r, ranks[r].d_df_k_ring);
+        free_ptr_on(r, ranks[r].d_df_v_ring);
     }
+    has_dflash_kv = false;
+    dflash_synced_pos = 0;
 }
 
 void MuseGlimmerSequenceState::debug_populate_to_pos(int pos) {
@@ -383,6 +533,7 @@ void MuseGlimmerEngine::load_bf16_reference(const std::string& model_dir, int tp
     max_ctx_ = max_ctx;
     max_prefill_chunk_ = max_prefill_chunk;
     kv_codec_ = KVCodec::BF16;
+    bf16_ref_mode_ = true;
 
     cfg_ = MuseGlimmerConfig::from_file((fs::path(model_dir) / "config.json").string());
     SafeTensorsDir st(model_dir);
@@ -465,6 +616,7 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
     max_ctx_ = max_ctx;
     max_prefill_chunk_ = max_prefill_chunk;
     kv_codec_ = (kv_codec == KVCodec::BF16) ? KVCodec::BF16 : KVCodec::FP8;
+    bf16_ref_mode_ = false;
 
     RoqReader rd(roq_path);
     cfg_ = MuseGlimmerConfig::from_json_string(rd.metadata_json());
@@ -591,7 +743,316 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
         runner_.start();
     }
     vision_.load_from_roq(rd, 0);
+    load_dflash_from_roq(rd);
     loaded_ = true;
+}
+
+bool MuseGlimmerEngine::load_dflash_from_roq(const RoqReader& rd) {
+    if (has_dflash_) return true;
+    if (!cfg_.dflash.enabled || !rd.find_tensor("dflash.fc.weight")) return false;
+    const auto& dfc = cfg_.dflash;
+    const int H = dfc.hidden_size;
+    const int I_local = dfc.intermediate_size / tp_size_;
+    const int local_q = dfc.num_attention_heads / tp_size_;
+    const int local_kv = dfc.num_key_value_heads / tp_size_;
+    const int L = dfc.num_hidden_layers;
+    const int full_fc_cols = dfc.num_target_features() * cfg_.hidden_size;
+    const int fc_cols = full_fc_cols / tp_size_;
+
+    size_t df_vram[2] = {0, 0};
+    auto load_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& df = rs.dflash;
+        const size_t before = rs.vram_bytes;
+        df.fc_col_start = r * fc_cols;
+        df.fc_col_count = fc_cols;
+        df.fc = load_roq_mat_mg(rd, "dflash.fc.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+        df.d_hidden_norm = load_roq_vec_mg(rd, "dflash.hidden_norm.weight", H, r, rs.vram_bytes);
+        df.d_final_norm  = load_roq_vec_mg(rd, "dflash.norm.weight", H, r, rs.vram_bytes);
+
+        std::vector<std::tuple<std::string, int, int>> ctx_parts;
+        std::vector<float> k_norms_all(static_cast<size_t>(L) * 128, 1.0f);
+        df.layers.resize(L);
+        for (int l = 0; l < L; ++l) {
+            auto& dl = df.layers[l];
+            std::string lp = "dflash.layers." + std::to_string(l);
+            dl.d_in_norm        = load_roq_vec_mg(rd, lp + ".input_layernorm.weight", H, r, rs.vram_bytes);
+            dl.d_post_attn_norm = load_roq_vec_mg(rd, lp + ".post_attention_layernorm.weight", H, r, rs.vram_bytes);
+            dl.d_q_norm         = load_roq_vec_mg(rd, lp + ".self_attn.q_norm.weight", 128, r, rs.vram_bytes);
+            dl.d_k_norm         = load_roq_vec_mg(rd, lp + ".self_attn.k_norm.weight", 128, r, rs.vram_bytes);
+            ROQ_HIP_CHECK(hipMemcpy(k_norms_all.data() + static_cast<size_t>(l) * 128, dl.d_k_norm, 128 * sizeof(float), hipMemcpyDeviceToHost));
+            dl.d_attn_conv_base = load_roq_vec_mg(rd, lp + ".attention_conv.base_kernel", 4 * H, r, rs.vram_bytes);
+            dl.attn_conv_proj   = load_roq_mat_mg(rd, lp + ".attention_conv.kernel_projection.weight", r, tp_size_, 0, r, rs.vram_bytes, false);
+            dl.d_mlp_conv_base  = load_roq_vec_mg(rd, lp + ".mlp_conv.base_kernel", 4 * H, r, rs.vram_bytes);
+            dl.mlp_conv_proj    = load_roq_mat_mg(rd, lp + ".mlp_conv.kernel_projection.weight", r, tp_size_, 0, r, rs.vram_bytes, false);
+
+            int q0 = r * local_q * 128, qn = local_q * 128;
+            int kv0 = r * local_kv * 128, kvn = local_kv * 128;
+            dl.qkv = load_roq_fused_mg(rd, {
+                {lp + ".self_attn.q_proj.weight", q0, qn},
+                {lp + ".self_attn.k_proj.weight", kv0, kvn},
+                {lp + ".self_attn.v_proj.weight", kv0, kvn},
+            }, H, r, rs.vram_bytes);
+            ctx_parts.push_back({lp + ".self_attn.k_proj.weight", kv0, kvn});
+            ctx_parts.push_back({lp + ".self_attn.v_proj.weight", kv0, kvn});
+            dl.wo = load_roq_mat_mg(rd, lp + ".self_attn.o_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+            int i0 = r * I_local;
+            dl.mlp_gate_up = load_roq_fused_mg(rd, {
+                {lp + ".mlp.gate_proj.weight", i0, I_local},
+                {lp + ".mlp.up_proj.weight",   i0, I_local},
+            }, H, r, rs.vram_bytes);
+            dl.mlp_down = load_roq_mat_mg(rd, lp + ".mlp.down_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+        }
+        df.all_ctx_kv = load_roq_fused_mg(rd, ctx_parts, H, r, rs.vram_bytes);
+        df.d_k_norms_packed = upload_fp32_mg(k_norms_all.data(), k_norms_all.size(), r, rs.vram_bytes);
+
+        if (r == 0) {
+            df.sel_hidden_proj = load_roq_mat_mg(rd, "dflash.candidate_selector.hidden_projection.weight", 0, 1, 0, r, rs.vram_bytes, false);
+            const auto* te_p = rd.find_tensor("dflash.candidate_selector.predecessor_codebook");
+            const auto* te_s = rd.find_tensor("dflash.candidate_selector.successor_codebook");
+            if (!te_p || !te_s) throw std::runtime_error("MuseGlimmer .roq missing DFlash-2 selector codebooks");
+            ROQ_HIP_CHECK(hipMalloc(&df.d_pred_cb, te_p->data_bytes));
+            ROQ_HIP_CHECK(hipMemcpy(df.d_pred_cb, rd.tensor_ptr(*te_p), te_p->data_bytes, hipMemcpyHostToDevice));
+            rs.vram_bytes += te_p->data_bytes;
+            ROQ_HIP_CHECK(hipMalloc(&df.d_succ_cb, te_s->data_bytes));
+            ROQ_HIP_CHECK(hipMemcpy(df.d_succ_cb, rd.tensor_ptr(*te_s), te_s->data_bytes, hipMemcpyHostToDevice));
+            rs.vram_bytes += te_s->data_bytes;
+        }
+        rs.df_scratch.allocate(cfg_, dfc, tp_size_, max_prefill_chunk_, r, r == 0);
+        df.loaded = true;
+        df_vram[r] = rs.vram_bytes - before;
+    };
+    if (tp_size_ == 2) runner_.run_both(load_rank);
+    else load_rank(0);
+
+    has_dflash_ = true;
+    printf("[MuseGlimmer-DFlash2] Loaded %dL DFlash-2 Block-%d drafter from .roq (k=%d, %s, VRAM=+%.2f GB)\n",
+           L, dfc.block_size, dfc.num_spec_tokens(),
+           codec_name(ranks_[0].dflash.fc.codec),
+           static_cast<double>(df_vram[0] + df_vram[1]) / 1e9);
+    fflush(stdout);
+    return true;
+}
+
+bool MuseGlimmerEngine::load_dflash_from_safetensors(const std::string& dir, bool quantize_ft) {
+    if (has_dflash_) return true;
+    fs::path cfg_p = fs::path(dir) / "config.json";
+    if (!fs::exists(cfg_p)) return false;
+    MuseGlimmerDFlashConfig dfc = MuseGlimmerDFlashConfig::from_file(cfg_p.string());
+    SafeTensorsDir st(dir);
+    if (!st.has_tensor("fc.weight") || !st.has_tensor("candidate_selector.predecessor_codebook")) {
+        return false;
+    }
+
+    Codec df_codec = Codec::BF16;
+    if (quantize_ft) {
+        // Default to ROQ-PLAIN8 for on-the-fly SafeTensors attach: ~4s load, +3.3 GB VRAM, exact BF16 acceptance!
+        df_codec = Codec::ROQ_PLAIN8;
+        if (const char* env = std::getenv("ROQ_DFLASH_BF16"); env && env[0] == '1') {
+            df_codec = Codec::BF16;
+        } else if (const char* cenv = std::getenv("ROQ_DFLASH_CODEC")) {
+            std::string cs(cenv);
+            if (cs == "bf16")        df_codec = Codec::BF16;
+            else if (cs == "plain8") df_codec = Codec::ROQ_PLAIN8;
+            else if (cs == "ft60")   df_codec = Codec::ROQ_FT60;
+            else if (cs == "ft50")   df_codec = Codec::ROQ_FT50;
+            else if (cs == "ft40")   df_codec = Codec::ROQ_FT40;
+            else if (cs == "ft35")   df_codec = Codec::ROQ_FT35;
+            else if (cs == "ft30")   df_codec = Codec::ROQ_FT30;
+        }
+    }
+
+    const int H = dfc.hidden_size;
+    const int I_local = dfc.intermediate_size / tp_size_;
+    const int local_q = dfc.num_attention_heads / tp_size_;
+    const int local_kv = dfc.num_key_value_heads / tp_size_;
+    const int L = dfc.num_hidden_layers;
+    const int full_fc_cols = dfc.num_target_features() * cfg_.hidden_size;
+    const int fc_cols = full_fc_cols / tp_size_;
+    const bool use_ft = is_ft_codec(df_codec);
+
+    auto build_mat_from_fp32 = [&](const std::vector<float>& fp, int rows, int cols,
+                                   uint32_t seed, int dev, size_t& vram) -> DeviceMatrix {
+        if (!use_ft) {
+            std::vector<uint16_t> bf(fp.size());
+            for (size_t i = 0; i < fp.size(); ++i) {
+                uint32_t b; std::memcpy(&b, &fp[i], 4);
+                bf[i] = static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
+            }
+            return upload_mat_mg(bf.data(), bf.size() * 2, Codec::BF16, 0, rows, cols, dev, vram, false);
+        }
+        uint32_t out_seed = ((rows & 127) == 0) ? ft_out_seed(seed) : 0u;
+        auto pay = quantize_matrix_ft_gpu(fp.data(), rows, cols, df_codec, seed, out_seed, dev);
+        return upload_mat_mg(pay.data(), pay.size(), df_codec, seed, rows, cols, dev, vram, false, out_seed);
+    };
+
+    auto slice_cols_fp32 = [&](const std::string& name, int rows, int full_cols, int c0, int c_cnt) {
+        const uint16_t* src = static_cast<const uint16_t*>(st.data_ptr(name));
+        std::vector<float> fp(static_cast<size_t>(rows) * c_cnt);
+        for (int row = 0; row < rows; ++row) {
+            const uint16_t* srow = src + static_cast<size_t>(row) * full_cols + c0;
+            float* drow = fp.data() + static_cast<size_t>(row) * c_cnt;
+            for (int c = 0; c < c_cnt; ++c) {
+                uint32_t u = static_cast<uint32_t>(srow[c]) << 16;
+                std::memcpy(&drow[c], &u, 4);
+            }
+        }
+        return fp;
+    };
+
+    auto fuse_rows_fp32 = [&](const std::vector<std::tuple<std::string, int, int>>& parts, int cols) {
+        int tot_r = 0;
+        for (const auto& p : parts) tot_r += std::get<2>(p);
+        std::vector<float> fp(static_cast<size_t>(tot_r) * cols);
+        size_t cur = 0;
+        for (const auto& p : parts) {
+            const uint16_t* src = static_cast<const uint16_t*>(st.data_ptr(std::get<0>(p)));
+            int r0 = std::get<1>(p), rn = std::get<2>(p);
+            const uint16_t* s = src + static_cast<size_t>(r0) * cols;
+            float* d = fp.data() + cur * cols;
+            const size_t cnt = static_cast<size_t>(rn) * cols;
+            for (size_t i = 0; i < cnt; ++i) {
+                uint32_t u = static_cast<uint32_t>(s[i]) << 16;
+                std::memcpy(&d[i], &u, 4);
+            }
+            cur += rn;
+        }
+        return fp;
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    size_t df_vram[2] = {0, 0};
+    auto load_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& df = rs.dflash;
+        const size_t before = rs.vram_bytes;
+        df.fc_col_start = r * fc_cols;
+        df.fc_col_count = fc_cols;
+
+        auto fc_fp = slice_cols_fp32("fc.weight", H, full_fc_cols, df.fc_col_start, fc_cols);
+        df.fc = build_mat_from_fp32(fc_fp, H, fc_cols, 0xDF000001u, r, rs.vram_bytes);
+
+        auto hn = st.read_as_fp32("hidden_norm.weight");
+        df.d_hidden_norm = upload_fp32_mg(hn.data(), H, r, rs.vram_bytes);
+        auto fn = st.read_as_fp32("norm.weight");
+        df.d_final_norm = upload_fp32_mg(fn.data(), H, r, rs.vram_bytes);
+
+        std::vector<std::tuple<std::string, int, int>> ctx_parts;
+        std::vector<float> k_norms_all(static_cast<size_t>(L) * 128, 1.0f);
+        df.layers.resize(L);
+        for (int l = 0; l < L; ++l) {
+            auto& dl = df.layers[l];
+            std::string lp = "layers." + std::to_string(l);
+            const uint32_t lseed = 0xDF010000u + static_cast<uint32_t>(l) * 16u;
+
+            auto in_n = st.read_as_fp32(lp + ".input_layernorm.weight");
+            auto pa_n = st.read_as_fp32(lp + ".post_attention_layernorm.weight");
+            auto qn_w = st.read_as_fp32(lp + ".self_attn.q_norm.weight");
+            auto kn_w = st.read_as_fp32(lp + ".self_attn.k_norm.weight");
+            dl.d_in_norm        = upload_fp32_mg(in_n.data(), H, r, rs.vram_bytes);
+            dl.d_post_attn_norm = upload_fp32_mg(pa_n.data(), H, r, rs.vram_bytes);
+            dl.d_q_norm         = upload_fp32_mg(qn_w.data(), 128, r, rs.vram_bytes);
+            dl.d_k_norm         = upload_fp32_mg(kn_w.data(), 128, r, rs.vram_bytes);
+            std::memcpy(k_norms_all.data() + static_cast<size_t>(l) * 128, kn_w.data(), 128 * sizeof(float));
+
+            auto ab = st.read_as_fp32(lp + ".attention_conv.base_kernel");
+            auto mb = st.read_as_fp32(lp + ".mlp_conv.base_kernel");
+            dl.d_attn_conv_base = upload_fp32_mg(ab.data(), 4 * H, r, rs.vram_bytes);
+            dl.d_mlp_conv_base  = upload_fp32_mg(mb.data(), 4 * H, r, rs.vram_bytes);
+            // CRITICAL: Dynamic conv kernel_projection MUST stay exact BF16!
+            const int conv_rows = 4 * dfc.conv_num_groups();
+            dl.attn_conv_proj = load_bf16_rows_mg(st, lp + ".attention_conv.kernel_projection.weight", 0, conv_rows, H, r, rs.vram_bytes);
+            dl.mlp_conv_proj  = load_bf16_rows_mg(st, lp + ".mlp_conv.kernel_projection.weight", 0, conv_rows, H, r, rs.vram_bytes);
+
+            int q0 = r * local_q * 128, qn = local_q * 128;
+            int kv0 = r * local_kv * 128, kvn = local_kv * 128;
+            auto qkv_fp = fuse_rows_fp32({
+                {lp + ".self_attn.q_proj.weight", q0, qn},
+                {lp + ".self_attn.k_proj.weight", kv0, kvn},
+                {lp + ".self_attn.v_proj.weight", kv0, kvn},
+            }, H);
+            dl.qkv = build_mat_from_fp32(qkv_fp, qn + 2 * kvn, H, lseed, r, rs.vram_bytes);
+            ctx_parts.push_back({lp + ".self_attn.k_proj.weight", kv0, kvn});
+            ctx_parts.push_back({lp + ".self_attn.v_proj.weight", kv0, kvn});
+
+            auto wo_fp = slice_cols_fp32(lp + ".self_attn.o_proj.weight", H, dfc.num_attention_heads * 128, q0, qn);
+            dl.wo = build_mat_from_fp32(wo_fp, H, qn, lseed + 1, r, rs.vram_bytes);
+
+            int i0 = r * I_local;
+            auto gu_fp = fuse_rows_fp32({
+                {lp + ".mlp.gate_proj.weight", i0, I_local},
+                {lp + ".mlp.up_proj.weight",   i0, I_local},
+            }, H);
+            dl.mlp_gate_up = build_mat_from_fp32(gu_fp, 2 * I_local, H, lseed + 2, r, rs.vram_bytes);
+
+            auto dn_fp = slice_cols_fp32(lp + ".mlp.down_proj.weight", H, dfc.intermediate_size, i0, I_local);
+            dl.mlp_down = build_mat_from_fp32(dn_fp, H, I_local, lseed + 3, r, rs.vram_bytes);
+        }
+        auto ctx_fp = fuse_rows_fp32(ctx_parts, H);
+        df.all_ctx_kv = build_mat_from_fp32(ctx_fp, L * 2 * local_kv * 128, H, 0xDF000100u, r, rs.vram_bytes);
+        df.d_k_norms_packed = upload_fp32_mg(k_norms_all.data(), k_norms_all.size(), r, rs.vram_bytes);
+
+        if (r == 0) {
+            df.sel_hidden_proj = load_bf16_rows_mg(st, "candidate_selector.hidden_projection.weight",
+                                                   0, dfc.selector_rank, H, r, rs.vram_bytes);
+            const auto& tp = st.info("candidate_selector.predecessor_codebook");
+            const auto& ts_info = st.info("candidate_selector.successor_codebook");
+            const size_t pbytes = tp.data_bytes;
+            const size_t sbytes = ts_info.data_bytes;
+            ROQ_HIP_CHECK(hipMalloc(&df.d_pred_cb, pbytes));
+            ROQ_HIP_CHECK(hipMemcpy(df.d_pred_cb, st.data_ptr("candidate_selector.predecessor_codebook"), pbytes, hipMemcpyHostToDevice));
+            rs.vram_bytes += pbytes;
+            ROQ_HIP_CHECK(hipMalloc(&df.d_succ_cb, sbytes));
+            ROQ_HIP_CHECK(hipMemcpy(df.d_succ_cb, st.data_ptr("candidate_selector.successor_codebook"), sbytes, hipMemcpyHostToDevice));
+            rs.vram_bytes += sbytes;
+        }
+        rs.df_scratch.allocate(cfg_, dfc, tp_size_, max_prefill_chunk_, r, r == 0);
+        df.loaded = true;
+        df_vram[r] = rs.vram_bytes - before;
+    };
+    if (tp_size_ == 2) runner_.run_both(load_rank);
+    else load_rank(0);
+
+    cfg_.dflash = dfc;
+    has_dflash_ = true;
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("[MuseGlimmer-DFlash2] Attached %dL %s DFlash-2 Block-%d drafter from %s (k=%d, VRAM=+%.2f GB, %.1fs)\n",
+           L, codec_name(df_codec), dfc.block_size, dir.c_str(), dfc.num_spec_tokens(),
+           static_cast<double>(df_vram[0] + df_vram[1]) / 1e9, sec);
+    fflush(stdout);
+    return true;
+}
+
+bool MuseGlimmerEngine::attach_mtp_from_dir(const std::string& model_dir) {
+    if (has_dflash_) return true;
+    if (!loaded_) return false;
+    std::vector<std::string> candidates;
+    if (const char* env = std::getenv("ROQ_DFLASH_DIR"); env && env[0] != '\0') {
+        candidates.emplace_back(env);
+    }
+    if (!model_dir.empty()) {
+        std::string clean = model_dir;
+        while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
+        candidates.push_back(clean);
+        candidates.push_back(clean + "-assistant");
+        candidates.push_back((fs::path(clean) / "assistant").string());
+    }
+    for (const auto& cand : candidates) {
+        std::error_code ec;
+        if (!fs::is_directory(cand, ec)) continue;
+        if (!fs::exists(fs::path(cand) / "config.json", ec)) continue;
+        try {
+            if (load_dflash_from_safetensors(cand, /*quantize_ft=*/!bf16_ref_mode_)) {
+                return true;
+            }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[MuseGlimmer-DFlash2] Skip candidate %s: %s\n", cand.c_str(), e.what());
+        } catch (...) {
+        }
+    }
+    return false;
 }
 
 bool MuseGlimmerEngine::attach_vision_from_dir(const std::string& model_dir) {
@@ -614,6 +1075,7 @@ void MuseGlimmerEngine::free_all() {
         comm_.destroy();
     }
     for (int r = 0; r < tp_size_; ++r) ranks_[r].free_all();
+    has_dflash_ = false;
     loaded_ = false;
 }
 
@@ -631,7 +1093,7 @@ ModelMetadata MuseGlimmerEngine::metadata() const {
     m.head_dim = cfg_.head_dim;
     m.eos_token_id = cfg_.eos_token_id;
     m.im_end_token_id = cfg_.eot_token_id;
-    m.has_mtp = false;
+    m.has_mtp = has_dflash_;
     m.has_vision = vision_.is_loaded();
     return m;
 }
@@ -814,11 +1276,579 @@ void MuseGlimmerEngine::destroy_decode_graphs() {
             (void)hipGraphExecDestroy(decode_sample_graph_exec_[r]);
             decode_sample_graph_exec_[r] = nullptr;
         }
+        if (dflash_draft_graph_exec_[r]) {
+            (void)hipSetDevice(r);
+            (void)hipGraphExecDestroy(dflash_draft_graph_exec_[r]);
+            dflash_draft_graph_exec_[r] = nullptr;
+        }
+        if (dflash_verify_graph_exec_[r]) {
+            (void)hipSetDevice(r);
+            (void)hipGraphExecDestroy(dflash_verify_graph_exec_[r]);
+            dflash_verify_graph_exec_[r] = nullptr;
+        }
+        if (dflash_verify_sample_graph_exec_[r]) {
+            (void)hipSetDevice(r);
+            (void)hipGraphExecDestroy(dflash_verify_sample_graph_exec_[r]);
+            dflash_verify_sample_graph_exec_[r] = nullptr;
+        }
     }
     decode_graph_state_id_ = 0;
     decode_graph_kv_cap_ = 0;
     decode_sample_graph_state_id_ = 0;
     decode_sample_graph_kv_cap_ = 0;
+    dflash_draft_graph_state_id_ = 0;
+    dflash_verify_graph_state_id_ = 0;
+    dflash_verify_graph_kv_cap_ = 0;
+    dflash_verify_sample_graph_state_id_ = 0;
+    dflash_verify_sample_graph_kv_cap_ = 0;
+}
+
+// ============================================================================
+// DFlash-2 Block-16 Speculative Drafting & Static-Graph Verification
+// ============================================================================
+void MuseGlimmerEngine::capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T) {
+    int feat_idx = -1;
+    const auto& tids = cfg_.dflash.target_layer_ids;
+    for (int i = 0; i < static_cast<int>(tids.size()); ++i) {
+        if (tids[i] == layer_idx) { feat_idx = i; break; }
+    }
+    if (feat_idx < 0) return;
+    const int H = cfg_.hidden_size;
+    const auto& df = ranks_[r].dflash;
+    const auto& df_sc = ranks_[r].df_scratch;
+    const int f0 = feat_idx * H;
+    const int f1 = f0 + H;
+    const int ov_lo = std::max(f0, df.fc_col_start);
+    const int ov_hi = std::min(f1, df.fc_col_start + df.fc_col_count);
+    if (ov_lo < ov_hi) {
+        launch_mg_copy_rows_strided(d_res + (ov_lo - f0), df_sc.d_aux_cat,
+                                    T, ov_hi - ov_lo, df.fc_col_count,
+                                    ov_lo - df.fc_col_start, ranks_[r].stream, H);
+    }
+}
+
+void MuseGlimmerEngine::commit_dflash_ctx_kv_rank(int r, MuseGlimmerSequenceState& st,
+                                                  int pos_start, int n_tok) {
+    if (n_tok <= 0 || !has_dflash_ || !st.has_dflash_kv) return;
+    auto& rs = ranks_[r];
+    const auto& df = rs.dflash;
+    auto& df_sc = rs.df_scratch;
+    hipStream_t stream = rs.stream;
+    const auto& dfc = cfg_.dflash;
+    const int H = dfc.hidden_size;
+    const int L = dfc.num_hidden_layers;
+    const int local_kv = dfc.num_key_value_heads / tp_size_;
+
+    const int t_skip = (n_tok > st.df_ring_cap) ? (n_tok - st.df_ring_cap) : 0;
+    for (int t0 = t_skip; t0 < n_tok; t0 += MgDFlashScratchGPU::kMaxCtxChunk) {
+        const int tc = std::min(MgDFlashScratchGPU::kMaxCtxChunk, n_tok - t0);
+        const float* aux_ptr = df_sc.d_aux_cat + static_cast<size_t>(t0) * df.fc_col_count;
+        run_linear(r, aux_ptr, df.fc, df_sc.d_ctx_h, tc, false);
+        if (tp_size_ == 2) {
+            if (tc <= 16) {
+                comm_.allreduce_sum_bf16_rmsnorm(r, df_sc.d_ctx_h, df.d_hidden_norm,
+                                                 df_sc.d_ctx_norm, tc, H, dfc.rms_norm_eps, stream);
+            } else {
+                comm_.allreduce_sum(r, df_sc.d_ctx_h, tc * H, stream);
+                launch_mg_std_rmsnorm(df_sc.d_ctx_h, df.d_hidden_norm, df_sc.d_ctx_norm,
+                                      tc, H, dfc.rms_norm_eps, stream);
+            }
+        } else {
+            launch_mg_std_rmsnorm(df_sc.d_ctx_h, df.d_hidden_norm, df_sc.d_ctx_norm,
+                                  tc, H, dfc.rms_norm_eps, stream);
+        }
+        run_linear(r, df_sc.d_ctx_norm, df.all_ctx_kv, df_sc.d_ctx_kv, tc, false);
+        launch_mg_dflash_ctx_kv_store(df_sc.d_ctx_kv, df.d_k_norms_packed,
+                                      st.ranks[r].d_df_k_ring, st.ranks[r].d_df_v_ring,
+                                      L, st.df_ring_cap, tc, pos_start + t0, nullptr,
+                                      local_kv, dfc.rms_norm_eps, dfc.rope_theta, stream);
+    }
+}
+
+void MuseGlimmerEngine::commit_dflash_ctx_kv(MuseGlimmerSequenceState& st,
+                                             int pos_start, int n_tok, bool sync) {
+    if (n_tok <= 0 || !has_dflash_ || !st.has_dflash_kv) return;
+    auto run_r = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        commit_dflash_ctx_kv_rank(r, st, pos_start, n_tok);
+        if (sync) ROQ_HIP_CHECK(hipStreamSynchronize(ranks_[r].stream));
+    };
+    if (tp_size_ == 2) runner_.run_both(run_r);
+    else run_r(0);
+    st.dflash_synced_pos = pos_start + n_tok;
+}
+
+void MuseGlimmerEngine::launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st) {
+    auto& rs = ranks_[r];
+    auto& sc = rs.scratch;
+    const auto& df = rs.dflash;
+    auto& df_sc = rs.df_scratch;
+    hipStream_t stream = rs.stream;
+    const auto& dfc = cfg_.dflash;
+
+    const int B = dfc.block_size;        // 16
+    const int S = dfc.num_spec_tokens(); // 15
+    const int H = dfc.hidden_size;
+    const int I_local = dfc.intermediate_size / tp_size_;
+    const int local_q = dfc.num_attention_heads / tp_size_;
+    const int local_kv = dfc.num_key_value_heads / tp_size_;
+    const int L = dfc.num_hidden_layers;
+    const size_t ring_layer_elems = static_cast<size_t>(st.df_ring_cap) * local_kv * 128;
+
+    static const bool norm_embed = []() {
+        const char* env = std::getenv("ROQ_DFLASH_NORM_EMBED");
+        return (env && env[0] == '1');
+    }();
+    static const bool force_softcap = []() {
+        const char* env = std::getenv("ROQ_DFLASH_SOFTCAP");
+        return (env && env[0] == '1');
+    }();
+
+    if (norm_embed) {
+        launch_mg_embed_norm(df_sc.d_df_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, cfg_.vocab_size,
+                             df_sc.d_df_res, B, H, cfg_.rms_norm_eps, stream, rs.tok_emb.hadamard_seed);
+    } else {
+        launch_mg_embed_raw(df_sc.d_df_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, cfg_.vocab_size,
+                            df_sc.d_df_res, B, H, dfc.input_embedding_scale, stream, rs.tok_emb.hadamard_seed);
+    }
+    launch_mg_std_rmsnorm(df_sc.d_df_res, df.layers[0].d_in_norm, df_sc.d_df_norm, B, H, dfc.rms_norm_eps, stream);
+
+    for (int l = 0; l < L; ++l) {
+        const auto& dl = df.layers[l];
+        // Attention block with grouped dynamic conv wrapper
+        run_linear(r, df_sc.d_df_norm, dl.attn_conv_proj, df_sc.d_df_conv_coeff, B, false);
+        launch_mg_dflash_grouped_conv(df_sc.d_df_norm, df_sc.d_df_conv_coeff, dl.d_attn_conv_base,
+                                      df_sc.d_df_conv_in, 0, B, H, dfc.conv_group_size, B, stream);
+        run_linear(r, df_sc.d_df_conv_in, dl.qkv, df_sc.d_df_qkv, B, false);
+        launch_mg_dflash_qkv_norm_rope(df_sc.d_df_qkv, dl.d_q_norm, dl.d_k_norm,
+                                       B, 0, df_sc.d_df_pos, local_q, local_kv,
+                                       dfc.rms_norm_eps, dfc.rope_theta, stream);
+        launch_mg_dflash_attn_wmma(df_sc.d_df_qkv,
+                                   st.ranks[r].d_df_k_ring + static_cast<size_t>(l) * ring_layer_elems,
+                                   st.ranks[r].d_df_v_ring + static_cast<size_t>(l) * ring_layer_elems,
+                                   df_sc.d_df_attn_out, st.df_ring_cap, dfc.sliding_window,
+                                   B, 0, df_sc.d_df_pos, local_q, local_kv, stream);
+        run_linear(r, df_sc.d_df_attn_out, dl.wo, df_sc.d_df_sub, B, false);
+        if (tp_size_ == 2) comm_.allreduce_sum(r, df_sc.d_df_sub, B * H, stream);
+        launch_mg_dflash_grouped_conv(df_sc.d_df_sub, df_sc.d_df_conv_coeff, dl.d_attn_conv_base,
+                                      df_sc.d_df_sub_conv, 1, B, H, dfc.conv_group_size, B, stream);
+        launch_mg_dflash_res_add_std_rmsnorm(df_sc.d_df_res, df_sc.d_df_sub_conv,
+                                             dl.d_post_attn_norm, df_sc.d_df_norm, B, H, dfc.rms_norm_eps, stream);
+
+        // MLP block with grouped dynamic conv wrapper
+        run_linear(r, df_sc.d_df_norm, dl.mlp_conv_proj, df_sc.d_df_conv_coeff, B, false);
+        launch_mg_dflash_grouped_conv(df_sc.d_df_norm, df_sc.d_df_conv_coeff, dl.d_mlp_conv_base,
+                                      df_sc.d_df_conv_in, 0, B, H, dfc.conv_group_size, B, stream);
+        run_linear(r, df_sc.d_df_conv_in, dl.mlp_gate_up, df_sc.d_df_mlp_gu, B, false);
+        launch_mg_swiglu(df_sc.d_df_mlp_gu, df_sc.d_df_mlp_act, B, I_local, stream);
+        run_linear(r, df_sc.d_df_mlp_act, dl.mlp_down, df_sc.d_df_sub, B, false);
+        if (tp_size_ == 2) comm_.allreduce_sum(r, df_sc.d_df_sub, B * H, stream);
+        launch_mg_dflash_grouped_conv(df_sc.d_df_sub, df_sc.d_df_conv_coeff, dl.d_mlp_conv_base,
+                                      df_sc.d_df_sub_conv, 1, B, H, dfc.conv_group_size, B, stream);
+        const float* next_w = (l + 1 < L) ? df.layers[l + 1].d_in_norm : df.d_final_norm;
+        launch_mg_dflash_res_add_std_rmsnorm(df_sc.d_df_res, df_sc.d_df_sub_conv,
+                                             next_w, df_sc.d_df_norm, B, H, dfc.rms_norm_eps, stream);
+    }
+
+    // Mask slots 1..S -> shared target lm_head + exact Top-16 + Rank-0 selector hidden_projection
+    const float* H_mask = df_sc.d_df_norm + static_cast<size_t>(H);
+    run_linear(r, H_mask, rs.lm_head, sc.d_logits, S, false);
+    if (dfc.final_logit_softcapping > 0.0f) {
+        launch_mg_logit_softcap(sc.d_logits, S, rs.vocab_count, dfc.output_multiplier, dfc.final_logit_softcapping, stream);
+    } else if (force_softcap) {
+        launch_mg_logit_softcap(sc.d_logits, S, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
+    }
+    launch_mg_logits_topk16(sc.d_logits, S, rs.vocab_count,
+                            df_sc.d_df_topk_blk_v, df_sc.d_df_topk_blk_i,
+                            df_sc.d_df_topk_v, df_sc.d_df_topk_i, stream);
+    if (r == 0) {
+        run_linear(0, H_mask, df.sel_hidden_proj, df_sc.d_sel_h_proj, S, false);
+    }
+}
+
+void MuseGlimmerEngine::launch_dflash_verify_rank(int r, MuseGlimmerSequenceState& st, bool topk_mode) {
+    auto& rs = ranks_[r];
+    auto& sc = rs.scratch;
+    auto& df_sc = rs.df_scratch;
+    hipStream_t stream = rs.stream;
+    const int B = cfg_.dflash.block_size; // 16
+    const int H = cfg_.hidden_size;
+    const int local_q = cfg_.num_attention_heads / tp_size_;
+    const int local_kv = cfg_.num_key_value_heads / tp_size_;
+    const int I_local = cfg_.intermediate_size / tp_size_;
+
+    launch_mg_embed_norm(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, cfg_.vocab_size,
+                         sc.d_res, B, H, cfg_.rms_norm_eps, stream, rs.tok_emb.hadamard_seed);
+    launch_mg_centered_rmsnorm(sc.d_res, rs.layers[0].d_in_norm, sc.d_norm, B, H, cfg_.rms_norm_eps, stream);
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        const auto& ly = rs.layers[l];
+        auto& kv = st.ranks[r].kv[l];
+
+        run_qkvg(r, sc.d_norm, ly, sc.d_qkvg, B);
+        launch_mg_qkv_prep_and_kv_write(sc.d_qkvg, kv, B, 0, sc.d_pos,
+                                        local_q, local_kv, cfg_.rms_norm_eps, cfg_.qk_scale_factor, ly.rope_theta, stream);
+        launch_mg_gqa_attn_gate(sc.d_qkvg, kv, sc.d_attn_out, sc.d_attn_split,
+                                B, 0, sc.d_pos, local_q, local_kv,
+                                ly.is_local ? cfg_.sliding_window : 0, stream);
+        run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, B, false);
+        if (tp_size_ == 2) {
+            comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                    ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                    ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                    sc.d_norm, H, stream, B);
+        } else {
+            launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                           ly.d_post_attn_n, cfg_.post_norm_eps,
+                                           ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                           sc.d_norm, B, H, stream);
+        }
+
+        run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, B);
+        launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, B, I_local, stream);
+        run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, B, false);
+        const bool has_next = (l + 1 < cfg_.num_hidden_layers);
+        if (tp_size_ == 2) {
+            comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                    ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                    has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                    has_next ? sc.d_norm : nullptr, H, stream, B);
+        } else {
+            launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                           ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                           has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                           has_next ? sc.d_norm : nullptr, B, H, stream);
+        }
+        // Capture target aux hidden states after layers {1, 13, 25, 37, 49}
+        capture_aux_hidden_rank(r, l, sc.d_res, B);
+    }
+
+    launch_mg_std_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, B, H, cfg_.rms_norm_eps, stream);
+    // Single WMMA pass over lm_head for all B=16 verify rows (reads lm_head 1x instead of 4x!)
+    run_linear(r, sc.d_norm, rs.lm_head, sc.d_logits, B, false);
+    if (topk_mode) {
+        launch_mg_logit_softcap(sc.d_logits, B, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
+        launch_roq_logits_topk_sumexp(sc.d_logits, B, rs.vocab_count, 1.0f, sc.topk_sc.d_inv_temp,
+                                      sc.d_lm_blk_vals, sc.d_lm_blk_idx,
+                                      df_sc.d_v16_blk_max, df_sc.d_v16_blk_sum,
+                                      df_sc.d_v16_out_vals, df_sc.d_v16_out_idx,
+                                      df_sc.d_v16_out_max, df_sc.d_v16_out_sum, stream);
+    } else {
+        // Monotonic softcap preserves argmax bit-exactly -> skip softcap on greedy verify!
+        launch_mg_argmax(sc.d_logits, B, rs.vocab_count, sc.d_argmax_val, sc.d_argmax_idx, stream);
+    }
+}
+
+void MuseGlimmerEngine::capture_dflash_draft_graphs(MuseGlimmerSequenceState& st) {
+    for (int r = 0; r < 2; ++r) {
+        if (dflash_draft_graph_exec_[r]) {
+            (void)hipSetDevice(r);
+            (void)hipGraphExecDestroy(dflash_draft_graph_exec_[r]);
+            dflash_draft_graph_exec_[r] = nullptr;
+        }
+    }
+    auto cap_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        hipStream_t s = ranks_[r].stream;
+        ROQ_HIP_CHECK(hipStreamSynchronize(s));
+        ROQ_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
+        launch_dflash_draft_rank(r, st);
+        hipGraph_t g = nullptr;
+        ROQ_HIP_CHECK(hipStreamEndCapture(s, &g));
+        ROQ_HIP_CHECK(hipGraphInstantiate(&dflash_draft_graph_exec_[r], g, nullptr, nullptr, 0));
+        ROQ_HIP_CHECK(hipGraphDestroy(g));
+    };
+    if (tp_size_ == 2) runner_.run_both(cap_rank);
+    else cap_rank(0);
+    dflash_draft_graph_state_id_ = st.state_id;
+}
+
+void MuseGlimmerEngine::capture_dflash_verify_graphs(MuseGlimmerSequenceState& st, bool topk_mode) {
+    hipGraphExec_t* dst = topk_mode ? dflash_verify_sample_graph_exec_ : dflash_verify_graph_exec_;
+    for (int r = 0; r < 2; ++r) {
+        if (dst[r]) {
+            (void)hipSetDevice(r);
+            (void)hipGraphExecDestroy(dst[r]);
+            dst[r] = nullptr;
+        }
+    }
+    auto cap_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        hipStream_t s = ranks_[r].stream;
+        ROQ_HIP_CHECK(hipStreamSynchronize(s));
+        ROQ_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
+        launch_dflash_verify_rank(r, st, topk_mode);
+        hipGraph_t g = nullptr;
+        ROQ_HIP_CHECK(hipStreamEndCapture(s, &g));
+        ROQ_HIP_CHECK(hipGraphInstantiate(&dst[r], g, nullptr, nullptr, 0));
+        ROQ_HIP_CHECK(hipGraphDestroy(g));
+    };
+    if (tp_size_ == 2) runner_.run_both(cap_rank);
+    else cap_rank(0);
+    if (topk_mode) {
+        dflash_verify_sample_graph_state_id_ = st.state_id;
+        dflash_verify_sample_graph_kv_cap_ = st.kv_capacity;
+    } else {
+        dflash_verify_graph_state_id_ = st.state_id;
+        dflash_verify_graph_kv_cap_ = st.kv_capacity;
+    }
+}
+
+void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSequenceState& st,
+                                              float temperature, uint64_t rng_seed,
+                                              int32_t out_drafts[15],
+                                              int32_t out_cand_ids[15][16],
+                                              float out_realized_scores[15][16]) {
+    static const bool use_graph = []() {
+        const char* env = std::getenv("ROQ_GRAPH");
+        return !(env && env[0] == '0');
+    }();
+    const auto& dfc = cfg_.dflash;
+    const int B = dfc.block_size;        // 16
+    const int S = dfc.num_spec_tokens(); // 15
+    const int K = dfc.selector_top_k;    // 16
+    const int ctx_len = st.cur_pos;
+
+    int32_t h_query[16];
+    h_query[0] = anchor_tok;
+    for (int i = 1; i < B; ++i) h_query[i] = dfc.mask_token_id;
+
+    if (use_graph && (dflash_draft_graph_exec_[0] == nullptr || dflash_draft_graph_state_id_ != st.state_id)) {
+        capture_dflash_draft_graphs(st);
+    }
+
+    if (tp_size_ == 1) {
+        ROQ_HIP_CHECK(hipSetDevice(0));
+        auto& rs = ranks_[0];
+        auto& df = rs.dflash;
+        auto& df_sc = rs.df_scratch;
+        hipStream_t s = rs.stream;
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_tokens, h_query, B * sizeof(int32_t), hipMemcpyHostToDevice, s));
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_pos, &ctx_len, sizeof(int32_t), hipMemcpyHostToDevice, s));
+        if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[0], s));
+        else launch_dflash_draft_rank(0, st);
+
+        const bool want_scores = (temperature > 1e-5f);
+        launch_mg_dflash2_selector_walk(df_sc.d_df_topk_i, df_sc.d_df_topk_v, df_sc.d_sel_h_proj,
+                                        df.d_pred_cb, df.d_succ_cb, anchor_tok, nullptr,
+                                        S, K, dfc.selector_rank, cfg_.vocab_size,
+                                        temperature, rng_seed, df_sc.d_sel_draft_toks,
+                                        want_scores ? df_sc.d_sel_scores : nullptr, s);
+        ROQ_HIP_CHECK(hipMemcpyAsync(out_drafts, df_sc.d_sel_draft_toks, S * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+        if (want_scores) {
+            ROQ_HIP_CHECK(hipMemcpyAsync(out_cand_ids, df_sc.d_df_topk_i, static_cast<size_t>(S) * K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+            ROQ_HIP_CHECK(hipMemcpyAsync(out_realized_scores, df_sc.d_sel_scores, static_cast<size_t>(S) * K * sizeof(float), hipMemcpyDeviceToHost, s));
+        }
+        ROQ_HIP_CHECK(hipStreamSynchronize(s));
+        return;
+    }
+
+    // TP=2: run both GPUs in parallel -> merge Top-16 per step on host (~1 us) -> GPU 0 15-step selector walk (~15 us)
+    float   h_v[2][15][16]{};
+    int32_t h_i[2][15][16]{};
+    auto step_r = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& df_sc = rs.df_scratch;
+        hipStream_t s = rs.stream;
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_tokens, h_query, B * sizeof(int32_t), hipMemcpyHostToDevice, s));
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_pos, &ctx_len, sizeof(int32_t), hipMemcpyHostToDevice, s));
+        if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[r], s));
+        else launch_dflash_draft_rank(r, st);
+        ROQ_HIP_CHECK(hipMemcpyAsync(h_v[r], df_sc.d_df_topk_v, static_cast<size_t>(S) * K * sizeof(float), hipMemcpyDeviceToHost, s));
+        ROQ_HIP_CHECK(hipMemcpyAsync(h_i[r], df_sc.d_df_topk_i, static_cast<size_t>(S) * K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+        ROQ_HIP_CHECK(hipStreamSynchronize(s));
+    };
+    runner_.run_both(step_r);
+
+    float   merged_v[15][16]{};
+    int32_t merged_i[15][16]{};
+    const int vs0 = ranks_[0].vocab_start;
+    const int vs1 = ranks_[1].vocab_start;
+    for (int step = 0; step < S; ++step) {
+        int a = 0, b = 0;
+        for (int k = 0; k < K; ++k) {
+            if (b >= K || (a < K && h_v[0][step][a] >= h_v[1][step][b])) {
+                merged_v[step][k] = h_v[0][step][a];
+                merged_i[step][k] = vs0 + h_i[0][step][a];
+                ++a;
+            } else {
+                merged_v[step][k] = h_v[1][step][b];
+                merged_i[step][k] = vs1 + h_i[1][step][b];
+                ++b;
+            }
+        }
+    }
+
+    const bool want_scores = (temperature > 1e-5f);
+    if (want_scores) {
+        std::memcpy(out_cand_ids, merged_i, static_cast<size_t>(S) * K * sizeof(int32_t));
+    }
+
+    ROQ_HIP_CHECK(hipSetDevice(0));
+    auto& df0 = ranks_[0].dflash;
+    auto& sc0 = ranks_[0].df_scratch;
+    hipStream_t s0 = ranks_[0].stream;
+    ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_cand_ids, merged_i, static_cast<size_t>(S) * K * sizeof(int32_t), hipMemcpyHostToDevice, s0));
+    ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_unary,    merged_v, static_cast<size_t>(S) * K * sizeof(float),   hipMemcpyHostToDevice, s0));
+    launch_mg_dflash2_selector_walk(sc0.d_sel_cand_ids, sc0.d_sel_unary, sc0.d_sel_h_proj,
+                                    df0.d_pred_cb, df0.d_succ_cb, anchor_tok, nullptr,
+                                    S, K, dfc.selector_rank, cfg_.vocab_size,
+                                    temperature, rng_seed, sc0.d_sel_draft_toks,
+                                    want_scores ? sc0.d_sel_scores : nullptr, s0);
+    ROQ_HIP_CHECK(hipMemcpyAsync(out_drafts, sc0.d_sel_draft_toks, S * sizeof(int32_t), hipMemcpyDeviceToHost, s0));
+    if (want_scores) {
+        ROQ_HIP_CHECK(hipMemcpyAsync(out_realized_scores, sc0.d_sel_scores, static_cast<size_t>(S) * K * sizeof(float), hipMemcpyDeviceToHost, s0));
+    }
+    ROQ_HIP_CHECK(hipStreamSynchronize(s0));
+}
+
+void MuseGlimmerEngine::run_dflash_verify_step(const int32_t verify_ids[16], int n_drafts,
+                                               MuseGlimmerSequenceState& st,
+                                               float temperature, float top_p, std::mt19937& rng,
+                                               const int32_t cand_ids[15][16],
+                                               const float realized_scores[15][16],
+                                               int& out_n_acc, int32_t& out_bonus_next) {
+    static const bool use_graph = []() {
+        const char* env = std::getenv("ROQ_GRAPH");
+        return !(env && env[0] == '0');
+    }();
+    const int B = cfg_.dflash.block_size; // 16
+    const int K = cfg_.dflash.selector_top_k;
+    const int pos = st.cur_pos;
+    if (st.ensure_capacity(pos + B)) destroy_decode_graphs();
+
+    const bool topk_mode = (temperature > 1e-5f);
+    if (use_graph) {
+        if (topk_mode) {
+            if (dflash_verify_sample_graph_exec_[0] == nullptr ||
+                dflash_verify_sample_graph_state_id_ != st.state_id ||
+                dflash_verify_sample_graph_kv_cap_ != st.kv_capacity) {
+                capture_dflash_verify_graphs(st, true);
+            }
+        } else {
+            if (dflash_verify_graph_exec_[0] == nullptr ||
+                dflash_verify_graph_state_id_ != st.state_id ||
+                dflash_verify_graph_kv_cap_ != st.kv_capacity) {
+                capture_dflash_verify_graphs(st, false);
+            }
+        }
+    }
+
+    const float inv_temp = topk_mode ? (1.0f / temperature) : 1.0f;
+    float   h_val[2][16]{};
+    int32_t h_idx[2][16]{};
+    float   h_tk_vals[2][16][64]{};
+    int32_t h_tk_idx[2][16][64]{};
+    float   h_tk_max[2][16]{};
+    float   h_tk_sum[2][16]{};
+
+    auto exec_r = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& sc = ranks_[r].scratch;
+        auto& df_sc = ranks_[r].df_scratch;
+        hipStream_t s = ranks_[r].stream;
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, verify_ids, B * sizeof(int32_t), hipMemcpyHostToDevice, s));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_pos, &pos, sizeof(int32_t), hipMemcpyHostToDevice, s));
+        if (topk_mode) {
+            ROQ_HIP_CHECK(hipMemcpyAsync(sc.topk_sc.d_inv_temp, &inv_temp, sizeof(float), hipMemcpyHostToDevice, s));
+        }
+        if (use_graph) {
+            ROQ_HIP_CHECK(hipGraphLaunch(topk_mode ? dflash_verify_sample_graph_exec_[r] : dflash_verify_graph_exec_[r], s));
+        } else {
+            launch_dflash_verify_rank(r, st, topk_mode);
+        }
+        if (!topk_mode) {
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_val[r], sc.d_argmax_val, B * sizeof(float), hipMemcpyDeviceToHost, s));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_idx[r], sc.d_argmax_idx, B * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+        } else {
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_vals[r], df_sc.d_v16_out_vals, static_cast<size_t>(B) * 64 * sizeof(float), hipMemcpyDeviceToHost, s));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_idx[r],  df_sc.d_v16_out_idx,  static_cast<size_t>(B) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[r],  df_sc.d_v16_out_max,  B * sizeof(float), hipMemcpyDeviceToHost, s));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[r],  df_sc.d_v16_out_sum,  B * sizeof(float), hipMemcpyDeviceToHost, s));
+        }
+        ROQ_HIP_CHECK(hipStreamSynchronize(s));
+    };
+    if (tp_size_ == 2) runner_.run_both(exec_r);
+    else exec_r(0);
+
+    // Exact Lossless Verification (Bit-Exact Greedy OR Exact Speculative Rejection Sampling)
+    int n_acc = 0;
+    int32_t bonus_next = 0;
+    if (!topk_mode) {
+        int32_t pred[16]{};
+        for (int k = 0; k < B; ++k) {
+            int br = (tp_size_ == 2 && h_val[1][k] > h_val[0][k]) ? 1 : 0;
+            pred[k] = ranks_[br].vocab_start + h_idx[br][k];
+        }
+        while (n_acc < n_drafts && pred[n_acc] == verify_ids[n_acc + 1]) ++n_acc;
+        bonus_next = pred[n_acc];
+    } else {
+        int vstarts[2] = {ranks_[0].vocab_start, (tp_size_ == 2) ? ranks_[1].vocab_start : 0};
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        bool rejected = false;
+        for (int k = 0; k < n_drafts; ++k) {
+            float smax[2] = {h_tk_max[0][k], (tp_size_ == 2) ? h_tk_max[1][k] : -1e30f};
+            float ssum[2] = {h_tk_sum[0][k], (tp_size_ == 2) ? h_tk_sum[1][k] : 0.0f};
+            float svals[2][64]{};
+            int32_t sidx[2][64]{};
+            std::memcpy(svals[0], h_tk_vals[0][k], 64 * sizeof(float));
+            std::memcpy(sidx[0],  h_tk_idx[0][k],  64 * sizeof(int32_t));
+            if (tp_size_ == 2) {
+                std::memcpy(svals[1], h_tk_vals[1][k], 64 * sizeof(float));
+                std::memcpy(sidx[1],  h_tk_idx[1][k],  64 * sizeof(int32_t));
+            }
+            TopKDist p_dist;
+            build_topk_dist_from_shards(tp_size_, vstarts, smax, ssum, svals, sidx,
+                                        temperature, top_p, p_dist, 64);
+
+            // Build exact draft distribution q_dist over the K=16 candidates from realized selector scores
+            TopKDist q_dist;
+            q_dist.count = K;
+            float q_mx = realized_scores[k][0];
+            for (int c = 1; c < K; ++c) q_mx = std::max(q_mx, realized_scores[k][c]);
+            double q_sum = 0.0;
+            for (int c = 0; c < K; ++c) {
+                q_dist.ids[c] = cand_ids[k][c];
+                float e = std::exp((realized_scores[k][c] - q_mx) * inv_temp);
+                q_dist.probs[c] = e;
+                q_sum += e;
+            }
+            float inv_qs = (q_sum > 0.0) ? static_cast<float>(1.0 / q_sum) : (1.0f / K);
+            for (int c = 0; c < K; ++c) q_dist.probs[c] *= inv_qs;
+
+            const int32_t draft_tok = verify_ids[k + 1];
+            const float p_tok = topk_dist_prob(p_dist, draft_tok);
+            const float q_tok = topk_dist_prob(q_dist, draft_tok);
+            const float accept_prob = (q_tok > 1e-12f) ? std::min(1.0f, p_tok / q_tok) : ((p_tok > 0.0f) ? 1.0f : 0.0f);
+            if (u01(rng) <= accept_prob) {
+                ++n_acc;
+            } else {
+                bonus_next = sample_residual_topk_dist(p_dist, q_dist, rng);
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            const int k = n_drafts;
+            float smax[2] = {h_tk_max[0][k], (tp_size_ == 2) ? h_tk_max[1][k] : -1e30f};
+            float ssum[2] = {h_tk_sum[0][k], (tp_size_ == 2) ? h_tk_sum[1][k] : 0.0f};
+            float svals[2][64]{};
+            int32_t sidx[2][64]{};
+            std::memcpy(svals[0], h_tk_vals[0][k], 64 * sizeof(float));
+            std::memcpy(sidx[0],  h_tk_idx[0][k],  64 * sizeof(int32_t));
+            if (tp_size_ == 2) {
+                std::memcpy(svals[1], h_tk_vals[1][k], 64 * sizeof(float));
+                std::memcpy(sidx[1],  h_tk_idx[1][k],  64 * sizeof(int32_t));
+            }
+            TopKDist p_dist;
+            build_topk_dist_from_shards(tp_size_, vstarts, smax, ssum, svals, sidx,
+                                        temperature, top_p, p_dist, 64);
+            bonus_next = sample_from_topk_dist(p_dist, rng);
+        }
+    }
+    out_n_acc = n_acc;
+    out_bonus_next = bonus_next;
 }
 
 void MuseGlimmerEngine::launch_decode_body_rank(int r, MuseGlimmerSequenceState& st,
@@ -1011,7 +2041,7 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
     int I_local = cfg_.intermediate_size / tp_size_;
 
     // Fast Static HIP Graph path for T == 1 greedy decode across ALL contexts up to 1M (dynamic Split-K inside graph!)
-    if (T == 1 && out_greedy_tok != nullptr && out_logits == nullptr && mm_vis_count_ == 0) {
+    if (T == 1 && out_greedy_tok != nullptr && out_logits == nullptr && mm_vis_count_ == 0 && !capture_dflash_on_prefill_) {
         if (decode_graph_exec_[0] == nullptr || decode_graph_state_id_ != st.state_id || decode_graph_kv_cap_ != st.kv_capacity) {
             capture_decode_graphs(st);
         }
@@ -1044,6 +2074,7 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
     float h_val[2] = {-1e30f, -1e30f};
     int32_t h_idx[2] = {0, 0};
 
+    const bool do_dflash_ctx = capture_dflash_on_prefill_ && has_dflash_ && st.has_dflash_kv;
     auto run_rank = [&](int r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
@@ -1085,6 +2116,11 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
                                            ly.d_post_ffn_n, cfg_.post_norm_eps,
                                            has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
                                            has_next ? sc.d_norm : nullptr, T, H, stream);
+            if (do_dflash_ctx) capture_aux_hidden_rank(r, l, sc.d_res, T);
+        }
+
+        if (do_dflash_ctx) {
+            commit_dflash_ctx_kv_rank(r, st, pos_start, T);
         }
 
         launch_mg_std_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, T, H, cfg_.rms_norm_eps, stream);
@@ -1130,6 +2166,7 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
         *out_greedy_tok = ranks_[best_r].vocab_start + h_idx[best_r];
     }
     st.cur_pos += T;
+    if (do_dflash_ctx) st.dflash_synced_pos = st.cur_pos;
 }
 
 void MuseGlimmerEngine::forward(const std::vector<int32_t>& tokens, ISequenceState& state,
@@ -1336,15 +2373,19 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
                                                             int cached_prefix_len,
                                                             int max_new_tokens,
                                                             float temperature, float top_p,
-                                                            bool /*use_mtp*/, int /*mtp_steps*/,
+                                                            bool use_mtp, int mtp_steps,
                                                             std::function<void(int32_t)> on_token,
                                                             GenMetrics* out_metrics,
                                                             std::vector<int32_t>* out_fed_tokens,
                                                             int /*checkpoint_pos*/) {
     if (prompt_ids.empty() || max_new_tokens <= 0) return {};
+    auto& mst = dynamic_cast<MuseGlimmerSequenceState&>(state_base);
+    const bool do_dflash = use_mtp && has_dflash_ && (mtp_steps > 0) && (max_new_tokens > 1);
+    if (do_dflash) mst.ensure_dflash_kv(cfg_.dflash);
+
     int total = static_cast<int>(prompt_ids.size());
     int cached = std::max(0, std::min(cached_prefix_len, total - 1));
-    if (cached != state_base.get_cur_pos()) {
+    if (cached != state_base.get_cur_pos() || (do_dflash && cached > 0 && mst.dflash_synced_pos != cached)) {
         state_base.reset_state();
         cached = 0;
     }
@@ -1353,7 +2394,15 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
     std::vector<float> logits;
     auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> suffix(prompt_ids.begin() + cached, prompt_ids.end());
-    forward(suffix, state_base, logits, false);
+    {
+        struct CapGuard {
+            bool& flag;
+            bool prev;
+            ~CapGuard() { flag = prev; }
+        } cap_g{capture_dflash_on_prefill_, capture_dflash_on_prefill_};
+        capture_dflash_on_prefill_ = do_dflash;
+        forward(suffix, state_base, logits, false);
+    }
     auto t1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -1385,18 +2434,101 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
     gen.push_back(next_tok);
     if (on_token) on_token(next_tok);
 
-    auto& mst = dynamic_cast<MuseGlimmerSequenceState&>(state_base);
+    int mtp_drafted = 0, mtp_accepted = 0, mtp_verify_steps = 0;
+    static const bool df_prof = []() {
+        const char* env = std::getenv("ROQ_DFLASH_PROFILE");
+        return (env && env[0] == '1');
+    }();
+    double prof_draft_ms = 0.0, prof_verify_ms = 0.0, prof_commit_ms = 0.0;
     auto d0 = std::chrono::steady_clock::now();
-    for (int step = 1; step < max_new_tokens; ++step) {
-        if (next_tok == cfg_.eos_token_id || next_tok == cfg_.eot_token_id) break;
-        fed_tokens.push_back(next_tok);
-        if (temperature <= 1e-5f) {
-            next_tok = decode_step_greedy(next_tok, state_base);
-        } else {
-            next_tok = decode_step_sample(next_tok, mst, temperature, top_p, rng);
+    if (do_dflash) {
+        const int max_spec = std::min(mtp_steps, cfg_.dflash.num_spec_tokens());
+        int32_t drafts[15]{};
+        int32_t verify_ids[16]{};
+        int32_t cand_ids[15][16]{};
+        float   realized_scores[15][16]{};
+        uint64_t step_seed = (temperature > 1e-5f)
+            ? (static_cast<uint64_t>(rng()) << 32 | static_cast<uint64_t>(rng())) : 42ULL;
+
+        while (static_cast<int>(gen.size()) < max_new_tokens) {
+            if (next_tok == cfg_.eos_token_id || next_tok == cfg_.eot_token_id) break;
+            const int remaining = max_new_tokens - static_cast<int>(gen.size());
+            const int k_draft = std::min(max_spec, remaining);
+
+            step_seed = step_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            auto tp0 = df_prof ? std::chrono::steady_clock::now() : d0;
+            run_dflash_draft_step(next_tok, mst, temperature, step_seed, drafts, cand_ids, realized_scores);
+            auto tp1 = df_prof ? std::chrono::steady_clock::now() : d0;
+
+            verify_ids[0] = next_tok;
+            for (int i = 0; i < 15; ++i) verify_ids[i + 1] = drafts[i];
+
+            const int verify_pos = mst.cur_pos;
+            int n_acc = 0;
+            int32_t bonus_next = 0;
+            run_dflash_verify_step(verify_ids, k_draft, mst, temperature, top_p, rng,
+                                   cand_ids, realized_scores, n_acc, bonus_next);
+            auto tp2 = df_prof ? std::chrono::steady_clock::now() : d0;
+
+            mtp_drafted += k_draft;
+            mtp_accepted += n_acc;
+            mtp_verify_steps += 1;
+
+            fed_tokens.push_back(next_tok);
+            int n_commit = 1;
+            bool stopped = false;
+            for (int i = 0; i < n_acc; ++i) {
+                const int32_t dt = drafts[i];
+                gen.push_back(dt);
+                if (on_token) on_token(dt);
+                if (dt == cfg_.eos_token_id || dt == cfg_.eot_token_id ||
+                    static_cast<int>(gen.size()) >= max_new_tokens) {
+                    stopped = true;
+                    break;
+                }
+                fed_tokens.push_back(dt);
+                n_commit = 2 + i;
+            }
+            if (!stopped) {
+                gen.push_back(bonus_next);
+                if (on_token) on_token(bonus_next);
+                next_tok = bonus_next;
+                if (bonus_next == cfg_.eos_token_id || bonus_next == cfg_.eot_token_id ||
+                    static_cast<int>(gen.size()) >= max_new_tokens) {
+                    stopped = true;
+                }
+            }
+            // O(1) Target KV rollback + commit ONLY the n_commit accepted aux hidden states to DFlash KV ring!
+            mst.cur_pos = verify_pos + n_commit;
+            commit_dflash_ctx_kv(mst, verify_pos, n_commit, /*sync=*/stopped || df_prof);
+            if (df_prof) {
+                auto tp3 = std::chrono::steady_clock::now();
+                if (mtp_verify_steps > 1) { // exclude step 1 cold graph capture
+                    prof_draft_ms  += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                    prof_verify_ms += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+                    prof_commit_ms += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
+                }
+            }
+            if (stopped) break;
         }
-        gen.push_back(next_tok);
-        if (on_token) on_token(next_tok);
+        if (df_prof && mtp_verify_steps > 1) {
+            const int n = mtp_verify_steps - 1;
+            fprintf(stderr, "[DFlash2-Prof] warm steps=%d | avg draft=%.2f ms | avg verify=%.2f ms | avg commit=%.2f ms | total=%.2f ms/step\n",
+                    n, prof_draft_ms / n, prof_verify_ms / n, prof_commit_ms / n,
+                    (prof_draft_ms + prof_verify_ms + prof_commit_ms) / n);
+        }
+    } else {
+        for (int step = 1; step < max_new_tokens; ++step) {
+            if (next_tok == cfg_.eos_token_id || next_tok == cfg_.eot_token_id) break;
+            fed_tokens.push_back(next_tok);
+            if (temperature <= 1e-5f) {
+                next_tok = decode_step_greedy(next_tok, state_base);
+            } else {
+                next_tok = decode_step_sample(next_tok, mst, temperature, top_p, rng);
+            }
+            gen.push_back(next_tok);
+            if (on_token) on_token(next_tok);
+        }
     }
     auto d1 = std::chrono::steady_clock::now();
     double decode_ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
@@ -1411,7 +2543,11 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
         out_metrics->decode_ms = decode_ms;
         out_metrics->prefill_tok_s = (prefill_ms > 0.0) ? (prefill_toks * 1000.0 / prefill_ms) : 0.0;
         out_metrics->decode_tok_s = (decode_ms > 0.0 && gen.size() > 1) ? ((gen.size() - 1) * 1000.0 / decode_ms) : 0.0;
-        out_metrics->mtp_enabled = false;
+        out_metrics->mtp_enabled = do_dflash;
+        out_metrics->mtp_drafted = mtp_drafted;
+        out_metrics->mtp_accepted = mtp_accepted;
+        out_metrics->mtp_verify_steps = mtp_verify_steps;
+        out_metrics->mtp_accept_rate = (mtp_drafted > 0) ? (static_cast<double>(mtp_accepted) / mtp_drafted) : 0.0;
         out_metrics->vram_used_gb = vram_used_gb();
     }
     return gen;

@@ -39,6 +39,84 @@ struct MgLayerWeightsGPU {
     DeviceMatrix mlp_down;            // [H, I_local]
 };
 
+struct MgDFlashLayerGPU {
+    float*       d_in_norm        = nullptr; // [H] standard Qwen3 RMSNorm
+    float*       d_post_attn_norm = nullptr; // [H] standard Qwen3 RMSNorm
+    float*       d_q_norm         = nullptr; // [128]
+    float*       d_k_norm         = nullptr; // [128]
+    float*       d_attn_conv_base = nullptr; // [2 * 2 * H] FP32
+    DeviceMatrix attn_conv_proj;             // [2 * 2 * G, H] BF16 (exact!)
+    float*       d_mlp_conv_base  = nullptr; // [2 * 2 * H] FP32
+    DeviceMatrix mlp_conv_proj;              // [2 * 2 * G, H] BF16 (exact!)
+    DeviceMatrix qkv;                        // [(local_q + 2*local_kv)*128, H]
+    DeviceMatrix wo;                         // [H, local_q*128]
+    DeviceMatrix mlp_gate_up;                // [2*I_local, H]
+    DeviceMatrix mlp_down;                   // [H, I_local]
+};
+
+struct MgDFlashWeightsGPU {
+    bool         loaded           = false;
+    int          fc_col_start     = 0;
+    int          fc_col_count     = 0;
+    DeviceMatrix fc;                         // [H, fc_col_count] (col-split on TP=2)
+    float*       d_hidden_norm    = nullptr; // [H] standard Qwen3 RMSNorm
+    DeviceMatrix all_ctx_kv;                 // [num_layers * 2 * local_kv * 128, H]
+    float*       d_k_norms_packed = nullptr; // [num_layers * 128] FP32
+    std::vector<MgDFlashLayerGPU> layers;
+    float*       d_final_norm     = nullptr; // [H] standard Qwen3 RMSNorm
+    // Candidate selector (allocated on Rank 0 only!)
+    DeviceMatrix sel_hidden_proj;            // [rank, H] BF16
+    uint16_t*    d_pred_cb        = nullptr; // [vocab_size, rank] BF16
+    uint16_t*    d_succ_cb        = nullptr; // [vocab_size, rank] BF16
+
+    void free_all(int dev);
+};
+
+struct MgDFlashScratchGPU {
+    bool allocated = false;
+    static constexpr int kMaxCtxChunk = 256;
+    int max_aux_rows = 0;
+    int fc_cols      = 0;
+
+    int32_t* d_df_tokens     = nullptr; // [16]
+    int32_t* d_df_pos        = nullptr; // [1]
+    float*   d_aux_cat       = nullptr; // [max_aux_rows, fc_cols]
+    float*   d_ctx_h         = nullptr; // [kMaxCtxChunk, H]
+    float*   d_ctx_norm      = nullptr; // [kMaxCtxChunk, H]
+    float*   d_ctx_kv        = nullptr; // [kMaxCtxChunk, num_layers * 2 * local_kv * 128]
+    float*   d_df_res        = nullptr; // [16, H]
+    float*   d_df_norm       = nullptr; // [16, H]
+    float*   d_df_conv_in    = nullptr; // [16, H]
+    float*   d_df_conv_coeff = nullptr; // [16, 4 * G]
+    float*   d_df_qkv        = nullptr; // [16, (local_q + 2*local_kv)*128]
+    float*   d_df_attn_out   = nullptr; // [16, local_q*128]
+    float*   d_df_sub        = nullptr; // [16, H]
+    float*   d_df_sub_conv   = nullptr; // [16, H]
+    float*   d_df_mlp_gu     = nullptr; // [16, 2*I_local]
+    float*   d_df_mlp_act    = nullptr; // [16, I_local]
+    float*   d_df_topk_blk_v = nullptr; // [15 * 32 * 16]
+    int32_t* d_df_topk_blk_i = nullptr; // [15 * 32 * 16]
+    float*   d_df_topk_v     = nullptr; // [15 * 16]
+    int32_t* d_df_topk_i     = nullptr; // [15 * 16]
+    // Rank 0 candidate selector scratch
+    float*   d_sel_h_proj     = nullptr; // [15, rank]
+    int32_t* d_sel_cand_ids   = nullptr; // [15 * 16]
+    float*   d_sel_unary      = nullptr; // [15 * 16]
+    int32_t* d_sel_draft_toks = nullptr; // [15]
+    float*   d_sel_scores     = nullptr; // [15 * 16]
+    // Verify T=16 stochastic Top-64 scratch
+    float*   d_v16_blk_max   = nullptr; // [16 * 64]
+    float*   d_v16_blk_sum   = nullptr; // [16 * 64]
+    float*   d_v16_out_vals  = nullptr; // [16 * 64]
+    int32_t* d_v16_out_idx   = nullptr; // [16 * 64]
+    float*   d_v16_out_max   = nullptr; // [16]
+    float*   d_v16_out_sum   = nullptr; // [16]
+
+    void allocate(const MuseGlimmerConfig& cfg, const MuseGlimmerDFlashConfig& df,
+                  int tp, int max_tok, int dev, bool is_rank0);
+    void free_all(int dev);
+};
+
 struct MgScratchGPU {
     int max_tokens = 0;
     int32_t* d_tokens      = nullptr;
@@ -83,7 +161,9 @@ struct MgRankState {
     int vocab_start = 0;
     int vocab_count = 0;
     std::vector<MgLayerWeightsGPU> layers;
+    MgDFlashWeightsGPU dflash;
     MgScratchGPU scratch;
+    MgDFlashScratchGPU df_scratch;
     size_t vram_bytes = 0;
 
     void free_all();
@@ -100,14 +180,24 @@ struct MuseGlimmerSequenceState : public ISequenceState {
     int kv_capacity = 16384;
     KVCodec kv_codec = KVCodec::FP8;
 
+    bool has_dflash_kv = false;
+    int  df_num_layers = 0;
+    int  df_ring_cap   = 4096;
+    int  df_local_kv   = 0;
+    int  dflash_synced_pos = 0;
+
     struct PerRank {
         std::vector<MuseGlimmerLayerKVCache> kv;
+        uint16_t* d_df_k_ring = nullptr; // [df_num_layers, df_ring_cap, df_local_kv, 128] BF16
+        uint16_t* d_df_v_ring = nullptr;
     };
     PerRank ranks[2];
 
     void allocate(const MuseGlimmerConfig& cfg, int tp, int max_ctx_tokens, KVCodec kvc, int prefill_chunk = 2048);
+    void ensure_dflash_kv(const MuseGlimmerDFlashConfig& df);
     void reset_state() override;
     bool truncate_to(int new_pos) override;
+    bool is_mtp_synced() const override { return has_dflash_kv && dflash_synced_pos == cur_pos; }
     int best_reusable_prefix(int lcp, bool want_mtp) const override;
     bool ensure_capacity(int needed_tokens) override;
     void free_all();
@@ -134,7 +224,9 @@ public:
 
     ModelMetadata metadata() const override;
     int tp_size() const override { return tp_size_; }
-    bool has_mtp() const override { return false; }
+    bool has_mtp() const override { return has_dflash_; }
+    int  default_mtp_steps() const override { return has_dflash_ ? cfg_.dflash.num_spec_tokens() : 0; }
+    bool attach_mtp_from_dir(const std::string& model_dir) override;
     bool has_vision() const override { return vision_.is_loaded(); }
     bool supports_native_video() const override { return vision_.is_loaded(); }
     bool attach_vision_from_dir(const std::string& model_dir) override;
@@ -223,12 +315,37 @@ private:
     int32_t decode_step_sample(int32_t token_id, MuseGlimmerSequenceState& st,
                                float temperature, float top_p, std::mt19937& rng);
 
+    // DFlash-2 Block-16 Speculative Drafting & Static-Graph Verify helpers
+    bool load_dflash_from_roq(const RoqReader& rd);
+    bool load_dflash_from_safetensors(const std::string& dir, bool quantize_ft);
+    void capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T);
+    void commit_dflash_ctx_kv_rank(int r, MuseGlimmerSequenceState& st, int pos_start, int n_tok);
+    void commit_dflash_ctx_kv(MuseGlimmerSequenceState& st, int pos_start, int n_tok, bool sync = false);
+    void launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st);
+    void launch_dflash_verify_rank(int r, MuseGlimmerSequenceState& st, bool topk_mode);
+    void capture_dflash_draft_graphs(MuseGlimmerSequenceState& st);
+    void capture_dflash_verify_graphs(MuseGlimmerSequenceState& st, bool topk_mode);
+    void run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSequenceState& st,
+                               float temperature, uint64_t rng_seed,
+                               int32_t out_drafts[15],
+                               int32_t out_cand_ids[15][16],
+                               float out_realized_scores[15][16]);
+    void run_dflash_verify_step(const int32_t verify_ids[16], int n_drafts,
+                                MuseGlimmerSequenceState& st,
+                                float temperature, float top_p, std::mt19937& rng,
+                                const int32_t cand_ids[15][16],
+                                const float realized_scores[15][16],
+                                int& out_n_acc, int32_t& out_bonus_next);
+
     MuseGlimmerConfig cfg_;
     int tp_size_ = 2;
     int max_ctx_ = 1048576;
     int max_prefill_chunk_ = 2048;
     KVCodec kv_codec_ = KVCodec::FP8;
     bool loaded_ = false;
+    bool bf16_ref_mode_ = false;
+    bool has_dflash_ = false;
+    bool capture_dflash_on_prefill_ = false;
     MgRankState ranks_[2];
     DualR9700Comm comm_;
     DualRankRunner runner_;
@@ -248,6 +365,17 @@ private:
     hipGraphExec_t decode_sample_graph_exec_[2] = {nullptr, nullptr};
     uint64_t decode_sample_graph_state_id_ = 0;
     int decode_sample_graph_kv_cap_ = 0;
+
+    hipGraphExec_t dflash_draft_graph_exec_[2] = {nullptr, nullptr};
+    uint64_t dflash_draft_graph_state_id_ = 0;
+
+    hipGraphExec_t dflash_verify_graph_exec_[2] = {nullptr, nullptr};
+    uint64_t dflash_verify_graph_state_id_ = 0;
+    int dflash_verify_graph_kv_cap_ = 0;
+
+    hipGraphExec_t dflash_verify_sample_graph_exec_[2] = {nullptr, nullptr};
+    uint64_t dflash_verify_sample_graph_state_id_ = 0;
+    int dflash_verify_sample_graph_kv_cap_ = 0;
 };
 
 } // namespace roq

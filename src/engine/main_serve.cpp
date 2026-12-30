@@ -383,6 +383,7 @@ int main(int argc, char** argv) {
     std::string bf16_ref_dir;
     std::string tok_path   = "/mnt/models/Qwen4-35B-A3B-BF16/tokenizer-compat/tokenizer.json";
     std::string vision_from_dir;
+    std::string draft_from_dir;
     bool no_vision = false;
     std::string model_name;
     bool model_name_explicit = false;
@@ -423,6 +424,7 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-ref" && i + 1 < argc) bf16_ref_dir = argv[++i];
         else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
         else if (a == "--vision-from" && i + 1 < argc) vision_from_dir = argv[++i];
+        else if (a == "--draft-from" && i + 1 < argc) draft_from_dir = argv[++i];
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--name" && i + 1 < argc) { model_name = argv[++i]; model_name_explicit = true; }
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
@@ -451,8 +453,14 @@ int main(int argc, char** argv) {
                 ++i;
             } else {
                 use_mtp = true;
-                if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' && argv[i + 1][1] == '\0') {
-                    mtp_steps = std::stoi(argv[++i]);
+                if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9') {
+                    const char* s = argv[i + 1];
+                    bool all_digits = true;
+                    for (const char* p = s; *p; ++p) if (*p < '0' || *p > '9') { all_digits = false; break; }
+                    if (all_digits) {
+                        int val = std::stoi(s);
+                        if (val >= 1 && val <= 31) { mtp_steps = val; ++i; }
+                    }
                 }
             }
         }
@@ -505,9 +513,9 @@ int main(int argc, char** argv) {
         }
         if (!vdir.empty()) engine->attach_vision_from_dir(vdir);
     }
-    // Auto-attach MTP / DFly2.1 draft weights from SafeTensors dir if .roq omits them!
+    // Auto-attach MTP / DFly2.1 / DFlash-2 draft weights from SafeTensors dir if .roq omits them!
     if (use_mtp && !engine->has_mtp()) {
-        std::string mdir = vision_from_dir;
+        std::string mdir = !draft_from_dir.empty() ? draft_from_dir : vision_from_dir;
         if (mdir.empty()) {
             std::error_code ec;
             std::filesystem::path tp_p(tok_path);

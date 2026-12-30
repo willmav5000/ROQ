@@ -4061,6 +4061,75 @@ void bf16_linear_m8_kernel(const float* __restrict__ x,
     }
 }
 
+// Dedicated gfx1201 BM=16, BN=16 Intra-Block Split-K=4 BF16->FP32 WMMA (M=5..16, e.g. DFlash-2 conv_proj!)
+// - Zero __syncthreads() in K-loop! 100% coalesced uint4 BF16 weight reads + L1-cached x!
+// - Grid: ceil(N/16) blocks (104 blocks for N=1664 -> full 64-CU saturation at ~550+ GB/s!)
+__global__ __launch_bounds__(128)
+void bf16_linear_wmma_m16_kernel(const float* __restrict__ x,
+                                 const uint16_t* __restrict__ w_bf16,
+                                 float* __restrict__ y,
+                                 int M, int N, int K, bool accumulate) {
+    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
+    using fp32x8_t = float  __attribute__((ext_vector_type(8)));
+    __shared__ float s_red[4][16][16]; // 4 KB
+
+    const int block_n   = blockIdx.x * 16;
+    const int tid       = threadIdx.x;
+    const int wid       = tid >> 5;  // 0..3 -> intra-block K-split
+    const int lane      = tid & 31;
+    const int lane_row  = lane & 15;
+    const int lane_half = lane >> 4;
+    const int gn        = block_n + lane_row;
+    const bool m_ok     = (lane_row < M);
+    const bool n_ok     = (gn < N);
+
+    const float*    x_row = x + static_cast<size_t>(m_ok ? lane_row : 0) * K;
+    const uint16_t* w_row = w_bf16 + static_cast<size_t>(n_ok ? gn : 0) * K;
+
+    fp32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int k = wid * 16; k < K; k += 64) {
+        const int ko = k + (lane_half << 3);
+        bf16x8_t a_frag = {0, 0, 0, 0, 0, 0, 0, 0};
+        bf16x8_t b_frag = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (m_ok) {
+            float4 x0 = *reinterpret_cast<const float4*>(x_row + ko);
+            float4 x1 = *reinterpret_cast<const float4*>(x_row + ko + 4);
+            a_frag[0] = static_cast<__bf16>(x0.x); a_frag[1] = static_cast<__bf16>(x0.y);
+            a_frag[2] = static_cast<__bf16>(x0.z); a_frag[3] = static_cast<__bf16>(x0.w);
+            a_frag[4] = static_cast<__bf16>(x1.x); a_frag[5] = static_cast<__bf16>(x1.y);
+            a_frag[6] = static_cast<__bf16>(x1.z); a_frag[7] = static_cast<__bf16>(x1.w);
+        }
+        if (n_ok) {
+            uint4 wb = *reinterpret_cast<const uint4*>(w_row + ko);
+            *reinterpret_cast<uint4*>(&b_frag) = wb;
+        }
+#if defined(__gfx1201__) || defined(__GFX12__)
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_frag, b_frag, acc);
+#endif
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_red[wid][lane_half * 8 + i][lane_row] = acc[i];
+    }
+    __syncthreads();
+
+    if (wid == 0 && n_ok) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gm = lane_half * 8 + i;
+            if (gm < M) {
+                float sum = s_red[0][gm][lane_row] + s_red[1][gm][lane_row]
+                          + s_red[2][gm][lane_row] + s_red[3][gm][lane_row];
+                float* dst = y + static_cast<size_t>(gm) * N + gn;
+                if (accumulate) *dst += sum;
+                else            *dst  = sum;
+            }
+        }
+    }
+}
+
 void launch_bf16_linear(const float* x, const uint16_t* w_bf16, float* y,
                         int M, int N, int K, hipStream_t stream, bool accumulate) {
     if (M <= 0 || N <= 0 || K <= 0) return;
@@ -4068,6 +4137,14 @@ void launch_bf16_linear(const float* x, const uint16_t* w_bf16, float* y,
         (reinterpret_cast<uintptr_t>(w_bf16) & 15u) == 0) {
         const uint32_t gx = static_cast<uint32_t>((N + 7) / 8);
         hipLaunchKernelGGL(bf16_linear_m8_kernel, dim3(gx), dim3(256), 0, stream,
+                           x, w_bf16, y, M, N, K, accumulate);
+        return;
+    }
+    if (M >= 5 && M <= 16 && N >= 32 && K >= 64 && (K & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_bf16) & 15u) == 0) {
+        const uint32_t gx = static_cast<uint32_t>((N + 15) / 16);
+        hipLaunchKernelGGL(bf16_linear_wmma_m16_kernel, dim3(gx), dim3(128), 0, stream,
                            x, w_bf16, y, M, N, K, accumulate);
         return;
     }

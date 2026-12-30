@@ -525,11 +525,12 @@ struct DualR9700Comm {
                                  float* next_rot = nullptr, float eps = 1e-6f, uint32_t next_fwht_seed = 0);
 
     // Fused BF16-Push P2P All-Reduce + Centered PostNorm + ResidualAdd + Optional Next Centered PreNorm
-    // (Muse-Glimmer T=1 decode: 2x less PCIe traffic + eliminates 104 launches & 104 H-buffers/tok!)
+    // (Muse-Glimmer T=1 decode & T=16 DFlash-2 verify: 2x less PCIe traffic + eliminates 104 launches/step!)
     void allreduce_sum_mg_postnorm_prenorm(int rank, float* d_res, const float* d_sub,
                                            const float* d_post_w, float post_eps,
                                            const float* d_next_w, float next_eps,
-                                           float* d_next_out, int H, hipStream_t stream);
+                                           float* d_next_out, int H, hipStream_t stream,
+                                           int T = 1);
 
     // Fused BF16-Push P2P All-Reduce + RMSNorm (e.g. Mistral-5 MoE latent allreduce + latent_rmsnorm!)
     void allreduce_sum_bf16_rmsnorm(int rank, const float* d_sub, const float* d_norm_w,

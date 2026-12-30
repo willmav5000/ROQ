@@ -64,7 +64,7 @@ Compile `.hip` to `.o` with `-c` first, then link `.o` + `build/libroq_*.a` with
 1. `qwen4` — `Qwen4-35B-A3B` (GDN + QSA + HC + 256E MoE + PLE + 27L ViT + MTP)
 2. `mistral5` — `NemoChonk-Nano-95B-A7B` & `NemoChonk-Flash-422B-A24B` (3-stream Wide Residual + GDP + NoPE DSA + 512E MoE + 30L Pixtral ViT + MTP)
 3. `inkling2` — `Inkling-2-Mini` (24L/48-visit Looped MoE + ShortConv + NoPE RelBias/Sink + 128E SiTU MoE)
-4. `muse_glimmer` — `Muse-Glimmer-1.5-30B` (52L Dense 3:1 SWA-2048/Global NoPE GQA + Output Gate + 50L ViT-G/14 Video/Image)
+4. `muse_glimmer` — `Muse-Glimmer-1.5-30B` (52L Dense 3:1 SWA-2048/Global NoPE GQA + Output Gate + 50L ViT-G/14 Video/Image + 5L **DFlash-2 Block-16 Speculative Drafting** + Static HIP Graphs)
 5. `deepseek_v4` — `DeepSeek-V4.1-Flash-1214` (40L 4-stream `mHC` + CSA2 w/ 512-top-k WMMA Indexer + 384E MoE + 384M-row Engram + 32L ViT + Dual-Parity HIP Graphs)
 6. `lfm3` — `LFM3-Omni-2B` (ShortConv `K=7` + SWA-256/Global GQA + 14L ViT + 17L Audio Encoder + Depth Decoder + 24 kHz LiquidCodec)
 7. `lfm2` — `LFM2.5-1.2B` / `VL-3B` / `8B-A1B` (ShortConv `K=3` + QK-RMSNorm GQA + Dense or 32E/64E MoE + 27L SigLIP2 ViT)

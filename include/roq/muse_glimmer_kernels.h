@@ -38,6 +38,12 @@ void launch_mg_embed_norm(const int32_t* d_tokens, const void* d_embed_payload,
                           float* d_out, int T, int H, float eps, hipStream_t stream,
                           uint32_t emb_seed = 0u);
 
+// 1b. Raw unnormalized token embedding lookup (for DFlash-2 shared target embed_tokens)
+void launch_mg_embed_raw(const int32_t* d_tokens, const void* d_embed_payload,
+                         Codec emb_codec, int vocab_size,
+                         float* d_out, int T, int H, float scale, hipStream_t stream,
+                         uint32_t emb_seed = 0u);
+
 // 2. Centered RMSNorm: out = RMSNorm(x, eps) * (1.0 + w)
 void launch_mg_centered_rmsnorm(const float* d_x, const float* d_w, float* d_out,
                                 int T, int H, float eps, hipStream_t stream);
@@ -103,9 +109,70 @@ void launch_mg_logit_softcap(float* d_logits, int T, int V_local,
 void launch_mg_argmax(const float* d_logits, int T, int V_local,
                       float* d_out_val, int32_t* d_out_idx, hipStream_t stream);
 
-// 11. Strided 2D row copy: dst[t, dst_col_off .. +cols] = src[t, 0 .. +cols]
+// 11. Strided 2D row copy: dst[t, dst_col_off .. +cols] = src[t, 0 .. +cols] (src_stride=0 => cols)
 void launch_mg_copy_rows_strided(const float* d_src, float* d_dst,
                                  int T, int cols, int dst_stride, int dst_col_off,
-                                 hipStream_t stream);
+                                 hipStream_t stream, int src_stride = 0);
+
+// ============================================================================
+// 12. DFlash-2 Block-16 Speculative Drafting Kernels (AMD gfx1201, SCR=0B)
+// ============================================================================
+
+// 12a. Fused Residual Add + Standard Qwen3 RMSNorm: res += sub; out = RMSNorm(res, eps) * w
+void launch_mg_dflash_res_add_std_rmsnorm(float* d_res, const float* d_sub,
+                                          const float* d_w, float* d_out,
+                                          int T, int H, float eps, hipStream_t stream);
+
+// 12b. DFlash-2 Grouped Dynamic Causal Convolution (taps=2, group_size=16, block_size=16, side=0/1)
+void launch_mg_dflash_grouped_conv(const float* d_x, const float* d_coeff,
+                                   const float* d_base_kernel, float* d_out,
+                                   int side, int T, int H, int group_size, int block_size,
+                                   hipStream_t stream);
+
+// 12c. Context KV Precomputation Store: reads fused [T_ctx, num_layers, 2, local_kv, 128],
+//      applies per-layer Qwen3 k_norm[128] + NeoX RoPE (theta=500000) and stores BF16 into
+//      contiguous [num_layers, ring_cap, local_kv, 128] power-of-2 ring cache.
+void launch_mg_dflash_ctx_kv_store(const float* d_ctx_kv, const float* d_k_norms_packed,
+                                   uint16_t* d_k_ring, uint16_t* d_v_ring,
+                                   int num_layers, int ring_cap, int T_ctx,
+                                   int pos_start, const int32_t* d_pos_ptr,
+                                   int local_kv, float rms_eps, float rope_theta,
+                                   hipStream_t stream);
+
+// 12d. DFlash-2 Query QKV Norm (weighted q_norm/k_norm) + NeoX RoPE in-place on [T_q, (local_q + 2*local_kv)*128]
+void launch_mg_dflash_qkv_norm_rope(float* d_qkv,
+                                    const float* d_q_norm, const float* d_k_norm,
+                                    int T_q, int pos_start, const int32_t* d_pos_ptr,
+                                    int local_q, int local_kv, float rms_eps, float rope_theta,
+                                    hipStream_t stream);
+
+// 12e. Native gfx1201 BF16->FP32 WMMA Non-Causal Sliding-2048 GQA Attention for DFlash-2 (T_q <= 16, HD=128)
+//      Attends to committed context KVs in [ring_cap] BF16 ring AND all T_q query KVs in d_qkv bidirectionally!
+void launch_mg_dflash_attn_wmma(const float* d_qkv,
+                                const uint16_t* d_k_ring_layer, const uint16_t* d_v_ring_layer,
+                                float* d_out, int ring_cap, int sliding_window,
+                                int T_q, int ctx_len_static, const int32_t* d_ctx_len_ptr,
+                                int local_q, int local_kv, hipStream_t stream);
+
+// 12f. Exact 2-stage Descending Top-16 Extractor over [M, V_local] (zero expf, 32-block stage1 -> 1-block stage2)
+//      d_blk_vals / d_blk_idx must hold at least M * 32 * 16 elements.
+void launch_mg_logits_topk16(const float* d_logits, int M, int V_local,
+                             float* d_blk_vals, int32_t* d_blk_idx,
+                             float* d_out_vals, int32_t* d_out_idx,
+                             hipStream_t stream);
+
+// 12g. Single-Launch 512-Thread (16-Wave) Rank-256 Sequential 15-Step Candidate Selector Walk
+//      temperature <= 0 -> exact greedy argmax; temperature > 0 -> softmax sampling + writes realized_scores[steps, 16]
+void launch_mg_dflash2_selector_walk(const int32_t* d_cand_ids,
+                                     const float* d_unary_logits,
+                                     const float* d_hidden_proj,
+                                     const uint16_t* d_pred_cb,
+                                     const uint16_t* d_succ_cb,
+                                     int32_t anchor_token, const int32_t* d_anchor_ptr,
+                                     int num_steps, int top_k, int rank, int vocab_size,
+                                     float temperature, uint64_t rng_seed,
+                                     int32_t* d_draft_tokens,
+                                     float* d_realized_scores,
+                                     hipStream_t stream);
 
 } // namespace roq

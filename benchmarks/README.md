@@ -28,6 +28,7 @@ All ROQ quality, logit-fidelity, capability, 1M-context, and throughput benchmar
   - **`ROQ-v4-Pro (4.08 bpw · 14.20 GB / 13.22 GiB)`** (`0.0328` KL — `-13.9%` lower KL than `19.49 GB` v3-Max!, `60.8 tok/s` `TP=2`)
   - **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB / 9.77 GiB)`** (`88.6%` fin / `83.7%` raw = `103.2%` / `97.5%` BF16, `71.7 tok/s` `TP=2`, smaller & faster than Ora `10.74 GB`)
   - **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB / 8.05 GiB)`** (`84.2%` fin = `98.1%` BF16, `79.8 tok/s` `TP=2` / `1,614 tok/s` prefill / `21.0` @ `262K` / `6.7` @ `1M`, smaller & faster than Ora `8.88 GB`)
+  - **[Native DFlash-2 Block-16 (`k=15`) Speculative Decoding Report](muse_glimmer_dflash2.md)** — Official 5-layer `Muse-Glimmer-1.5-30B-assistant` (`ROQ-PLAIN8` `+3.28 GB` VRAM, exact BF16 draft parity, Static HIP Graphs, zero-LDS `BM=16` Split-K WMMA): up to **`383.0 tok/s` (`5.0×`)** Math / **`369.7 tok/s`** JSON+Primes / **`579.2 tok/s`** peak JSON on `TP=2`, **`283.7 tok/s` (`6.7×`)** Math on `TP=1`, and **`373.8 tok/s`** live multi-turn stochastic `roq-serve`.
 
 - **[Qwen/Qwen4-35B-A3B (`2× AMD Radeon AI PRO R9700`)](qwen4_35b_a3b_results.md)** — Head-to-head comparison of **Original BF16 (`16.00 bpw · 113.65 GB`)** against all 4 ROQ tiers:
   - **`ROQ-Max (4.21 bpw · 29.94 GB)`**

@@ -104,6 +104,63 @@ void add_mg_raw_bf16(RoqWriter& writer, const SafeTensorsDir& st, const std::str
     writer.add_tensor(name, Codec::BF16, shp, bf.data(), bf.size() * 2, 0, TENSOR_FLAG_NONE);
 }
 
+void write_muse_glimmer_dflash_to_roq(RoqWriter& writer, const std::string& dflash_dir,
+                                      const DeviceCodebooks& cb, int num_gpus) {
+    SafeTensorsDir dst(dflash_dir);
+    auto dfc = MuseGlimmerDFlashConfig::from_file((fs::path(dflash_dir) / "config.json").string());
+    const Codec df_codec = Codec::ROQ_PLAIN8;
+
+    auto add_df_raw = [&](const std::string& src_name) {
+        const auto& ti = dst.info(src_name);
+        auto bf = dst.read_as_bf16(src_name);
+        std::vector<uint64_t> shp(ti.shape.begin(), ti.shape.end());
+        writer.add_tensor("dflash." + src_name, Codec::BF16, shp, bf.data(), bf.size() * 2, 0, TENSOR_FLAG_NONE);
+    };
+    auto add_df_quant = [&](const std::string& src_name, uint32_t seed, int dev) {
+        const auto& ti = dst.info(src_name);
+        int rows = static_cast<int>(ti.shape[0]);
+        int cols = static_cast<int>(ti.shape[1]);
+        auto fp = dst.read_as_fp32(src_name);
+        uint32_t out_seed = ((rows & 127) == 0) ? ft_out_seed(seed) : 0u;
+        auto pay = quantize_matrix_ft_gpu(fp.data(), rows, cols, df_codec, seed, out_seed, dev);
+        uint32_t fl = TENSOR_FLAG_FWHT_IN | (out_seed != 0u ? TENSOR_FLAG_FWHT_OUT : TENSOR_FLAG_NONE);
+        writer.add_tensor("dflash." + src_name, df_codec, {uint64_t(rows), uint64_t(cols)},
+                          pay.data(), pay.size(), seed, fl);
+    };
+    (void)cb;
+
+    add_df_quant("fc.weight", 0xDF000001u, 0);
+    add_df_raw("hidden_norm.weight");
+    add_df_raw("norm.weight");
+    for (int l = 0; l < dfc.num_hidden_layers; ++l) {
+        const int dev = l % std::max(1, num_gpus);
+        const std::string lp = "layers." + std::to_string(l);
+        const uint32_t lseed = 0xDF010000u + static_cast<uint32_t>(l) * 16u;
+        add_df_raw(lp + ".input_layernorm.weight");
+        add_df_raw(lp + ".post_attention_layernorm.weight");
+        add_df_raw(lp + ".self_attn.q_norm.weight");
+        add_df_raw(lp + ".self_attn.k_norm.weight");
+        add_df_raw(lp + ".attention_conv.base_kernel");
+        add_df_raw(lp + ".attention_conv.kernel_projection.weight"); // Exact BF16!
+        add_df_raw(lp + ".mlp_conv.base_kernel");
+        add_df_raw(lp + ".mlp_conv.kernel_projection.weight");       // Exact BF16!
+        // Shared seed across all q/k/v allows fusing both per-layer qkv AND 5-layer all_ctx_kv on load!
+        add_df_quant(lp + ".self_attn.q_proj.weight", 0xDF000100u, dev);
+        add_df_quant(lp + ".self_attn.k_proj.weight", 0xDF000100u, dev);
+        add_df_quant(lp + ".self_attn.v_proj.weight", 0xDF000100u, dev);
+        add_df_quant(lp + ".self_attn.o_proj.weight", lseed + 1, dev);
+        add_df_quant(lp + ".mlp.gate_proj.weight",    lseed + 2, dev);
+        add_df_quant(lp + ".mlp.up_proj.weight",      lseed + 2, dev);
+        add_df_quant(lp + ".mlp.down_proj.weight",    lseed + 3, dev);
+    }
+    add_df_raw("candidate_selector.hidden_projection.weight");
+    add_df_raw("candidate_selector.predecessor_codebook");
+    add_df_raw("candidate_selector.successor_codebook");
+    printf("  [DFlash-2] Packed %dL DFlash-2 Block-%d drafter (%s linear + exact BF16 conv/selector)\n",
+           dfc.num_hidden_layers, dfc.block_size, codec_name(df_codec));
+    fflush(stdout);
+}
+
 void audit_mg_dead_neurons(const SafeTensorsDir& st, const MuseGlimmerConfig& cfg) {
     int H = cfg.hidden_size, I = cfg.intermediate_size;
     int64_t total_n = 0, dead_n = 0;
@@ -393,6 +450,28 @@ int run_muse_glimmer_quantize(const std::string& input_dir, const std::string& o
     css << cifs.rdbuf();
     std::string raw_cfg_json = css.str();
 
+    // Auto-discover companion DFlash-2 assistant directory (<input>-assistant) for optional packing
+    std::string dflash_dir;
+    {
+        const char* no_df = std::getenv("ROQ_NO_DFLASH");
+        if (!(no_df && no_df[0] == '1')) {
+            std::string clean_in = input_dir;
+            while (clean_in.size() > 1 && clean_in.back() == '/') clean_in.pop_back();
+            std::string cand = clean_in + "-assistant";
+            if (fs::exists(fs::path(cand) / "config.json") && fs::exists(fs::path(cand) / "model.safetensors")) {
+                dflash_dir = cand;
+                std::ifstream difs((fs::path(cand) / "config.json").string());
+                std::ostringstream dss;
+                dss << difs.rdbuf();
+                size_t rbrace = raw_cfg_json.rfind('}');
+                if (rbrace != std::string::npos) {
+                    raw_cfg_json = raw_cfg_json.substr(0, rbrace) + ",\n  \"dflash\": " + dss.str() + "\n}\n";
+                }
+                printf("[MuseGlimmer-Quant] Discovered DFlash-2 drafter: %s\n", dflash_dir.c_str());
+            }
+        }
+    }
+
     MuseGlimmerConfig cfg = MuseGlimmerConfig::from_json_string(raw_cfg_json);
     SafeTensorsDir st(input_dir);
     printf("[MuseGlimmer-Quant] Loaded SafeTensors (%zu tensors) for %s (%dL dense 3:1 SWA-2048/NoPE, H=%d, I=%d)\n",
@@ -454,8 +533,10 @@ int run_muse_glimmer_quantize(const std::string& input_dir, const std::string& o
         auto ts = std::chrono::steady_clock::now();
         std::string out_path = (fs::path(output_dir) / ("muse-glimmer-30b-" + rec.suffix + ".roq")).string();
         bool has_vision = include_vision && st.has_tensor("model.vision_tower.patch_embedder.patch_embedding.weight");
+        bool has_dflash = !dflash_dir.empty();
         uint32_t flags = ROQ_FLAG_GFX1201_SWIZZLED | ROQ_FLAG_HAS_CODEBOOKS | ROQ_FLAG_QT_V2 |
-                         (has_vision ? ROQ_FLAG_HAS_VISION : 0u);
+                         (has_vision ? ROQ_FLAG_HAS_VISION : 0u) |
+                         (has_dflash ? ROQ_FLAG_HAS_MTP : 0u);
         printf("\n=== Quantizing Muse-Glimmer-1.5-30B Tier: ROQ-%s (v3=%s) -> %s ===\n",
                rec.suffix.c_str(), use_coreq ? "CoreQ+MCKP+Stage1" : "QT-v2/v3", out_path.c_str());
 
@@ -755,6 +836,7 @@ int run_muse_glimmer_quantize(const std::string& input_dir, const std::string& o
             ROQ_HIP_CHECK(hipFree(d_wn));
 
             if (has_vision) write_muse_glimmer_vision_to_roq(writer, st, dev_cb[0], 0);
+            if (has_dflash) write_muse_glimmer_dflash_to_roq(writer, dflash_dir, dev_cb[0], num_gpus);
             writer.finalize();
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
             double bytes_f = static_cast<double>(fs::file_size(out_path));
@@ -793,6 +875,7 @@ int run_muse_glimmer_quantize(const std::string& input_dir, const std::string& o
                 }
             }
             if (has_vision) write_muse_glimmer_vision_to_roq(writer, st, dev_cb[0], 0);
+            if (has_dflash) write_muse_glimmer_dflash_to_roq(writer, dflash_dir, dev_cb[0], num_gpus);
             writer.finalize();
             double bytes_f = static_cast<double>(fs::file_size(out_path));
             printf("  -> Wrote %s (%.2f GB / %.2f GiB) in %.1fs!\n",
@@ -1133,6 +1216,7 @@ int run_muse_glimmer_quantize(const std::string& input_dir, const std::string& o
         ROQ_HIP_CHECK(hipFree(d_x_rot)); ROQ_HIP_CHECK(hipFree(d_split)); ROQ_HIP_CHECK(hipFree(d_w_norm));
 
         if (has_vision) write_muse_glimmer_vision_to_roq(writer, st, dev_cb[0], 0);
+        if (has_dflash) write_muse_glimmer_dflash_to_roq(writer, dflash_dir, dev_cb[0], num_gpus);
         writer.finalize();
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
         double bytes_f = static_cast<double>(fs::file_size(out_path));

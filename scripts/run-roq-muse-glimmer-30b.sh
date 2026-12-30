@@ -52,6 +52,9 @@ Environment variables:
   CONTEXT=1048576        (minimum 262144; dynamic 16K -> CONTEXT growth; 13 global NoPE layers = only 7.0 GB FP8 KV for full 1M ctx!)
   TP=2                   (1 = single AMD R9700 32 GB; 2 = dual AMD R9700 64 GB P2P)
   KV=fp8                 (fp8 | bf16)
+  MTP=1                  (1 = enable native DFlash-2 Block-16 speculative drafting if assistant weights exist; 0 = disable)
+  MTP_STEPS=15           (1..15 speculative draft tokens per block-16 verify step)
+  DRAFT_DIR=             (optional path to Muse-Glimmer-1.5-30B-assistant; auto-discovered from TOKENIZER-assistant)
   MAX_BATCH=16           (1..64 concurrent requests in continuous batching)
   MAX_TOKENS=32768       (default max output tokens when client omits max_tokens)
   HOST=0.0.0.0           (bind address; non-loopback auto-loads ~/.tensorfold/api.key if present)
@@ -79,6 +82,9 @@ if (( CONTEXT < 250000 )); then
 fi
 
 KV="${KV:-fp8}"
+MTP="${MTP:-1}"
+MTP_STEPS="${MTP_STEPS:-15}"
+DRAFT_DIR="${DRAFT_DIR:-}"
 MAX_BATCH="${MAX_BATCH:-16}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 PORT="${PORT:-8080}"
@@ -99,6 +105,14 @@ ARGS=(
   --max-batch "$MAX_BATCH"
   --max-tokens "$MAX_TOKENS"
 )
+if [[ "$MTP" != "0" ]]; then
+  ARGS+=(--mtp "$MTP_STEPS")
+  if [[ -n "$DRAFT_DIR" ]]; then
+    ARGS+=(--draft-from "$DRAFT_DIR")
+  fi
+else
+  ARGS+=(--no-mtp)
+fi
 
 EXTRA_ARGS=("$@")
 if [[ "$REQUIRE_AUTH" != "0" && "$HOST" != "127.0.0.1" && "$HOST" != "localhost" && "$HOST" != "::1" ]]; then
@@ -124,6 +138,7 @@ printf 'Starting ROQ Muse-Glimmer-1.5-30B OpenAI API Server (AMD RDNA 4 gfx1201,
 printf '  Model     : %s (%s)\n' "$MODEL_NAME" "$MODEL"
 printf '  Tokenizer : o200k_base + ATEM (%s)\n' "$TOKENIZER"
 printf '  Context   : %s tokens (dynamic 16K -> %s, 39x SWA-2048 + 13x NoPE KV=%s)\n' "$CONTEXT" "$CONTEXT" "$KV"
+printf '  DFlash-2  : %s (block-16, k=%s)\n' "$([[ "$MTP" != "0" ]] && echo "auto" || echo "OFF")" "$MTP_STEPS"
 printf '  Batching  : continuous batching up to %s concurrent requests\n' "$MAX_BATCH"
 printf '  Max Out   : %s tokens (default when client omits max_tokens)\n' "$MAX_TOKENS"
 printf '  API       : http://%s:%s/v1\n' "$HOST" "$PORT"
