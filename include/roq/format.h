@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace roq {
@@ -345,22 +347,31 @@ private:
     bool finalized_ = false;
 };
 
+class FastFileReader;
+
 class RoqReader {
 public:
     explicit RoqReader(const std::string& path);
     ~RoqReader();
 
+    const std::string& path() const { return path_; }
     const FileHeader& header() const { return header_; }
     const std::string& metadata_json() const { return metadata_json_; }
     const CodebookBundle& codebooks() const { return codebooks_; }
     const std::vector<TensorEntry>& tensors() const { return entries_; }
     const TensorEntry* find_tensor(const std::string& name) const;
     const void* tensor_ptr(const TensorEntry& e) const;
-    // Direct pread() + optional page-cache eviction (avoids 100GB+ mmap bloat on 200GB+ checkpoints!)
+    // Fast smart read: cachestat() -> warm parallel mmap copy OR cold io_uring O_DIRECT (zero page-cache bloat!)
     void read_at(uint64_t file_offset, void* dst, size_t bytes, bool evict_cache = false) const;
+    void read_tensor(const TensorEntry& e, void* dst, bool evict_cache = false) const;
+    void advise_random(const TensorEntry& e) const;
+    void advise_dontneed(const TensorEntry& e) const;
+    const FastFileReader& fast_io() const { return *fast_io_; }
+    size_t file_size() const { return mmap_size_; }
     int  fd() const { return fd_; }
 
 private:
+    std::string path_;
     int fd_ = -1;
     void* mmap_base_ = nullptr;
     size_t mmap_size_ = 0;
@@ -368,6 +379,8 @@ private:
     std::string metadata_json_;
     CodebookBundle codebooks_{};
     std::vector<TensorEntry> entries_;
+    std::unordered_map<std::string, size_t> name_index_;
+    std::unique_ptr<FastFileReader> fast_io_;
 };
 
 // In-place patch FP32 row_scales at offset 0 of specified quantized tensors in an existing .roq file

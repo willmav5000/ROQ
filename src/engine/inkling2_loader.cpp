@@ -4,6 +4,7 @@
 #include "roq/inkling2_runtime.h"
 #include "roq/codecs.h"
 #include "roq/engine_common.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/hip_utils.h"
 #include "roq/safetensors.h"
@@ -697,6 +698,11 @@ void Inkling2Engine::load_roq(const std::string& roq_path, int tp_size,
     init_ranks_and_p2p();
     const CodebookBundle& cb = reader.codebooks();
 
+    // Read-Once O_DIRECT io_uring (cold) / zero-copy mmap (warm) preload!
+    RoqFilePreloader preloader;
+    preloader.preload(reader);
+    auto tptr = [&](const TensorEntry& e) -> const void* { return preloader.ptr(reader, e); };
+
     const int H = cfg_.hidden_size;
     const int I = cfg_.intermediate_size;
     const int E = cfg_.n_routed_experts;
@@ -734,15 +740,15 @@ void Inkling2Engine::load_roq(const std::string& roq_path, int tp_size,
         rk.vocab_start = (r == 0) ? 0 : v_split;
         rk.vocab_count = (r == 0) ? v_split : (V_unpad - v_split);
 
-        rk.tok_emb = upload_raw_matrix(reader.tensor_ptr(e_emb), e_emb.data_bytes, V, H,
+        rk.tok_emb = upload_raw_matrix(tptr(e_emb), e_emb.data_bytes, V, H,
                                        static_cast<Codec>(e_emb.codec), e_emb.hadamard_seed,
                                        rk.device_id, rk.vram_bytes);
-        rk.d_embed_norm = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_enorm)), H, rk.device_id, rk.vram_bytes);
-        rk.d_output_res_q = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_orq)), H, rk.device_id, rk.vram_bytes);
-        rk.d_output_norm = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_onorm)), H, rk.device_id, rk.vram_bytes);
-        rk.d_all_loop_msg_q = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_lmsg)), 48ULL * H, rk.device_id, rk.vram_bytes);
+        rk.d_embed_norm = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_enorm)), H, rk.device_id, rk.vram_bytes);
+        rk.d_output_res_q = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_orq)), H, rk.device_id, rk.vram_bytes);
+        rk.d_output_norm = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_onorm)), H, rk.device_id, rk.vram_bytes);
+        rk.d_all_loop_msg_q = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_lmsg)), 48ULL * H, rk.device_id, rk.vram_bytes);
 
-        auto lm_slice = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_unemb)),
+        auto lm_slice = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_unemb)),
                                           static_cast<Codec>(e_unemb.codec),
                                           static_cast<int>(e_unemb.shape[0]), H,
                                           rk.vocab_start, rk.vocab_count);
@@ -763,9 +769,9 @@ void Inkling2Engine::load_roq(const std::string& roq_path, int tp_size,
             const auto& eg = req(pfx + ".gain_weight");
             for (int r = 0; r < tp_size_; ++r) {
                 auto& c = ranks_[r].loop_ctrls[ci][ri];
-                c.d_down_f16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(ed)), ed.data_bytes / 2, ranks_[r].device_id, ranks_[r].vram_bytes);
-                c.d_forget_f16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(ef)), ef.data_bytes / 2, ranks_[r].device_id, ranks_[r].vram_bytes);
-                c.d_gain_f16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(eg)), eg.data_bytes / 2, ranks_[r].device_id, ranks_[r].vram_bytes);
+                c.d_down_f16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(ed)), ed.data_bytes / 2, ranks_[r].device_id, ranks_[r].vram_bytes);
+                c.d_forget_f16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(ef)), ef.data_bytes / 2, ranks_[r].device_id, ranks_[r].vram_bytes);
+                c.d_gain_f16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(eg)), eg.data_bytes / 2, ranks_[r].device_id, ranks_[r].vram_bytes);
             }
         }
     }
@@ -816,16 +822,16 @@ void Inkling2Engine::load_roq(const std::string& roq_path, int tp_size,
             const int q0 = r * lq;
             const int kv0 = r * lkv;
 
-            if (e_arq) lw.d_attn_res_q = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(*e_arq)), e_arq->data_bytes / 4, rk.device_id, rk.vram_bytes);
-            lw.d_mlp_res_q = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_mrq)), e_mrq.data_bytes / 4, rk.device_id, rk.vram_bytes);
-            lw.d_qkv_norms = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_qkn)), e_qkn.data_bytes / 4, rk.device_id, rk.vram_bytes);
-            lw.d_mlp_norm = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_mn)), e_mn.data_bytes / 4, rk.device_id, rk.vram_bytes);
+            if (e_arq) lw.d_attn_res_q = upload_f32_vec(reinterpret_cast<const float*>(tptr(*e_arq)), e_arq->data_bytes / 4, rk.device_id, rk.vram_bytes);
+            lw.d_mlp_res_q = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_mrq)), e_mrq.data_bytes / 4, rk.device_id, rk.vram_bytes);
+            lw.d_qkv_norms = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_qkn)), e_qkn.data_bytes / 4, rk.device_id, rk.vram_bytes);
+            lw.d_mlp_norm = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_mn)), e_mn.data_bytes / 4, rk.device_id, rk.vram_bytes);
 
             // Stitch sliced wq, wg, wr, ws into a single local QGRS DeviceMatrix!
-            auto sq = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_wq)), qgrs_codec, cfg_.q_dim(), H, q0 * 128, lq * 128);
-            auto sg = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_wg)), qgrs_codec, cfg_.q_dim(), H, q0 * 128, lq * 128);
-            auto sr = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_wr)), qgrs_codec, cfg_.rel_dim(), H, q0 * 16, lq * 16);
-            auto ss = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_ws)), qgrs_codec, cfg_.num_attention_heads, H, q0, lq);
+            auto sq = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_wq)), qgrs_codec, cfg_.q_dim(), H, q0 * 128, lq * 128);
+            auto sg = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_wg)), qgrs_codec, cfg_.q_dim(), H, q0 * 128, lq * 128);
+            auto sr = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_wr)), qgrs_codec, cfg_.rel_dim(), H, q0 * 16, lq * 16);
+            auto ss = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_ws)), qgrs_codec, cfg_.num_attention_heads, H, q0, lq);
 
             int qgrs_rows = lq * (128 + 128 + 16 + 1);
             size_t q_hdr = row_scales_padded_bytes(qgrs_rows, qgrs_codec);
@@ -848,32 +854,32 @@ void Inkling2Engine::load_roq(const std::string& roq_path, int tp_size,
             }
             lw.qgrs = upload_raw_matrix(qgrs_buf.data(), qgrs_buf.size(), qgrs_rows, H, qgrs_codec, qgrs_seed, rk.device_id, rk.vram_bytes);
 
-            auto sk = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_wk)), static_cast<Codec>(e_wk.codec), cfg_.kv_dim(), H, kv0 * 128, lkv * 128);
-            auto sv = slice_matrix_rows(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_wv)), static_cast<Codec>(e_wv.codec), cfg_.kv_dim(), H, kv0 * 128, lkv * 128);
-            auto so = slice_matrix_cols(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_wo)), static_cast<Codec>(e_wo.codec), H, cfg_.q_dim(), q0 * 128, lq * 128);
+            auto sk = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_wk)), static_cast<Codec>(e_wk.codec), cfg_.kv_dim(), H, kv0 * 128, lkv * 128);
+            auto sv = slice_matrix_rows(reinterpret_cast<const uint8_t*>(tptr(e_wv)), static_cast<Codec>(e_wv.codec), cfg_.kv_dim(), H, kv0 * 128, lkv * 128);
+            auto so = slice_matrix_cols(reinterpret_cast<const uint8_t*>(tptr(e_wo)), static_cast<Codec>(e_wo.codec), H, cfg_.q_dim(), q0 * 128, lq * 128);
 
             lw.wk = upload_raw_matrix(sk.data(), sk.size(), lkv * 128, H, static_cast<Codec>(e_wk.codec), e_wk.hadamard_seed, rk.device_id, rk.vram_bytes, (e_wk.flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e_wk.hadamard_seed) : 0u);
             lw.wv = upload_raw_matrix(sv.data(), sv.size(), lkv * 128, H, static_cast<Codec>(e_wv.codec), e_wv.hadamard_seed, rk.device_id, rk.vram_bytes, (e_wv.flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e_wv.hadamard_seed) : 0u);
             lw.wo = upload_raw_matrix(so.data(), so.size(), H, lq * 128, static_cast<Codec>(e_wo.codec), e_wo.hadamard_seed, rk.device_id, rk.vram_bytes, (e_wo.flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e_wo.hadamard_seed) : 0u);
 
-            lw.d_k_sconv = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_ksc)) + static_cast<size_t>(kv0 * 128) * 4, lkv * 128 * 4, rk.device_id, rk.vram_bytes);
-            lw.d_v_sconv = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_vsc)) + static_cast<size_t>(kv0 * 128) * 4, lkv * 128 * 4, rk.device_id, rk.vram_bytes);
-            lw.d_attn_sconv = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_asc)), e_asc.data_bytes / 4, rk.device_id, rk.vram_bytes);
-            lw.d_mlp_sconv = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_msc)), e_msc.data_bytes / 4, rk.device_id, rk.vram_bytes);
+            lw.d_k_sconv = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_ksc)) + static_cast<size_t>(kv0 * 128) * 4, lkv * 128 * 4, rk.device_id, rk.vram_bytes);
+            lw.d_v_sconv = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_vsc)) + static_cast<size_t>(kv0 * 128) * 4, lkv * 128 * 4, rk.device_id, rk.vram_bytes);
+            lw.d_attn_sconv = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_asc)), e_asc.data_bytes / 4, rk.device_id, rk.vram_bytes);
+            lw.d_mlp_sconv = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_msc)), e_msc.data_bytes / 4, rk.device_id, rk.vram_bytes);
             if (is_glob) {
-                lw.d_k_conv_proj = upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(*e_kcp)) + static_cast<size_t>(kv0 * 4) * H, lkv * 4 * H, rk.device_id, rk.vram_bytes);
-                lw.d_v_conv_proj = upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(*e_vcp)) + static_cast<size_t>(kv0 * 4) * H, lkv * 4 * H, rk.device_id, rk.vram_bytes);
+                lw.d_k_conv_proj = upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(*e_kcp)) + static_cast<size_t>(kv0 * 4) * H, lkv * 4 * H, rk.device_id, rk.vram_bytes);
+                lw.d_v_conv_proj = upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(*e_vcp)) + static_cast<size_t>(kv0 * 4) * H, lkv * 4 * H, rk.device_id, rk.vram_bytes);
             }
 
-            lw.d_q_clip = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_qc)) + q0 * 128, lq * 128, rk.device_id, rk.vram_bytes);
-            lw.d_rel_clip = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_rc)) + q0 * 16, lq * 16, rk.device_id, rk.vram_bytes);
-            lw.d_rel_bias = reinterpret_cast<__half*>(upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(e_rb)), e_rb.data_bytes / 2, rk.device_id, rk.vram_bytes));
+            lw.d_q_clip = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_qc)) + q0 * 128, lq * 128, rk.device_id, rk.vram_bytes);
+            lw.d_rel_clip = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_rc)) + q0 * 16, lq * 16, rk.device_id, rk.vram_bytes);
+            lw.d_rel_bias = reinterpret_cast<__half*>(upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(e_rb)), e_rb.data_bytes / 2, rk.device_id, rk.vram_bytes));
 
-            lw.d_router_w_bf16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(reader.tensor_ptr(e_rw)), e_rw.data_bytes / 2, rk.device_id, rk.vram_bytes);
-            lw.d_router_bias = upload_f32_vec(reinterpret_cast<const float*>(reader.tensor_ptr(e_rb2)), e_rb2.data_bytes / 4, rk.device_id, rk.vram_bytes);
+            lw.d_router_w_bf16 = upload_u16_vec(reinterpret_cast<const uint16_t*>(tptr(e_rw)), e_rw.data_bytes / 2, rk.device_id, rk.vram_bytes);
+            lw.d_router_bias = upload_f32_vec(reinterpret_cast<const float*>(tptr(e_rb2)), e_rb2.data_bytes / 4, rk.device_id, rk.vram_bytes);
 
-            auto s13 = slice_experts(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_w13)), static_cast<Codec>(e_w13.codec), E, 2 * I, H, rk.expert_start, rk.local_experts);
-            auto s2  = slice_experts(reinterpret_cast<const uint8_t*>(reader.tensor_ptr(e_w2)),  static_cast<Codec>(e_w2.codec),  E, H, I,     rk.expert_start, rk.local_experts);
+            auto s13 = slice_experts(reinterpret_cast<const uint8_t*>(tptr(e_w13)), static_cast<Codec>(e_w13.codec), E, 2 * I, H, rk.expert_start, rk.local_experts);
+            auto s2  = slice_experts(reinterpret_cast<const uint8_t*>(tptr(e_w2)),  static_cast<Codec>(e_w2.codec),  E, H, I,     rk.expert_start, rk.local_experts);
             lw.w13_experts = upload_raw_matrix(s13.data(), s13.size(), rk.local_experts * 2 * I, H, static_cast<Codec>(e_w13.codec), e_w13.hadamard_seed, rk.device_id, rk.vram_bytes);
             lw.w2_experts  = upload_raw_matrix(s2.data(),  s2.size(),  rk.local_experts * H,     I, static_cast<Codec>(e_w2.codec),  e_w2.hadamard_seed,  rk.device_id, rk.vram_bytes);
         }

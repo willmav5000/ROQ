@@ -3,6 +3,7 @@
 
 #include "roq/muse_glimmer_runtime.h"
 #include "roq/engine_common.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/hip_utils.h"
 #include "roq/quantizer.h"
@@ -627,6 +628,7 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
     int local_kv = cfg_.num_key_value_heads / tp_size_;
     int I_local = I / tp_size_;
 
+    auto t_load0 = std::chrono::steady_clock::now();
     double file_gb = static_cast<double>(fs::file_size(roq_path)) / 1e9;
     printf("[MuseGlimmer] Loading ROQ checkpoint %s (%.2f GB, TP=%d, max_ctx=%d)...\n",
            roq_path.c_str(), file_gb, tp_size_, max_ctx_);
@@ -638,104 +640,371 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
         ROQ_HIP_CHECK(hipStreamCreate(&rs.stream));
         rs.codebooks.upload(rd.codebooks(), r);
         rs.codebooks.use_qt_v2 = (rd.header().flags & ROQ_FLAG_QT_V2) != 0;
-
-        rs.tok_emb = load_roq_mat_mg(rd, "model.language_model.embed_tokens.weight", r, tp_size_, 0, r, rs.vram_bytes, false);
-        rs.d_final_norm = load_roq_vec_mg(rd, "model.language_model.norm.weight", H, r, rs.vram_bytes);
         const int v_split = (tp_size_ == 2) ? ((cfg_.vocab_size / 2) & ~127) : cfg_.vocab_size;
         rs.vocab_start = (r == 0) ? 0 : v_split;
         rs.vocab_count = (r == 0) ? v_split : (cfg_.vocab_size - v_split);
-        {
-            const TensorEntry* te_lm = rd.find_tensor("lm_head.weight");
-            if (!te_lm) throw std::runtime_error("MuseGlimmer .roq missing tensor: lm_head.weight");
-            Codec lmc = static_cast<Codec>(te_lm->codec);
-            uint32_t lm_out = (te_lm->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te_lm->hadamard_seed) : 0u;
-            if (tp_size_ == 1) {
-                rs.lm_head = upload_mat_mg(rd.tensor_ptr(*te_lm), te_lm->data_bytes, lmc, te_lm->hadamard_seed,
-                                           cfg_.vocab_size, H, r, rs.vram_bytes, true, lm_out);
-            } else {
-                auto sl = slice_roq_rows(rd.tensor_ptr(*te_lm), cfg_.vocab_size, H, lmc, rs.vocab_start, rs.vocab_count);
-                rs.lm_head = upload_mat_mg(sl.data(), sl.size(), lmc, te_lm->hadamard_seed,
-                                           rs.vocab_count, H, r, rs.vram_bytes, true, lm_out);
-            }
-        }
-
         rs.layers.resize(cfg_.num_hidden_layers);
-        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-            auto& ly = rs.layers[l];
-            ly.is_local = cfg_.is_local_layer[l];
-            ly.rope_theta = cfg_.layer_rope_theta[l];
-            std::string lp = "model.language_model.layers." + std::to_string(l);
+    }
 
-            ly.d_in_norm     = load_roq_vec_mg(rd, lp + ".input_layernorm.weight", H, r, rs.vram_bytes);
-            ly.d_post_attn_n = load_roq_vec_mg(rd, lp + ".post_attention_layernorm.weight", H, r, rs.vram_bytes);
-            ly.d_pre_ffn_n   = load_roq_vec_mg(rd, lp + ".pre_feedforward_layernorm.weight", H, r, rs.vram_bytes);
-            ly.d_post_ffn_n  = load_roq_vec_mg(rd, lp + ".post_feedforward_layernorm.weight", H, r, rs.vram_bytes);
+    // Plan ALL direct zero-copy transfers (replicated + ROQ-FT row-sliced/fused) & Read-Once CPU-sliced tasks!
+    enum class MgCpuKind : uint8_t { VEC_BF16_REP, MAT_ROW_SLICE, MAT_COL_SLICE, MAT_SOA_REP };
+    struct MgCpuTask {
+        const TensorEntry* te = nullptr;
+        MgCpuKind kind = MgCpuKind::MAT_COL_SLICE;
+        void* d_dst[2] = {nullptr, nullptr};
+        int start[2]   = {0, 0};
+        int count[2]   = {0, 0};
+        int rows = 0, cols = 0;
+        Codec codec = Codec::FP32;
+        bool needs_soa = false;
+    };
+    std::vector<DirectGpuTransfer> direct_xfers;
+    direct_xfers.reserve(2048);
+    std::vector<MgCpuTask> cpu_tasks;
+    std::vector<PrefetchJob> cpu_jobs;
+    cpu_tasks.reserve(512);
+    cpu_jobs.reserve(512);
 
-            int q0 = r * local_q * 128, qn = local_q * 128;
-            int kv0 = r * local_kv * 128, kvn = local_kv * 128;
-            const auto* te_q = rd.find_tensor(lp + ".self_attn.q_proj.weight");
-            const auto* te_k = rd.find_tensor(lp + ".self_attn.k_proj.weight");
-            const auto* te_v = rd.find_tensor(lp + ".self_attn.v_proj.weight");
-            const auto* te_g = rd.find_tensor(lp + ".self_attn.gate_proj.weight");
-            bool same_qkvg = te_q && te_k && te_v && te_g &&
-                             te_q->codec == te_k->codec && te_q->codec == te_v->codec && te_q->codec == te_g->codec &&
-                             te_q->hadamard_seed == te_k->hadamard_seed && te_q->hadamard_seed == te_v->hadamard_seed &&
-                             te_q->hadamard_seed == te_g->hadamard_seed &&
-                             ((te_q->flags & TENSOR_FLAG_FWHT_OUT) == (te_k->flags & TENSOR_FLAG_FWHT_OUT)) &&
-                             ((te_q->flags & TENSOR_FLAG_FWHT_OUT) == (te_v->flags & TENSOR_FLAG_FWHT_OUT)) &&
-                             ((te_q->flags & TENSOR_FLAG_FWHT_OUT) == (te_g->flags & TENSOR_FLAG_FWHT_OUT));
-            if (same_qkvg) {
-                ly.split_qkvg = false;
-                ly.fused_kv_in_split = false;
-                ly.qkvg_fused = load_roq_fused_mg(rd, {
-                    {lp + ".self_attn.q_proj.weight", q0, qn},
-                    {lp + ".self_attn.k_proj.weight", kv0, kvn},
-                    {lp + ".self_attn.v_proj.weight", kv0, kvn},
-                    {lp + ".self_attn.gate_proj.weight", q0, qn},
-                }, H, r, rs.vram_bytes);
-            } else {
-                ly.split_qkvg = true;
-                ly.wq = load_roq_mat_mg(rd, lp + ".self_attn.q_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                bool same_kv = te_k && te_v && te_k->codec == te_v->codec &&
-                               te_k->hadamard_seed == te_v->hadamard_seed &&
-                               ((te_k->flags & TENSOR_FLAG_FWHT_OUT) == (te_v->flags & TENSOR_FLAG_FWHT_OUT));
-                if (same_kv) {
-                    ly.fused_kv_in_split = true;
-                    ly.wkv = load_roq_fused_mg(rd, {
-                        {lp + ".self_attn.k_proj.weight", kv0, kvn},
-                        {lp + ".self_attn.v_proj.weight", kv0, kvn},
-                    }, H, r, rs.vram_bytes);
-                } else {
-                    ly.fused_kv_in_split = false;
-                    ly.wk = load_roq_mat_mg(rd, lp + ".self_attn.k_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                    ly.wv = load_roq_mat_mg(rd, lp + ".self_attn.v_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                }
-                ly.wg = load_roq_mat_mg(rd, lp + ".self_attn.gate_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-            }
-            ly.wo = load_roq_mat_mg(rd, lp + ".self_attn.o_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+    auto req_te = [&](const std::string& name) -> const TensorEntry* {
+        const TensorEntry* te = rd.find_tensor(name);
+        if (!te) throw std::runtime_error("MuseGlimmer .roq missing tensor: " + name);
+        return te;
+    };
 
-            int i0 = r * I_local;
-            const auto* te_mg = rd.find_tensor(lp + ".mlp.gate_proj.weight");
-            const auto* te_mu = rd.find_tensor(lp + ".mlp.up_proj.weight");
-            bool same_mlp = te_mg && te_mu && te_mg->codec == te_mu->codec &&
-                            te_mg->hadamard_seed == te_mu->hadamard_seed &&
-                            ((te_mg->flags & TENSOR_FLAG_FWHT_OUT) == (te_mu->flags & TENSOR_FLAG_FWHT_OUT));
-            if (same_mlp) {
-                ly.split_mlp_gu = false;
-                ly.mlp_gate_up = load_roq_fused_mg(rd, {
-                    {lp + ".mlp.gate_proj.weight", i0, I_local},
-                    {lp + ".mlp.up_proj.weight",   i0, I_local},
-                }, H, r, rs.vram_bytes);
-            } else {
-                ly.split_mlp_gu = true;
-                ly.mlp_gate = load_roq_mat_mg(rd, lp + ".mlp.gate_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                ly.mlp_up   = load_roq_mat_mg(rd, lp + ".mlp.up_proj.weight",   r, tp_size_, 1, r, rs.vram_bytes, true);
-            }
-            ly.mlp_down = load_roq_mat_mg(rd, lp + ".mlp.down_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+    auto plan_vec_rep = [&](const std::string& name, int cnt, float*& out0, float** out1) {
+        const TensorEntry* te = req_te(name);
+        size_t b = static_cast<size_t>(cnt) * sizeof(float);
+        float* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            ROQ_HIP_CHECK(hipMalloc(&dp[r], b));
+            ranks_[r].vram_bytes += b;
         }
+        out0 = dp[0];
+        if (out1 && tp_size_ == 2) *out1 = dp[1];
+        if (static_cast<Codec>(te->codec) == Codec::FP32) {
+            direct_xfers.push_back({te->data_offset, b, dp[0], (tp_size_ == 2 ? dp[1] : nullptr), 0, 1, false, false});
+        } else {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            MgCpuTask t;
+            t.te = te; t.kind = MgCpuKind::VEC_BF16_REP;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1]; t.count[0] = cnt;
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({te->data_offset, te->data_bytes, tag});
+        }
+    };
 
-        rs.scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, r);
-        printf("[MuseGlimmer] Rank %d loaded (%.2f GiB VRAM)\n", r, rs.vram_bytes / (1024.0 * 1024.0 * 1024.0));
+    auto plan_mat_rep = [&](const std::string& name, DeviceMatrix& m0, DeviceMatrix* m1, bool allow_soa) {
+        const TensorEntry* te = req_te(name);
+        Codec c = static_cast<Codec>(te->codec);
+        int rows = static_cast<int>(te->shape[0]), cols = static_cast<int>(te->shape[1]);
+        uint32_t out_seed = (te->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te->hadamard_seed) : 0u;
+        bool soa = allow_soa && codec_supports_soa(c) && (cols % 128 == 0);
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.codec = c; dst.hadamard_seed = te->hadamard_seed; dst.out_fwht_seed = out_seed;
+            dst.rows = rows; dst.cols = cols; dst.bytes = te->data_bytes; dst.is_soa = soa;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, dst.bytes));
+            dp[r] = dst.d_ptr;
+            ranks_[r].vram_bytes += dst.bytes;
+        }
+        if (!soa) {
+            direct_xfers.push_back({te->data_offset, te->data_bytes, dp[0], (tp_size_ == 2 ? dp[1] : nullptr), 0, 1, false, false});
+        } else {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            MgCpuTask t;
+            t.te = te; t.kind = MgCpuKind::MAT_SOA_REP;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1]; t.rows = rows; t.cols = cols; t.codec = c; t.needs_soa = true;
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({te->data_offset, te->data_bytes, tag});
+        }
+    };
+
+    auto plan_mat_row_split = [&](const std::string& name, int st0, int cnt0, int st1, int cnt1,
+                                  DeviceMatrix& m0, DeviceMatrix* m1, bool allow_soa) {
+        const TensorEntry* te = req_te(name);
+        Codec c = static_cast<Codec>(te->codec);
+        int full_r = static_cast<int>(te->shape[0]), cols = static_cast<int>(te->shape[1]);
+        if (tp_size_ == 1 && st0 == 0 && cnt0 == full_r) {
+            plan_mat_rep(name, m0, nullptr, allow_soa);
+            return;
+        }
+        uint32_t out_seed = (te->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te->hadamard_seed) : 0u;
+        bool soa = allow_soa && codec_supports_soa(c) && (cols % 128 == 0);
+        bool direct_ok = !soa && (c == Codec::BF16 || c == Codec::FP32 || is_ft_codec(c));
+        int sts[2] = {st0, st1}, cnts[2] = {cnt0, cnt1};
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.codec = c; dst.hadamard_seed = te->hadamard_seed; dst.out_fwht_seed = out_seed;
+            dst.rows = cnts[r]; dst.cols = cols;
+            dst.bytes = matrix_payload_bytes(cnts[r], cols, c);
+            dst.is_soa = soa;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, dst.bytes));
+            dp[r] = dst.d_ptr;
+            ranks_[r].vram_bytes += dst.bytes;
+            if (direct_ok) {
+                if (c == Codec::BF16 || c == Codec::FP32) {
+                    size_t eb = (c == Codec::BF16) ? 2u : 4u;
+                    direct_xfers.push_back({te->data_offset + static_cast<uint64_t>(sts[r]) * cols * eb,
+                                            static_cast<size_t>(cnts[r]) * cols * eb, dp[r], nullptr, r, 1, false, false});
+                } else {
+                    size_t src_rs = row_scales_padded_bytes(full_r, c);
+                    size_t dst_rs = row_scales_padded_bytes(cnts[r], c);
+                    size_t sc_b   = static_cast<size_t>(cnts[r]) * sizeof(float);
+                    if (sc_b < dst_rs) {
+                        ROQ_HIP_CHECK(hipMemset(static_cast<uint8_t*>(dp[r]) + sc_b, 0, dst_rs - sc_b));
+                    }
+                    size_t trow_b = static_cast<size_t>(cols / 16) * ft_tile_bytes(c);
+                    direct_xfers.push_back({te->data_offset + static_cast<uint64_t>(sts[r]) * sizeof(float),
+                                            sc_b, dp[r], nullptr, r, 1, false, false});
+                    direct_xfers.push_back({te->data_offset + src_rs + static_cast<size_t>(sts[r] / 16) * trow_b,
+                                            static_cast<size_t>(cnts[r] / 16) * trow_b,
+                                            static_cast<uint8_t*>(dp[r]) + dst_rs, nullptr, r, 1, false, false});
+                }
+            }
+        }
+        if (!direct_ok) {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            MgCpuTask t;
+            t.te = te; t.kind = MgCpuKind::MAT_ROW_SLICE;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+            t.start[0] = st0; t.count[0] = cnt0; t.start[1] = st1; t.count[1] = cnt1;
+            t.rows = full_r; t.cols = cols; t.codec = c; t.needs_soa = soa;
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({te->data_offset, te->data_bytes, tag});
+        }
+    };
+
+    auto plan_mat_col_split = [&](const std::string& name, DeviceMatrix& m0, DeviceMatrix* m1, bool allow_soa) {
+        const TensorEntry* te = req_te(name);
+        Codec c = static_cast<Codec>(te->codec);
+        int rows = static_cast<int>(te->shape[0]), full_c = static_cast<int>(te->shape[1]);
+        if (tp_size_ == 1) {
+            plan_mat_rep(name, m0, nullptr, allow_soa);
+            return;
+        }
+        int cl = full_c / tp_size_;
+        uint32_t out_seed = (te->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te->hadamard_seed) : 0u;
+        bool soa = allow_soa && codec_supports_soa(c) && (cl % 128 == 0);
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.codec = c; dst.hadamard_seed = te->hadamard_seed; dst.out_fwht_seed = out_seed;
+            dst.rows = rows; dst.cols = cl;
+            dst.bytes = matrix_payload_bytes(rows, cl, c);
+            dst.is_soa = soa;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, dst.bytes));
+            dp[r] = dst.d_ptr;
+            ranks_[r].vram_bytes += dst.bytes;
+        }
+        uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+        MgCpuTask t;
+        t.te = te; t.kind = MgCpuKind::MAT_COL_SLICE;
+        t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+        t.start[0] = 0; t.count[0] = cl; t.start[1] = cl; t.count[1] = cl;
+        t.rows = rows; t.cols = full_c; t.codec = c; t.needs_soa = soa;
+        cpu_tasks.push_back(t);
+        cpu_jobs.push_back({te->data_offset, te->data_bytes, tag});
+    };
+
+    // Zero-CPU-copy fused row planner for ROQ-FT (falls back cleanly to load_roq_fused_mg for legacy v3)
+    auto plan_fused_rows = [&](const std::vector<std::tuple<std::string, int, int>>& parts_r0,
+                               const std::vector<std::tuple<std::string, int, int>>& parts_r1,
+                               int cols, DeviceMatrix& m0, DeviceMatrix* m1) {
+        const TensorEntry* te0 = req_te(std::get<0>(parts_r0[0]));
+        Codec c = static_cast<Codec>(te0->codec);
+        if (!is_ft_codec(c)) {
+            m0 = load_roq_fused_mg(rd, parts_r0, cols, 0, ranks_[0].vram_bytes);
+            if (m1 && tp_size_ == 2) *m1 = load_roq_fused_mg(rd, parts_r1, cols, 1, ranks_[1].vram_bytes);
+            return;
+        }
+        uint32_t seed = te0->hadamard_seed;
+        uint32_t out_seed = (te0->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(seed) : 0u;
+        size_t trow_b = static_cast<size_t>(cols / 16) * ft_tile_bytes(c);
+        for (int r = 0; r < tp_size_; ++r) {
+            const auto& parts = (r == 0) ? parts_r0 : parts_r1;
+            int tot_r = 0;
+            for (const auto& p : parts) tot_r += std::get<2>(p);
+            size_t dst_rs = row_scales_padded_bytes(tot_r, c);
+            size_t total_b = matrix_payload_bytes(tot_r, cols, c);
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.codec = c; dst.hadamard_seed = seed; dst.out_fwht_seed = out_seed;
+            dst.rows = tot_r; dst.cols = cols; dst.bytes = total_b; dst.is_soa = false;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, total_b));
+            ranks_[r].vram_bytes += total_b;
+            if (static_cast<size_t>(tot_r) * sizeof(float) < dst_rs) {
+                ROQ_HIP_CHECK(hipMemset(static_cast<uint8_t*>(dst.d_ptr) + static_cast<size_t>(tot_r) * sizeof(float),
+                                        0, dst_rs - static_cast<size_t>(tot_r) * sizeof(float)));
+            }
+            int cur_r = 0;
+            for (const auto& p : parts) {
+                const TensorEntry* te = req_te(std::get<0>(p));
+                int r0 = std::get<1>(p), rn = std::get<2>(p);
+                int full_r = static_cast<int>(te->shape[0]);
+                size_t src_rs = row_scales_padded_bytes(full_r, c);
+                direct_xfers.push_back({te->data_offset + static_cast<uint64_t>(r0) * sizeof(float),
+                                        static_cast<size_t>(rn) * sizeof(float),
+                                        static_cast<uint8_t*>(dst.d_ptr) + static_cast<size_t>(cur_r) * sizeof(float),
+                                        nullptr, r, 1, false, false});
+                direct_xfers.push_back({te->data_offset + src_rs + static_cast<size_t>(r0 / 16) * trow_b,
+                                        static_cast<size_t>(rn / 16) * trow_b,
+                                        static_cast<uint8_t*>(dst.d_ptr) + dst_rs + static_cast<size_t>(cur_r / 16) * trow_b,
+                                        nullptr, r, 1, false, false});
+                cur_r += rn;
+            }
+        }
+    };
+
+    auto* rk1 = (tp_size_ == 2) ? &ranks_[1] : nullptr;
+    plan_mat_rep("model.language_model.embed_tokens.weight", ranks_[0].tok_emb, rk1 ? &rk1->tok_emb : nullptr, false);
+    plan_vec_rep("model.language_model.norm.weight", H, ranks_[0].d_final_norm, rk1 ? &rk1->d_final_norm : nullptr);
+    plan_mat_row_split("lm_head.weight",
+                       ranks_[0].vocab_start, ranks_[0].vocab_count,
+                       rk1 ? rk1->vocab_start : 0, rk1 ? rk1->vocab_count : 0,
+                       ranks_[0].lm_head, rk1 ? &rk1->lm_head : nullptr, true);
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        std::string lp = "model.language_model.layers." + std::to_string(l);
+        for (int r = 0; r < tp_size_; ++r) {
+            ranks_[r].layers[l].is_local = cfg_.is_local_layer[l];
+            ranks_[r].layers[l].rope_theta = cfg_.layer_rope_theta[l];
+        }
+        auto& ly0 = ranks_[0].layers[l];
+        auto* ly1 = rk1 ? &rk1->layers[l] : nullptr;
+
+        plan_vec_rep(lp + ".input_layernorm.weight",            H, ly0.d_in_norm,     ly1 ? &ly1->d_in_norm : nullptr);
+        plan_vec_rep(lp + ".post_attention_layernorm.weight",   H, ly0.d_post_attn_n, ly1 ? &ly1->d_post_attn_n : nullptr);
+        plan_vec_rep(lp + ".pre_feedforward_layernorm.weight",  H, ly0.d_pre_ffn_n,   ly1 ? &ly1->d_pre_ffn_n : nullptr);
+        plan_vec_rep(lp + ".post_feedforward_layernorm.weight", H, ly0.d_post_ffn_n,  ly1 ? &ly1->d_post_ffn_n : nullptr);
+
+        int qn = local_q * 128, kvn = local_kv * 128;
+        const auto* te_q = rd.find_tensor(lp + ".self_attn.q_proj.weight");
+        const auto* te_k = rd.find_tensor(lp + ".self_attn.k_proj.weight");
+        const auto* te_v = rd.find_tensor(lp + ".self_attn.v_proj.weight");
+        const auto* te_g = rd.find_tensor(lp + ".self_attn.gate_proj.weight");
+        bool same_qkvg = te_q && te_k && te_v && te_g &&
+                         te_q->codec == te_k->codec && te_q->codec == te_v->codec && te_q->codec == te_g->codec &&
+                         te_q->hadamard_seed == te_k->hadamard_seed && te_q->hadamard_seed == te_v->hadamard_seed &&
+                         te_q->hadamard_seed == te_g->hadamard_seed &&
+                         ((te_q->flags & TENSOR_FLAG_FWHT_OUT) == (te_k->flags & TENSOR_FLAG_FWHT_OUT)) &&
+                         ((te_q->flags & TENSOR_FLAG_FWHT_OUT) == (te_v->flags & TENSOR_FLAG_FWHT_OUT)) &&
+                         ((te_q->flags & TENSOR_FLAG_FWHT_OUT) == (te_g->flags & TENSOR_FLAG_FWHT_OUT));
+        if (same_qkvg) {
+            ly0.split_qkvg = false; ly0.fused_kv_in_split = false;
+            if (ly1) { ly1->split_qkvg = false; ly1->fused_kv_in_split = false; }
+            plan_fused_rows(
+                {{lp + ".self_attn.q_proj.weight", 0, qn}, {lp + ".self_attn.k_proj.weight", 0, kvn},
+                 {lp + ".self_attn.v_proj.weight", 0, kvn}, {lp + ".self_attn.gate_proj.weight", 0, qn}},
+                {{lp + ".self_attn.q_proj.weight", qn, qn}, {lp + ".self_attn.k_proj.weight", kvn, kvn},
+                 {lp + ".self_attn.v_proj.weight", kvn, kvn}, {lp + ".self_attn.gate_proj.weight", qn, qn}},
+                H, ly0.qkvg_fused, ly1 ? &ly1->qkvg_fused : nullptr);
+        } else {
+            ly0.split_qkvg = true; if (ly1) ly1->split_qkvg = true;
+            plan_mat_row_split(lp + ".self_attn.q_proj.weight", 0, qn, qn, qn, ly0.wq, ly1 ? &ly1->wq : nullptr, true);
+            bool same_kv = te_k && te_v && te_k->codec == te_v->codec &&
+                           te_k->hadamard_seed == te_v->hadamard_seed &&
+                           ((te_k->flags & TENSOR_FLAG_FWHT_OUT) == (te_v->flags & TENSOR_FLAG_FWHT_OUT));
+            if (same_kv) {
+                ly0.fused_kv_in_split = true; if (ly1) ly1->fused_kv_in_split = true;
+                plan_fused_rows(
+                    {{lp + ".self_attn.k_proj.weight", 0, kvn}, {lp + ".self_attn.v_proj.weight", 0, kvn}},
+                    {{lp + ".self_attn.k_proj.weight", kvn, kvn}, {lp + ".self_attn.v_proj.weight", kvn, kvn}},
+                    H, ly0.wkv, ly1 ? &ly1->wkv : nullptr);
+            } else {
+                ly0.fused_kv_in_split = false; if (ly1) ly1->fused_kv_in_split = false;
+                plan_mat_row_split(lp + ".self_attn.k_proj.weight", 0, kvn, kvn, kvn, ly0.wk, ly1 ? &ly1->wk : nullptr, true);
+                plan_mat_row_split(lp + ".self_attn.v_proj.weight", 0, kvn, kvn, kvn, ly0.wv, ly1 ? &ly1->wv : nullptr, true);
+            }
+            plan_mat_row_split(lp + ".self_attn.gate_proj.weight", 0, qn, qn, qn, ly0.wg, ly1 ? &ly1->wg : nullptr, true);
+        }
+        plan_mat_col_split(lp + ".self_attn.o_proj.weight", ly0.wo, ly1 ? &ly1->wo : nullptr, true);
+
+        const auto* te_mg = rd.find_tensor(lp + ".mlp.gate_proj.weight");
+        const auto* te_mu = rd.find_tensor(lp + ".mlp.up_proj.weight");
+        bool same_mlp = te_mg && te_mu && te_mg->codec == te_mu->codec &&
+                        te_mg->hadamard_seed == te_mu->hadamard_seed &&
+                        ((te_mg->flags & TENSOR_FLAG_FWHT_OUT) == (te_mu->flags & TENSOR_FLAG_FWHT_OUT));
+        if (same_mlp) {
+            ly0.split_mlp_gu = false; if (ly1) ly1->split_mlp_gu = false;
+            plan_fused_rows(
+                {{lp + ".mlp.gate_proj.weight", 0, I_local}, {lp + ".mlp.up_proj.weight", 0, I_local}},
+                {{lp + ".mlp.gate_proj.weight", I_local, I_local}, {lp + ".mlp.up_proj.weight", I_local, I_local}},
+                H, ly0.mlp_gate_up, ly1 ? &ly1->mlp_gate_up : nullptr);
+        } else {
+            ly0.split_mlp_gu = true; if (ly1) ly1->split_mlp_gu = true;
+            plan_mat_row_split(lp + ".mlp.gate_proj.weight", 0, I_local, I_local, I_local, ly0.mlp_gate, ly1 ? &ly1->mlp_gate : nullptr, true);
+            plan_mat_row_split(lp + ".mlp.up_proj.weight",   0, I_local, I_local, I_local, ly0.mlp_up,   ly1 ? &ly1->mlp_up : nullptr, true);
+        }
+        plan_mat_col_split(lp + ".mlp.down_proj.weight", ly0.mlp_down, ly1 ? &ly1->mlp_down : nullptr, true);
+    }
+
+    // Execute Stage A (Zero-Copy Zero-Drain Direct NVMe -> Dual-GPU) & Stage B (Read-Once Col-Sliced)!
+    DualGpuAsyncUploader uploader(tp_size_);
+    TransferStats st_direct = uploader.stream_batch(rd.fast_io(), std::move(direct_xfers));
+    TransferStats st_cpu{};
+    if (!cpu_jobs.empty()) {
+        st_cpu = RoqPrefetchPipeline::run(rd.fast_io(), std::move(cpu_jobs),
+            [&](const PrefetchJob& j, const uint8_t* data, size_t bytes) {
+                const auto& t = cpu_tasks[j.tag];
+                if (t.kind == MgCpuKind::VEC_BF16_REP) {
+                    std::vector<float> tmp(static_cast<size_t>(t.count[0]));
+                    const uint16_t* bp = reinterpret_cast<const uint16_t*>(data);
+                    for (int k = 0; k < t.count[0]; ++k) {
+                        uint32_t u = static_cast<uint32_t>(bp[k]) << 16;
+                        std::memcpy(&tmp[k], &u, 4);
+                    }
+                    uploader.upload_host_replicated_async(t.d_dst[0], t.d_dst[1], tmp.data(), tmp.size() * 4);
+                } else if (t.kind == MgCpuKind::MAT_SOA_REP) {
+                    std::vector<uint8_t> soa(bytes);
+                    parallel_memcpy(soa.data(), data, bytes);
+                    repack_matrix_aos_to_soa(soa.data(), t.rows, t.cols, t.codec);
+                    uploader.upload_host_replicated_async(t.d_dst[0], t.d_dst[1], soa.data(), bytes);
+                } else if (t.kind == MgCpuKind::MAT_ROW_SLICE) {
+                    for (int r = 0; r < tp_size_; ++r) {
+                        auto sl = slice_roq_rows(data, t.rows, t.cols, t.codec, t.start[r], t.count[r]);
+                        if (t.needs_soa) repack_matrix_aos_to_soa(sl.data(), t.count[r], t.cols, t.codec);
+                        uploader.upload_host_async(r, t.d_dst[r], sl.data(), sl.size());
+                    }
+                } else if (t.kind == MgCpuKind::MAT_COL_SLICE) {
+                    // Slice BOTH Rank 0 & Rank 1 concurrently from the SINGLE prefetched tensor, then interleave DMA!
+                    std::vector<uint8_t> sl0, sl1;
+                    if (tp_size_ == 2) {
+                        std::thread th1([&]() {
+                            sl1 = slice_roq_cols(data, t.rows, t.cols, t.codec, t.start[1], t.count[1]);
+                            if (t.needs_soa) repack_matrix_aos_to_soa(sl1.data(), t.rows, t.count[1], t.codec);
+                        });
+                        sl0 = slice_roq_cols(data, t.rows, t.cols, t.codec, t.start[0], t.count[0]);
+                        if (t.needs_soa) repack_matrix_aos_to_soa(sl0.data(), t.rows, t.count[0], t.codec);
+                        th1.join();
+                        uploader.upload_host_pair_async(t.d_dst[0], sl0.data(), sl0.size(),
+                                                        t.d_dst[1], sl1.data(), sl1.size());
+                    } else {
+                        sl0 = slice_roq_cols(data, t.rows, t.cols, t.codec, t.start[0], t.count[0]);
+                        if (t.needs_soa) repack_matrix_aos_to_soa(sl0.data(), t.rows, t.count[0], t.codec);
+                        uploader.upload_host_async(0, t.d_dst[0], sl0.data(), sl0.size());
+                    }
+                }
+            }, 256ULL * 1024 * 1024, true);
+        uploader.sync_all();
+    }
+
+    for (int r = 0; r < tp_size_; ++r) {
+        ranks_[r].scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, r);
+        printf("[MuseGlimmer] Rank %d loaded (%.2f GiB VRAM)\n", r, ranks_[r].vram_bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    {
+        double tot_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+        double io_gb = static_cast<double>(st_direct.total_file_bytes + st_cpu.total_file_bytes) / 1e9;
+        printf("[MuseGlimmer] FastIO: %.2f GB in %.2fs (%.2f GB/s %s)\n",
+               io_gb, tot_sec, io_gb / std::max(tot_sec, 1e-6),
+               st_direct.used_warm_cache ? "WARM-cache" : (st_direct.used_o_direct ? "COLD-uring-direct" : (st_direct.used_io_uring ? "COLD-uring" : "COLD-pread")));
+        fflush(stdout);
     }
 
     if (tp_size_ == 2) {

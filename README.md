@@ -18,8 +18,9 @@ Modern large Mixture-of-Experts (MoE) and long-context models (30B–544B parame
   - **Cross-Architecture GPU Top-64 + Online SumExp Sampling**: All 8 architectures execute exact top-K/top-P stochastic sampling on-GPU (`520 B` D2H per rank instead of full-vocabulary logit transfers and CPU softmax), including Static HIP Graphs for stochastic (`temperature > 0`) single-stream decode.
 - **Full Long-Context Support (`16K → 1,048,576` Tokens)**:
   - Dynamic KV cache growth (minimum `250K`–`1M` context preserved) using **ROQ-KV** (`BF16`, `FP8`, `ROQ-KV4`, `ROQ-KV3`, `ROQ-KV2`) and architecture-native sparse/sliding-window KV caches (DSA, SWA, CSA2).
-- **3-Tier Memory Placement for 400B–544B Models**:
-  - Automatic placement across **GPU VRAM**, **Zero-Copy Pinned Host GTT** (respecting Linux `amdgpu` GTT limits via a single contiguous `hipHostMallocMapped` slab per rank), and **Pinned-Bounce Host Staging** so massive models run smoothly on `2× 32 GB` GPUs without OOM or ROCm staging-pool deadlocks.
+- **3-Tier Memory Placement & Zero-Dependency Fast Weight Loader (`io_uring` + `O_DIRECT` + `cachestat`)**:
+  - Automatic placement across **GPU VRAM**, **Zero-Copy Pinned Host GTT** (respecting Linux `amdgpu` GTT limits via a single contiguous `hipHostMallocMapped` slab per rank), and **Pinned-Bounce Host Staging** so 220B–544B models run smoothly on `2× 32 GB` GPUs without OOM or ROCm staging-pool deadlocks.
+  - Pure Linux syscall **`io_uring` (`QD=64`, `O_DIRECT`) + `SYS_cachestat` warm-cache oracle + persistent `256 MiB` pinned DMA ring + Read-Once Multi-GPU fan-out** across all 8 architectures (`10–47×` faster cold/warm checkpoint startup with zero OS page-cache bloat on cold loads; override via `ROQ_IO_MODE=auto|uring|mmap|pread`).
 - **Native Speculative Decoding, Full Omni-Modality (Vision, Video, Audio Input & 24 kHz Speech Output), Universal Media Auto-Conversion & Agent Tool-Calling**:
   - Lossless **Multi-Token Prediction (MTP)** with O(1) state rollback, native **RDNA 4 `ROQ-FP8M` vision, video & audio encoding** across all multimodal architectures (`qwen4` 27L ViT, `mistral5` 30L Pixtral ViT, `muse_glimmer` 50L ViT-G/14 + native temporal-2 video, `deepseek_v4` 32L ViT + 3×3 aligner, `lfm3` 14L Hybrid Conv2d/Axial-RoPE ViT + 17L LFM2 Audio Encoder + 3L MaskGIT Depth Decoder + 8L LiquidCodec 24 kHz WAV speech output, `lfm2` 27L SigLIP2-SO400M/16 Vision Tower) with automatic SafeTensors runtime attachment, universal zero-Python **Image / Video / Audio decoding & automatic model-spec adaptation** (JPEG + EXIF auto-orient, PNG, WebP, GIF, HEIC/HEIF, AVIF, TIFF, BMP, TGA, PSD, HDR, PNM; MP4/WebM/MKV/MOV/AVI/Animated GIF uniform frame extraction; WAV/MP3/FLAC/OGG/Opus/M4A/AAC/AIFF auto-resampling & downmixing), continuous batching (`B = 1..64`), prefix KV caching, and native tool-calling / reasoning parsers per model family.
 - **Clean Multi-Architecture Plug-In Registry (`ModelRegistry`)**:
@@ -107,7 +108,7 @@ cmake -B build -S . -G Ninja \
 # Build all binaries and unit tests
 cmake --build build -j$(nproc)
 
-# Verify kernels, codecs, media auto-conversion, multimodal vision, all 8 architecture ops, P2P AllReduce, and multi-arch registry (13 tests)
+# Verify kernels, codecs, fast I/O loader, media auto-conversion, multimodal vision, all 8 architecture ops, P2P AllReduce, and multi-arch registry (14 tests)
 ctest --test-dir build --output-on-failure
 ```
 
@@ -346,6 +347,7 @@ Pass `--help` to any script to view all supported environment variables (`BIN`, 
 All head-to-head benchmark tables, raw evaluation logs, per-task JSON results, and visual SVG charts comparing every ROQ tier directly against official unquantized/native checkpoints — covering **HumanEval, GSM8K, MMLU-Pro, GPQA-Diamond, AIME 2025, Agent Tool-Calling, exact full-vocabulary multi-domain KL / Top-1 / Top-5 / `%ΔPPL`, batched throughput, and live `256K → 1,048,576` (1M) context verification** — are maintained in the **`benchmarks/`** directory:
 
 - **[Benchmarks Index & Visual Graphs](benchmarks/README.md)**
+- **[Fast Weight Loader Report (`io_uring` `O_DIRECT` + `cachestat` Cold/Warm Load Speedups)](benchmarks/fast_io_loader.md)**
 - **[LiquidAI LFM3-Omni-2B Report (Text + Vision/Video + Audio In/Out)](benchmarks/lfm3_omni_2b_results.md)**
 - **[LiquidAI LFM2 / LFM2.5 Family Report (1.2B Dense, 3B SigLIP2 VL, 8B-A1B 32E MoE)](benchmarks/lfm2_results.md)**
 - **[DeepSeek-V4.1-Flash-1214 Report (`544B`)](benchmarks/deepseek_v41_flash_results.md)**
@@ -365,14 +367,14 @@ To reproduce benchmarks locally on your own hardware, see the commands in [bench
 ├── CMakeLists.txt             # C++20 / HIP gfx1201 build & CTest configuration
 ├── include/roq/               # Public headers: codecs, .roq container, kernels, runtime, registry
 ├── src/
-│   ├── common/                # .roq I/O, SafeTensors reader, codebooks, model config parsers
+│   ├── common/                # .roq I/O, io_uring/cachestat fast loader, SafeTensors reader, codebooks, model config parsers
 │   ├── kernels/               # AMD RDNA 4 Wave32 HIP kernels (FWHT, ROQ-FT/QT/L2-L4, WMMA, MoE, P2P)
 │   ├── quantizer/             # Multi-GPU quantizers, Wave32 trellis/LDLQ encoders, Hessian/KL calibrator
 │   ├── engine/                # ModelRegistry, per-architecture loaders & executors, tokenizers, CLI & server
 │   └── bench/                 # roq-bench (KL/PPL, 1M context stress, batching) & kernel microbenchmarks
 ├── scripts/                   # Turnkey OpenAI API server launcher scripts per model family
 ├── tools/                     # Capability benchmark runner (eval_suite.py) & SVG chart generator
-├── tests/                     # 13 CTest GPU/CPU unit tests (codecs, media, multimodal vision, all 8 architecture ops, P2P, registry)
+├── tests/                     # 14 CTest GPU/CPU unit tests (codecs, fast I/O, media, multimodal vision, all 8 architecture ops, P2P, registry)
 ├── third_party/               # Vendored third-party headers (with original licenses preserved)
 ├── benchmarks/                # Full per-model benchmark reports, raw logs, JSONs, and SVG charts
 ├── LICENSE                    # Apache License, Version 2.0

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "roq/engine_common.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/hip_utils.h"
 #include "roq/mistral5_runtime.h"
@@ -9,11 +10,13 @@
 #include "roq/soa_repack.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 
@@ -23,25 +26,29 @@ namespace {
 
 std::atomic<uint64_t> g_m5_state_id_counter{1};
 
-float* upload_fp32(const float* data, size_t n, int dev, size_t& vram) {
+float* upload_fp32(const float* data, size_t n, int dev, size_t& vram, DualGpuAsyncUploader* up = nullptr) {
     ROQ_HIP_CHECK(hipSetDevice(dev));
     float* ptr = nullptr;
     size_t bytes = n * sizeof(float);
     ROQ_HIP_CHECK(hipMalloc(&ptr, bytes));
-    ROQ_HIP_CHECK(hipMemcpy(ptr, data, bytes, hipMemcpyHostToDevice));
+    if (up) {
+        up->upload_host_async(dev, ptr, data, bytes);
+    } else {
+        ROQ_HIP_CHECK(hipMemcpy(ptr, data, bytes, hipMemcpyHostToDevice));
+    }
     vram += bytes;
     return ptr;
 }
 
-float* upload_fp32_vec(const std::vector<float>& v, int dev, size_t& vram) {
-    return upload_fp32(v.data(), v.size(), dev, vram);
+float* upload_fp32_vec(const std::vector<float>& v, int dev, size_t& vram, DualGpuAsyncUploader* up = nullptr) {
+    return upload_fp32(v.data(), v.size(), dev, vram, up);
 }
 
 DeviceMatrix upload_matrix_raw(const void* data, size_t bytes, Codec codec,
                                uint32_t seed, int rows, int cols,
                                int dev, size_t& vram, bool allow_soa = true,
                                bool to_gtt = false, size_t* gtt_out = nullptr,
-                               uint32_t out_seed = 0) {
+                               uint32_t out_seed = 0, DualGpuAsyncUploader* up = nullptr) {
     ROQ_HIP_CHECK(hipSetDevice(dev));
     DeviceMatrix m;
     m.codec = codec;
@@ -54,21 +61,23 @@ DeviceMatrix upload_matrix_raw(const void* data, size_t bytes, Codec codec,
 
     if (to_gtt) {
         ROQ_HIP_CHECK(hipHostMalloc(&m.d_ptr, m.bytes, hipHostMallocMapped));
-        std::memcpy(m.d_ptr, data, m.bytes);
+        parallel_memcpy(m.d_ptr, data, m.bytes);
         if (gtt_out) *gtt_out += m.bytes;
         return m;
     }
 
     if (allow_soa && codec_supports_soa(codec) && (cols % 128 == 0)) {
         std::vector<uint8_t> soa(bytes);
-        std::memcpy(soa.data(), data, bytes);
+        parallel_memcpy(soa.data(), data, bytes);
         repack_matrix_aos_to_soa(soa.data(), rows, cols, codec);
         m.is_soa = true;
         ROQ_HIP_CHECK(hipMalloc(&m.d_ptr, m.bytes));
-        ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, soa.data(), m.bytes, hipMemcpyHostToDevice));
+        if (up) up->upload_host_async(dev, m.d_ptr, soa.data(), m.bytes);
+        else ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, soa.data(), m.bytes, hipMemcpyHostToDevice));
     } else {
         ROQ_HIP_CHECK(hipMalloc(&m.d_ptr, m.bytes));
-        ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, data, m.bytes, hipMemcpyHostToDevice));
+        if (up) up->upload_host_async(dev, m.d_ptr, data, m.bytes);
+        else ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, data, m.bytes, hipMemcpyHostToDevice));
     }
     vram += m.bytes;
     return m;
@@ -201,35 +210,97 @@ void load_st_mxfp4_experts(const SafeTensorsDir& st, const std::string& prefix,
     }
 }
 
+// Fast Read-Once batch view over a small group of tensors (e.g. one Mistral-5 block):
+// - WARM (cachestat): returns direct mmap pointers (zero extra RAM copy!)
+// - COLD            : fetches all tensors in ONE sorted io_uring O_DIRECT batch into a single 4096-aligned slab!
+struct M5FastTensorView {
+    std::unordered_map<const TensorEntry*, const uint8_t*> ptrs;
+    AlignedHostBuf slab;
+
+    void prefetch(const RoqReader& rd, const std::vector<const TensorEntry*>& tes) {
+        ptrs.clear();
+        std::vector<const TensorEntry*> uniq;
+        uniq.reserve(tes.size());
+        for (const TensorEntry* te : tes) {
+            if (!te || te->data_bytes == 0) continue;
+            if (ptrs.find(te) == ptrs.end()) {
+                ptrs[te] = nullptr;
+                uniq.push_back(te);
+            }
+        }
+        if (uniq.empty()) return;
+        std::sort(uniq.begin(), uniq.end(),
+                  [](const TensorEntry* a, const TensorEntry* b) { return a->data_offset < b->data_offset; });
+
+        uint64_t min_off = uniq.front()->data_offset;
+        uint64_t max_end = 0;
+        for (const TensorEntry* te : uniq) max_end = std::max(max_end, te->data_offset + te->data_bytes);
+
+        if (rd.fast_io().is_warm(min_off, max_end - min_off)) {
+            for (const TensorEntry* te : uniq) {
+                ptrs[te] = static_cast<const uint8_t*>(rd.tensor_ptr(*te));
+            }
+            return;
+        }
+
+        size_t tot = 0;
+        std::vector<size_t> offs(uniq.size(), 0);
+        std::vector<size_t> alens(uniq.size(), 0);
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            offs[i] = tot;
+            size_t alen = std::min<size_t>(rd.file_size() - uniq[i]->data_offset,
+                                           align_up(uniq[i]->data_bytes, 4096));
+            alens[i] = alen;
+            tot += align_up(alen, 4096);
+        }
+        slab.allocate(tot, false);
+        std::vector<ReadRange> ranges;
+        ranges.reserve(uniq.size());
+        for (size_t i = 0; i < uniq.size(); ++i) {
+            ptrs[uniq[i]] = slab.ptr + offs[i];
+            ranges.push_back({uniq[i]->data_offset, slab.ptr + offs[i], alens[i]});
+        }
+        rd.fast_io().read_batch_smart(ranges, true, FastIOMode::URING);
+    }
+
+    const void* get(const RoqReader& rd, const TensorEntry* te) const {
+        auto it = ptrs.find(te);
+        if (it != ptrs.end() && it->second != nullptr) return it->second;
+        return rd.tensor_ptr(*te);
+    }
+};
+
 // Helper for .roq loading: load a matrix tensor with optional row or col sharding
 DeviceMatrix load_roq_matrix(const RoqReader& rd, const std::string& name,
                              int rank, int tp, int split_mode /*0=rep, 1=row, 2=col*/,
-                             int dev, size_t& vram, bool allow_soa = true) {
+                             int dev, size_t& vram, bool allow_soa = true,
+                             const M5FastTensorView* tv = nullptr, DualGpuAsyncUploader* up = nullptr) {
     const TensorEntry* te = rd.find_tensor(name);
     if (!te) throw std::runtime_error("Mistral5 .roq missing tensor: " + name);
     Codec c = static_cast<Codec>(te->codec);
     int rows = static_cast<int>(te->shape[0]);
     int cols = static_cast<int>(te->shape[1]);
-    const void* ptr = rd.tensor_ptr(*te);
+    const void* ptr = tv ? tv->get(rd, te) : rd.tensor_ptr(*te);
     uint32_t out_seed = (te->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te->hadamard_seed) : 0u;
 
     if (tp == 1 || split_mode == 0) {
-        return upload_matrix_raw(ptr, te->data_bytes, c, te->hadamard_seed, rows, cols, dev, vram, allow_soa, false, nullptr, out_seed);
+        return upload_matrix_raw(ptr, te->data_bytes, c, te->hadamard_seed, rows, cols, dev, vram, allow_soa, false, nullptr, out_seed, up);
     } else if (split_mode == 1) {
         int r_local = rows / tp;
         auto sl = slice_roq_rows(ptr, rows, cols, c, rank * r_local, r_local);
-        return upload_matrix_raw(sl.data(), sl.size(), c, te->hadamard_seed, r_local, cols, dev, vram, allow_soa, false, nullptr, out_seed);
+        return upload_matrix_raw(sl.data(), sl.size(), c, te->hadamard_seed, r_local, cols, dev, vram, allow_soa, false, nullptr, out_seed, up);
     } else {
         int c_local = cols / tp;
         auto sl = slice_roq_cols(ptr, rows, cols, c, rank * c_local, c_local);
-        return upload_matrix_raw(sl.data(), sl.size(), c, te->hadamard_seed, rows, c_local, dev, vram, allow_soa, false, nullptr, out_seed);
+        return upload_matrix_raw(sl.data(), sl.size(), c, te->hadamard_seed, rows, c_local, dev, vram, allow_soa, false, nullptr, out_seed, up);
     }
 }
 
 // Helper for .roq loading: fuse multiple ROQ matrices that share the same codec & seed (or slice rows per part)
 DeviceMatrix load_roq_fused_rows(const RoqReader& rd,
                                  const std::vector<std::tuple<std::string, int, int>>& parts,
-                                 int cols, int dev, size_t& vram) {
+                                 int cols, int dev, size_t& vram,
+                                 const M5FastTensorView* tv = nullptr, DualGpuAsyncUploader* up = nullptr) {
     // Check codec & seed of first part; all fused parts in Mistral-5 share the same dense codec & seed!
     const TensorEntry* te0 = rd.find_tensor(std::get<0>(parts[0]));
     if (!te0) throw std::runtime_error("Mistral5 .roq missing fused tensor: " + std::get<0>(parts[0]));
@@ -254,7 +325,7 @@ DeviceMatrix load_roq_fused_rows(const RoqReader& rd,
             const TensorEntry* te = rd.find_tensor(name);
             if (!te) throw std::runtime_error("Mistral5 .roq missing fused part: " + name);
             int full_rows = static_cast<int>(te->shape[0]);
-            const uint8_t* src = static_cast<const uint8_t*>(rd.tensor_ptr(*te));
+            const uint8_t* src = static_cast<const uint8_t*>(tv ? tv->get(rd, te) : rd.tensor_ptr(*te));
             size_t src_hdr = row_scales_padded_bytes(full_rows, c);
             if (dst_scales) {
                 std::memcpy(dst_scales + cur_r, reinterpret_cast<const float*>(src) + r0, static_cast<size_t>(r_cnt) * sizeof(float));
@@ -264,7 +335,7 @@ DeviceMatrix load_roq_fused_rows(const RoqReader& rd,
                         static_cast<size_t>(r_cnt / 16) * trow_b);
             cur_r += r_cnt;
         }
-        return upload_matrix_raw(out.data(), out.size(), c, seed, total_rows, cols, dev, vram, false, false, nullptr, out_seed);
+        return upload_matrix_raw(out.data(), out.size(), c, seed, total_rows, cols, dev, vram, false, false, nullptr, out_seed, up);
     }
 
     size_t blk_bytes = block_bytes_for_codec(c);
@@ -285,7 +356,7 @@ DeviceMatrix load_roq_fused_rows(const RoqReader& rd,
             throw std::runtime_error("Mistral5 .roq fused codec mismatch on " + name);
         }
         int full_rows = static_cast<int>(te->shape[0]);
-        const uint8_t* src = static_cast<const uint8_t*>(rd.tensor_ptr(*te));
+        const uint8_t* src = static_cast<const uint8_t*>(tv ? tv->get(rd, te) : rd.tensor_ptr(*te));
         size_t src_hdr = row_scales_padded_bytes(full_rows, c);
         if (dst_scales) {
             const float* ss = reinterpret_cast<const float*>(src);
@@ -296,7 +367,7 @@ DeviceMatrix load_roq_fused_rows(const RoqReader& rd,
                     static_cast<size_t>(r_cnt) * row_body_bytes);
         cur_r += r_cnt;
     }
-    return upload_matrix_raw(out.data(), out.size(), c, seed, total_rows, cols, dev, vram, true, false, nullptr, out_seed);
+    return upload_matrix_raw(out.data(), out.size(), c, seed, total_rows, cols, dev, vram, true, false, nullptr, out_seed, up);
 }
 
 // Helper: infer variable pruned expert height/width from ExpertSlice::bytes
@@ -315,32 +386,206 @@ inline int infer_expert_eff_dim(size_t slice_bytes, Codec ec, int fixed_dim, boo
     }
 }
 
-// Helper for .roq loading: slice 3D [E, rows, cols] stacked or variable-height EXPERT_MIXED routed experts
-DeviceMatrix load_roq_experts_3d(const RoqReader& rd, const std::string& name,
-                                 int rank, int tp, bool split_rows,
-                                 int dev, size_t& vram,
-                                 bool to_gtt = false, size_t* gtt_out = nullptr) {
-    const TensorEntry* te = rd.find_tensor(name);
-    if (!te) throw std::runtime_error("Mistral5 .roq missing expert tensor: " + name);
+// Zero-allocation direct-write row/col slicers for non-rANS codecs (eliminates 1000+ std::vector page faults/layer!)
+inline void slice_roq_rows_into(const uint8_t* src, uint8_t* dst, int total_rows, int cols,
+                                Codec codec, int row_start, int row_count) {
+    if (codec == Codec::BF16) {
+        std::memcpy(dst, src + static_cast<size_t>(row_start) * cols * 2,
+                    static_cast<size_t>(row_count) * cols * 2);
+        return;
+    }
+    if (is_ft_codec(codec)) {
+        size_t src_rs = row_scales_padded_bytes(total_rows, codec);
+        size_t dst_rs = row_scales_padded_bytes(row_count, codec);
+        size_t trow_b = static_cast<size_t>(cols / 16) * ft_tile_bytes(codec);
+        size_t sc_b   = static_cast<size_t>(row_count) * sizeof(float);
+        std::memcpy(dst, src + static_cast<size_t>(row_start) * sizeof(float), sc_b);
+        if (sc_b < dst_rs) std::memset(dst + sc_b, 0, dst_rs - sc_b);
+        std::memcpy(dst + dst_rs, src + src_rs + static_cast<size_t>(row_start / 16) * trow_b,
+                    static_cast<size_t>(row_count / 16) * trow_b);
+        return;
+    }
+    size_t src_rs = row_scales_padded_bytes(total_rows, codec);
+    size_t dst_rs = row_scales_padded_bytes(row_count, codec);
+    size_t row_b  = static_cast<size_t>(cols / ROQ_BLOCK_ELEMS) * block_bytes_for_codec(codec);
+    if (dst_rs > 0) {
+        size_t sc_b = static_cast<size_t>(row_count) * sizeof(float);
+        std::memcpy(dst, src + static_cast<size_t>(row_start) * sizeof(float), sc_b);
+        if (sc_b < dst_rs) std::memset(dst + sc_b, 0, dst_rs - sc_b);
+    }
+    std::memcpy(dst + dst_rs, src + src_rs + static_cast<size_t>(row_start) * row_b,
+                static_cast<size_t>(row_count) * row_b);
+}
+
+inline void slice_roq_cols_into(const uint8_t* src, uint8_t* dst, int rows, int total_cols,
+                                Codec codec, int col_start, int col_count) {
+    if (codec == Codec::BF16) {
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(dst + static_cast<size_t>(r) * col_count * 2,
+                        src + (static_cast<size_t>(r) * total_cols + col_start) * 2,
+                        static_cast<size_t>(col_count) * 2);
+        }
+        return;
+    }
+    if (is_ft_codec(codec)) {
+        size_t rs_b  = row_scales_padded_bytes(rows, codec);
+        size_t tb    = ft_tile_bytes(codec);
+        size_t src_tr = static_cast<size_t>(total_cols / 16) * tb;
+        size_t dst_tr = static_cast<size_t>(col_count / 16) * tb;
+        size_t coff   = static_cast<size_t>(col_start / 16) * tb;
+        size_t sc_b   = static_cast<size_t>(rows) * sizeof(float);
+        std::memcpy(dst, src, sc_b);
+        if (sc_b < rs_b) std::memset(dst + sc_b, 0, rs_b - sc_b);
+        int n_tr = rows / 16;
+        const uint8_t* sp = src + rs_b;
+        uint8_t* dp = dst + rs_b;
+        for (int tr = 0; tr < n_tr; ++tr) {
+            std::memcpy(dp + static_cast<size_t>(tr) * dst_tr,
+                        sp + static_cast<size_t>(tr) * src_tr + coff, dst_tr);
+        }
+        return;
+    }
+    size_t rs_b = row_scales_padded_bytes(rows, codec);
+    size_t bsz  = block_bytes_for_codec(codec);
+    size_t src_rb = static_cast<size_t>(total_cols / ROQ_BLOCK_ELEMS) * bsz;
+    size_t dst_rb = static_cast<size_t>(col_count / ROQ_BLOCK_ELEMS) * bsz;
+    size_t coff   = static_cast<size_t>(col_start / ROQ_BLOCK_ELEMS) * bsz;
+    if (rs_b > 0) {
+        size_t sc_b = static_cast<size_t>(rows) * sizeof(float);
+        std::memcpy(dst, src, sc_b);
+        if (sc_b < rs_b) std::memset(dst + sc_b, 0, rs_b - sc_b);
+    }
+    const uint8_t* sp = src + rs_b;
+    uint8_t* dp = dst + rs_b;
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(dp + static_cast<size_t>(r) * dst_rb,
+                    sp + static_cast<size_t>(r) * src_rb + coff, dst_rb);
+    }
+}
+
+// Read-Once Zero-Allocation Direct-Write Dual-Rank 3D Expert Slicer & Async Uploader:
+// Slices BOTH Rank 0 & Rank 1 simultaneously in ONE 24-thread pass directly into reusable buffers
+// (or directly into hipHostMallocMapped GTT) with ZERO per-expert heap allocations!
+void slice_and_upload_roq_experts_both_ranks(const TensorEntry* te, const uint8_t* src,
+                                             int tp, bool split_rows, bool to_gtt,
+                                             DualGpuAsyncUploader& up,
+                                             AlignedHostBuf reuse_buf[2],
+                                             DeviceMatrix out_mats[2],
+                                             size_t vram_bytes[2], size_t gtt_bytes[2]) {
     Codec c = static_cast<Codec>(te->codec);
     int E = static_cast<int>(te->shape[0]);
     int rows = static_cast<int>(te->shape[1]);
     int cols = static_cast<int>(te->shape[2]);
-    const uint8_t* src = static_cast<const uint8_t*>(rd.tensor_ptr(*te));
-
     int out_rows = split_rows ? (rows / tp) : rows;
     int out_cols = split_rows ? cols : (cols / tp);
 
     if (tp == 1) {
-        return upload_matrix_raw(src, te->data_bytes, c, te->hadamard_seed, out_rows, out_cols, dev, vram,
-                                 false, to_gtt, gtt_out);
+        out_mats[0] = upload_matrix_raw(src, te->data_bytes, c, te->hadamard_seed, out_rows, out_cols,
+                                        0, vram_bytes[0], false, to_gtt, &gtt_bytes[0], 0, &up);
+        return;
     }
 
+    int nthreads = std::min(24, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
     if (c == Codec::EXPERT_MIXED) {
         const ExpertSlice* in_tbl = reinterpret_cast<const ExpertSlice*>(src);
-        std::vector<std::vector<uint8_t>> sliced(E);
-        int nthreads = std::min(16, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
+        bool has_rans = false;
+        for (int e = 0; e < E; ++e) {
+            if (in_tbl[e].bytes > 0 && static_cast<Codec>(in_tbl[e].codec) == Codec::ROQ_RANS) {
+                has_rans = true;
+                break;
+            }
+        }
+
+        size_t tbl_bytes = align_up(static_cast<size_t>(E) * sizeof(ExpertSlice), 128);
+        if (!has_rans) {
+            // Fast zero-allocation direct-write path (100% of MXFP4 / QT / FT / T158 / L* checkpoints!)
+            std::vector<int> e_effs(E, 0);
+            std::vector<ExpertSlice> out_tbl(E);
+            size_t total = tbl_bytes;
+            for (int e = 0; e < E; ++e) {
+                out_tbl[e].codec = in_tbl[e].codec;
+                out_tbl[e].hadamard_seed = in_tbl[e].hadamard_seed;
+                if (in_tbl[e].bytes == 0) {
+                    out_tbl[e].rel_offset = 0;
+                    out_tbl[e].bytes = 0;
+                    continue;
+                }
+                Codec ec = static_cast<Codec>(in_tbl[e].codec);
+                int e_eff = infer_expert_eff_dim(in_tbl[e].bytes, ec, split_rows ? cols : rows, split_rows);
+                int local_eff = e_eff / tp;
+                e_effs[e] = e_eff;
+                if (local_eff <= 0) {
+                    out_tbl[e].rel_offset = 0;
+                    out_tbl[e].bytes = 0;
+                    continue;
+                }
+                size_t b = split_rows ? matrix_payload_bytes(local_eff, cols, ec)
+                                      : matrix_payload_bytes(rows, local_eff, ec);
+                out_tbl[e].rel_offset = total;
+                out_tbl[e].bytes = b;
+                total += align_up(b, 128);
+            }
+
+            uint8_t* dst_buf[2] = {nullptr, nullptr};
+            for (int r = 0; r < 2; ++r) {
+                if (to_gtt) {
+                    ROQ_HIP_CHECK(hipSetDevice(r));
+                    ROQ_HIP_CHECK(hipHostMalloc(&dst_buf[r], total, hipHostMallocMapped));
+                } else {
+                    reuse_buf[r].allocate(total, false);
+                    dst_buf[r] = reuse_buf[r].ptr;
+                }
+                std::memset(dst_buf[r], 0, tbl_bytes);
+                std::memcpy(dst_buf[r], out_tbl.data(), static_cast<size_t>(E) * sizeof(ExpertSlice));
+            }
+
+            std::vector<std::thread> pool;
+            pool.reserve(nthreads);
+            for (int t = 0; t < nthreads; ++t) {
+                pool.emplace_back([&, t]() {
+                    int e0 = (E * t) / nthreads, e1 = (E * (t + 1)) / nthreads;
+                    for (int e = e0; e < e1; ++e) {
+                        if (out_tbl[e].bytes == 0) continue;
+                        Codec ec = static_cast<Codec>(in_tbl[e].codec);
+                        const uint8_t* esrc = src + in_tbl[e].rel_offset;
+                        int e_eff = e_effs[e];
+                        int local_eff = e_eff / tp;
+                        uint8_t* d0 = dst_buf[0] + out_tbl[e].rel_offset;
+                        uint8_t* d1 = dst_buf[1] + out_tbl[e].rel_offset;
+                        if (split_rows) {
+                            slice_roq_rows_into(esrc, d0, e_eff, cols, ec, 0, local_eff);
+                            slice_roq_rows_into(esrc, d1, e_eff, cols, ec, local_eff, local_eff);
+                        } else {
+                            slice_roq_cols_into(esrc, d0, rows, e_eff, ec, 0, local_eff);
+                            slice_roq_cols_into(esrc, d1, rows, e_eff, ec, local_eff, local_eff);
+                        }
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+
+            if (to_gtt) {
+                for (int r = 0; r < 2; ++r) {
+                    gtt_bytes[r] += total;
+                    out_mats[r] = DeviceMatrix{dst_buf[r], total, Codec::EXPERT_MIXED, te->hadamard_seed, out_rows, out_cols, true, false};
+                }
+            } else {
+                void* dp[2] = {nullptr, nullptr};
+                for (int r = 0; r < 2; ++r) {
+                    ROQ_HIP_CHECK(hipSetDevice(r));
+                    ROQ_HIP_CHECK(hipMalloc(&dp[r], total));
+                    vram_bytes[r] += total;
+                    out_mats[r] = DeviceMatrix{dp[r], total, Codec::EXPERT_MIXED, te->hadamard_seed, out_rows, out_cols, false, false};
+                }
+                up.upload_host_pair_async(dp[0], dst_buf[0], total, dp[1], dst_buf[1], total);
+            }
+            return;
+        }
+
+        // Variable-length rANS fallback path
+        std::vector<std::vector<uint8_t>> sliced0(E), sliced1(E);
         std::vector<std::thread> pool;
+        pool.reserve(nthreads);
         for (int t = 0; t < nthreads; ++t) {
             pool.emplace_back([&, t]() {
                 int e0 = (E * t) / nthreads, e1 = (E * (t + 1)) / nthreads;
@@ -348,98 +593,130 @@ DeviceMatrix load_roq_experts_3d(const RoqReader& rd, const std::string& name,
                     if (in_tbl[e].bytes == 0) continue;
                     Codec ec = static_cast<Codec>(in_tbl[e].codec);
                     const uint8_t* esrc = src + in_tbl[e].rel_offset;
-                    int e_eff = 0;
-                    if (ec == Codec::ROQ_RANS) {
-                        const auto* rh = reinterpret_cast<const RansHeader*>(esrc);
-                        e_eff = static_cast<int>(split_rows ? rh->rows : rh->cols);
-                    } else {
-                        e_eff = infer_expert_eff_dim(in_tbl[e].bytes, ec, split_rows ? cols : rows, split_rows);
-                    }
+                    int e_eff = (ec == Codec::ROQ_RANS)
+                                    ? static_cast<int>(split_rows ? reinterpret_cast<const RansHeader*>(esrc)->rows
+                                                                  : reinterpret_cast<const RansHeader*>(esrc)->cols)
+                                    : infer_expert_eff_dim(in_tbl[e].bytes, ec, split_rows ? cols : rows, split_rows);
                     int local_eff = e_eff / tp;
                     if (local_eff <= 0) continue;
-                    sliced[e] = split_rows
-                                    ? slice_roq_rows(esrc, e_eff, cols, ec, rank * local_eff, local_eff)
-                                    : slice_roq_cols(esrc, rows, e_eff, ec, rank * local_eff, local_eff);
+                    if (split_rows) {
+                        sliced0[e] = slice_roq_rows(esrc, e_eff, cols, ec, 0, local_eff);
+                        sliced1[e] = slice_roq_rows(esrc, e_eff, cols, ec, local_eff, local_eff);
+                    } else {
+                        sliced0[e] = slice_roq_cols(esrc, rows, e_eff, ec, 0, local_eff);
+                        sliced1[e] = slice_roq_cols(esrc, rows, e_eff, ec, local_eff, local_eff);
+                    }
                 }
             });
         }
         for (auto& th : pool) th.join();
 
-        size_t tbl_bytes = align_up(static_cast<size_t>(E) * sizeof(ExpertSlice), 128);
-        std::vector<ExpertSlice> out_tbl(E);
-        size_t total = tbl_bytes;
-        for (int e = 0; e < E; ++e) {
-            size_t b = sliced[e].size();
-            out_tbl[e].codec = in_tbl[e].codec;
-            out_tbl[e].hadamard_seed = in_tbl[e].hadamard_seed;
-            out_tbl[e].rel_offset = (b > 0) ? total : 0;
-            out_tbl[e].bytes = b;
-            total += align_up(b, 128);
-        }
-        std::vector<uint8_t> buf_vec;
-        uint8_t* dst_buf = nullptr;
-        if (to_gtt) {
-            ROQ_HIP_CHECK(hipSetDevice(dev));
-            ROQ_HIP_CHECK(hipHostMalloc(&dst_buf, total, hipHostMallocMapped));
-            std::memset(dst_buf, 0, tbl_bytes);
-        } else {
-            buf_vec.assign(total, 0);
-            dst_buf = buf_vec.data();
-        }
-        std::memcpy(dst_buf, out_tbl.data(), static_cast<size_t>(E) * sizeof(ExpertSlice));
-        for (int e = 0; e < E; ++e) {
-            if (!sliced[e].empty()) {
-                std::memcpy(dst_buf + out_tbl[e].rel_offset, sliced[e].data(), sliced[e].size());
+        uint8_t* dst_buf[2] = {nullptr, nullptr};
+        size_t totals[2] = {0, 0};
+        for (int r = 0; r < 2; ++r) {
+            auto& sl_vec = (r == 0) ? sliced0 : sliced1;
+            std::vector<ExpertSlice> out_tbl(E);
+            size_t total = tbl_bytes;
+            for (int e = 0; e < E; ++e) {
+                size_t b = sl_vec[e].size();
+                out_tbl[e].codec = in_tbl[e].codec;
+                out_tbl[e].hadamard_seed = in_tbl[e].hadamard_seed;
+                out_tbl[e].rel_offset = (b > 0) ? total : 0;
+                out_tbl[e].bytes = b;
+                total += align_up(b, 128);
+            }
+            totals[r] = total;
+            if (to_gtt) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                ROQ_HIP_CHECK(hipHostMalloc(&dst_buf[r], total, hipHostMallocMapped));
+            } else {
+                reuse_buf[r].allocate(total, false);
+                dst_buf[r] = reuse_buf[r].ptr;
+            }
+            std::memset(dst_buf[r], 0, tbl_bytes);
+            std::memcpy(dst_buf[r], out_tbl.data(), static_cast<size_t>(E) * sizeof(ExpertSlice));
+            for (int e = 0; e < E; ++e) {
+                if (!sl_vec[e].empty()) {
+                    std::memcpy(dst_buf[r] + out_tbl[e].rel_offset, sl_vec[e].data(), sl_vec[e].size());
+                }
             }
         }
         if (to_gtt) {
-            if (gtt_out) *gtt_out += total;
-            return DeviceMatrix{dst_buf, total, Codec::EXPERT_MIXED, te->hadamard_seed, out_rows, out_cols, true, false};
+            for (int r = 0; r < 2; ++r) {
+                gtt_bytes[r] += totals[r];
+                out_mats[r] = DeviceMatrix{dst_buf[r], totals[r], Codec::EXPERT_MIXED, te->hadamard_seed, out_rows, out_cols, true, false};
+            }
+        } else {
+            void* dp[2] = {nullptr, nullptr};
+            for (int r = 0; r < 2; ++r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                ROQ_HIP_CHECK(hipMalloc(&dp[r], totals[r]));
+                vram_bytes[r] += totals[r];
+                out_mats[r] = DeviceMatrix{dp[r], totals[r], Codec::EXPERT_MIXED, te->hadamard_seed, out_rows, out_cols, false, false};
+            }
+            up.upload_host_pair_async(dp[0], dst_buf[0], totals[0], dp[1], dst_buf[1], totals[1]);
         }
-        return upload_matrix_raw(dst_buf, total, Codec::EXPERT_MIXED, te->hadamard_seed,
-                                 out_rows, out_cols, dev, vram, false);
+        return;
     }
 
+    // Uniform-codec 3D experts: zero-allocation direct-write into reuse_buf[0..1] or GTT!
     size_t in_exp_bytes = matrix_payload_bytes(rows, cols, c);
     size_t out_exp_bytes = matrix_payload_bytes(out_rows, out_cols, c);
     size_t total = static_cast<size_t>(E) * out_exp_bytes;
-    std::vector<uint8_t> buf_vec;
-    uint8_t* dst_buf = nullptr;
-    if (to_gtt) {
-        ROQ_HIP_CHECK(hipSetDevice(dev));
-        ROQ_HIP_CHECK(hipHostMalloc(&dst_buf, total, hipHostMallocMapped));
-    } else {
-        buf_vec.resize(total);
-        dst_buf = buf_vec.data();
+    uint8_t* dst_buf[2] = {nullptr, nullptr};
+    for (int r = 0; r < 2; ++r) {
+        if (to_gtt) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            ROQ_HIP_CHECK(hipHostMalloc(&dst_buf[r], total, hipHostMallocMapped));
+        } else {
+            reuse_buf[r].allocate(total, false);
+            dst_buf[r] = reuse_buf[r].ptr;
+        }
     }
-    int nthreads = std::min(16, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
     std::vector<std::thread> pool;
+    pool.reserve(nthreads);
     for (int t = 0; t < nthreads; ++t) {
         pool.emplace_back([&, t]() {
             int e0 = (E * t) / nthreads, e1 = (E * (t + 1)) / nthreads;
             for (int e = e0; e < e1; ++e) {
                 const uint8_t* esrc = src + static_cast<size_t>(e) * in_exp_bytes;
-                auto sl = split_rows
-                              ? slice_roq_rows(esrc, rows, cols, c, rank * out_rows, out_rows)
-                              : slice_roq_cols(esrc, rows, cols, c, rank * out_cols, out_cols);
-                std::memcpy(dst_buf + static_cast<size_t>(e) * out_exp_bytes, sl.data(), sl.size());
+                uint8_t* d0 = dst_buf[0] + static_cast<size_t>(e) * out_exp_bytes;
+                uint8_t* d1 = dst_buf[1] + static_cast<size_t>(e) * out_exp_bytes;
+                if (split_rows) {
+                    slice_roq_rows_into(esrc, d0, rows, cols, c, 0, out_rows);
+                    slice_roq_rows_into(esrc, d1, rows, cols, c, out_rows, out_rows);
+                } else {
+                    slice_roq_cols_into(esrc, d0, rows, cols, c, 0, out_cols);
+                    slice_roq_cols_into(esrc, d1, rows, cols, c, out_cols, out_cols);
+                }
             }
         });
     }
     for (auto& th : pool) th.join();
     if (to_gtt) {
-        if (gtt_out) *gtt_out += total;
-        return DeviceMatrix{dst_buf, total, c, te->hadamard_seed, out_rows, out_cols, true, false};
+        for (int r = 0; r < 2; ++r) {
+            gtt_bytes[r] += total;
+            out_mats[r] = DeviceMatrix{dst_buf[r], total, c, te->hadamard_seed, out_rows, out_cols, true, false};
+        }
+    } else {
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < 2; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            ROQ_HIP_CHECK(hipMalloc(&dp[r], total));
+            vram_bytes[r] += total;
+            out_mats[r] = DeviceMatrix{dp[r], total, c, te->hadamard_seed, out_rows, out_cols, false, false};
+        }
+        up.upload_host_pair_async(dp[0], dst_buf[0], total, dp[1], dst_buf[1], total);
     }
-    return upload_matrix_raw(dst_buf, total, c, te->hadamard_seed, out_rows, out_cols, dev, vram, false);
 }
 
 float* load_roq_fp32_vec(const RoqReader& rd, const std::string& name,
-                         int off, int cnt, int dev, size_t& vram) {
+                         int off, int cnt, int dev, size_t& vram,
+                         const M5FastTensorView* tv = nullptr, DualGpuAsyncUploader* up = nullptr) {
     const TensorEntry* te = rd.find_tensor(name);
     if (!te) throw std::runtime_error("Mistral5 .roq missing vector: " + name);
     Codec c = static_cast<Codec>(te->codec);
-    const void* ptr = rd.tensor_ptr(*te);
+    const void* ptr = tv ? tv->get(rd, te) : rd.tensor_ptr(*te);
     std::vector<float> tmp(cnt);
     if (c == Codec::FP32) {
         std::memcpy(tmp.data(), static_cast<const float*>(ptr) + off, static_cast<size_t>(cnt) * 4);
@@ -452,18 +729,19 @@ float* load_roq_fp32_vec(const RoqReader& rd, const std::string& name,
     } else {
         throw std::runtime_error("Unsupported vector codec in .roq: " + name);
     }
-    return upload_fp32_vec(tmp, dev, vram);
+    return upload_fp32_vec(tmp, dev, vram, up);
 }
 
 void read_roq_wide_scales(const RoqReader& rd, int sub, const std::string& kind,
-                          float max_forget, WideScales& ws) {
+                          float max_forget, WideScales& ws, const M5FastTensorView* tv = nullptr) {
     auto get_bf16_3 = [&](const std::string& nm, uint16_t out[3]) {
         const TensorEntry* te = rd.find_tensor(nm);
         if (!te) throw std::runtime_error("Mistral5 .roq missing wide logit: " + nm);
+        const void* ptr = tv ? tv->get(rd, te) : rd.tensor_ptr(*te);
         if (static_cast<Codec>(te->codec) == Codec::BF16) {
-            std::memcpy(out, rd.tensor_ptr(*te), 6);
+            std::memcpy(out, ptr, 6);
         } else {
-            const float* fp = static_cast<const float*>(rd.tensor_ptr(*te));
+            const float* fp = static_cast<const float*>(ptr);
             for (int s = 0; s < 3; ++s) {
                 uint32_t u;
                 std::memcpy(&u, &fp[s], 4);
@@ -480,14 +758,16 @@ void read_roq_wide_scales(const RoqReader& rd, int sub, const std::string& kind,
     compute_wide_scales_from_bf16(rl, wl, rtl, max_forget, ws);
 }
 
-void read_roq_wide_read(const RoqReader& rd, const std::string& nm, float rd_out[3]) {
+void read_roq_wide_read(const RoqReader& rd, const std::string& nm, float rd_out[3],
+                        const M5FastTensorView* tv = nullptr) {
     const TensorEntry* te = rd.find_tensor(nm);
     if (!te) throw std::runtime_error("Mistral5 .roq missing wide read_logit: " + nm);
+    const void* ptr = tv ? tv->get(rd, te) : rd.tensor_ptr(*te);
     uint16_t rl[3];
     if (static_cast<Codec>(te->codec) == Codec::BF16) {
-        std::memcpy(rl, rd.tensor_ptr(*te), 6);
+        std::memcpy(rl, ptr, 6);
     } else {
-        const float* fp = static_cast<const float*>(rd.tensor_ptr(*te));
+        const float* fp = static_cast<const float*>(ptr);
         for (int s = 0; s < 3; ++s) {
             uint32_t u;
             std::memcpy(&u, &fp[s], 4);
@@ -1263,9 +1543,12 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
     int L = cfg_.expert_latent_dim;
     bool large_model = (rd.header().total_file_bytes > 64ULL * 1024 * 1024 * 1024);
 
+    auto t_load0 = std::chrono::steady_clock::now();
     printf("[Mistral5] Loading ROQ checkpoint %s (%.2f GB, TP=%d, MTP=%s, max_ctx=%d)...\n",
            roq_path.c_str(), rd.header().total_file_bytes / 1e9, tp_size_,
            has_mtp_ ? "ON" : "OFF", max_ctx_);
+
+    DualGpuAsyncUploader uploader(tp_size_);
 
     // Pin tok_embeddings once in shared GTT on large models (saves 1.5-3.0 GB VRAM/GPU at 0 speed cost!)
     const TensorEntry* emb_te = rd.find_tensor("tok_embeddings.weight");
@@ -1275,10 +1558,11 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
     if (pin_emb) {
         ROQ_HIP_CHECK(hipSetDevice(0));
         ROQ_HIP_CHECK(hipHostMalloc(&pinned_emb, emb_te->data_bytes, hipHostMallocMapped));
-        std::memcpy(pinned_emb, rd.tensor_ptr(*emb_te), emb_te->data_bytes);
+        rd.read_tensor(*emb_te, pinned_emb, true);
     }
 
-    auto load_dsa_roq = [&](const std::string& prefix, bool has_ix, int r, size_t& vram, M5DsaWeightsGPU& dsa) {
+    auto load_dsa_roq = [&](const std::string& prefix, bool has_ix, int r, size_t& vram,
+                            M5DsaWeightsGPU& dsa, const M5FastTensorView* tv) {
         int q0 = r * local_q * 256, qn = local_q * 256;
         std::vector<std::tuple<std::string, int, int>> parts = {
             {prefix + ".attention.wq.weight", q0, qn},
@@ -1288,39 +1572,106 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         dsa.has_indexer = has_ix;
         if (has_ix) {
             parts.emplace_back(prefix + ".attention.indexer.wk.weight", 0, cfg_.ix_dim);
-            dsa.d_q_input_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.weight", 0, H, r, vram);
-            dsa.d_q_input_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.bias", 0, H, r, vram);
-            dsa.ix_wq_b = load_roq_matrix(rd, prefix + ".attention.indexer.wq_b.weight", r, tp_size_, 0, r, vram, true);
-            dsa.d_k_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.weight", 0, cfg_.ix_dim, r, vram);
-            dsa.d_k_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.bias", 0, cfg_.ix_dim, r, vram);
-            dsa.ix_weights_proj = load_roq_matrix(rd, prefix + ".attention.indexer.weights_proj.weight", r, tp_size_, 0, r, vram, false);
+            dsa.d_q_input_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.weight", 0, H, r, vram, tv, &uploader);
+            dsa.d_q_input_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.bias", 0, H, r, vram, tv, &uploader);
+            dsa.ix_wq_b = load_roq_matrix(rd, prefix + ".attention.indexer.wq_b.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
+            dsa.d_k_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.weight", 0, cfg_.ix_dim, r, vram, tv, &uploader);
+            dsa.d_k_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.bias", 0, cfg_.ix_dim, r, vram, tv, &uploader);
+            dsa.ix_weights_proj = load_roq_matrix(rd, prefix + ".attention.indexer.weights_proj.weight", r, tp_size_, 0, r, vram, false, tv, &uploader);
         }
-        dsa.qkv_fused = load_roq_fused_rows(rd, parts, H, r, vram);
-        dsa.wo = load_roq_matrix(rd, prefix + ".attention.wo.weight", r, tp_size_, 2, r, vram, true);
+        dsa.qkv_fused = load_roq_fused_rows(rd, parts, H, r, vram, tv, &uploader);
+        dsa.wo = load_roq_matrix(rd, prefix + ".attention.wo.weight", r, tp_size_, 2, r, vram, true, tv, &uploader);
     };
 
-    auto load_moe_meta_roq = [&](const std::string& prefix, bool has_wide_sc, int r, size_t& vram, M5MoeWeightsGPU& moe) {
+    auto load_moe_meta_roq = [&](const std::string& prefix, bool has_wide_sc, int r, size_t& vram,
+                                 M5MoeWeightsGPU& moe, const M5FastTensorView* tv) {
         moe.has_shortcut = (rd.find_tensor(prefix + ".shortcut_moe_pre_norm.weight") != nullptr);
         if (moe.has_shortcut) {
             if (has_wide_sc) {
-                read_roq_wide_read(rd, prefix + ".shortcut_moe_reader.read_logit", moe.shortcut_rd);
+                read_roq_wide_read(rd, prefix + ".shortcut_moe_reader.read_logit", moe.shortcut_rd, tv);
             }
-            moe.d_shortcut_norm = load_roq_fp32_vec(rd, prefix + ".shortcut_moe_pre_norm.weight", 0, H, r, vram);
+            moe.d_shortcut_norm = load_roq_fp32_vec(rd, prefix + ".shortcut_moe_pre_norm.weight", 0, H, r, vram, tv, &uploader);
         }
-        moe.gate = load_roq_matrix(rd, prefix + ".gate.weight", r, tp_size_, 0, r, vram, true);
-        moe.d_router_biases = load_roq_fp32_vec(rd, prefix + ".router_biases", 0, cfg_.num_experts, r, vram);
-        moe.down_proj = load_roq_matrix(rd, prefix + ".routed_expert_down_proj.weight", r, tp_size_, 0, r, vram, true);
-        moe.d_expert_norm = load_roq_fp32_vec(rd, prefix + ".routed_expert_norm.weight", 0, cfg_.expert_latent_dim, r, vram);
-        moe.up_proj = load_roq_matrix(rd, prefix + ".routed_expert_up_proj.weight", r, tp_size_, 0, r, vram, true);
+        moe.gate = load_roq_matrix(rd, prefix + ".gate.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
+        moe.d_router_biases = load_roq_fp32_vec(rd, prefix + ".router_biases", 0, cfg_.num_experts, r, vram, tv, &uploader);
+        moe.down_proj = load_roq_matrix(rd, prefix + ".routed_expert_down_proj.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
+        moe.d_expert_norm = load_roq_fp32_vec(rd, prefix + ".routed_expert_norm.weight", 0, cfg_.expert_latent_dim, r, vram, tv, &uploader);
+        moe.up_proj = load_roq_matrix(rd, prefix + ".routed_expert_up_proj.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
 
         moe.has_shared = (cfg_.num_shared_experts > 0) && (rd.find_tensor(prefix + ".shared_experts.w1.weight") != nullptr);
         if (moe.has_shared) {
-            moe.shared_w1 = load_roq_matrix(rd, prefix + ".shared_experts.w1.weight", r, tp_size_, 1, r, vram, true);
-            moe.shared_w2 = load_roq_matrix(rd, prefix + ".shared_experts.w2.weight", r, tp_size_, 2, r, vram, true);
+            moe.shared_w1 = load_roq_matrix(rd, prefix + ".shared_experts.w1.weight", r, tp_size_, 1, r, vram, true, tv, &uploader);
+            moe.shared_w2 = load_roq_matrix(rd, prefix + ".shared_experts.w2.weight", r, tp_size_, 2, r, vram, true, tv, &uploader);
         }
     };
 
-    // Pass 1: Load ALL non-experts + MTP (including MTP experts!) + scratch into VRAM first!
+    // Helper: inspect EXPERT_MIXED flags reading ONLY the tiny ExpertSlice header (12 KB, zero GB page faults!)
+    struct M5ExpertFlags {
+        bool w2_fast_qt_t158 = false, w2_all_qt10 = false, w2_all_mxfp4 = false;
+        bool w1_all_qt10 = false, w1_fast_qt = false, w1_all_mxfp4 = false;
+        Codec w1_uniform_qt = Codec::FP32, w2_uniform_qt = Codec::FP32;
+    };
+    auto inspect_expert_flags = [&](const TensorEntry* w1_te, const TensorEntry* w2_te) -> M5ExpertFlags {
+        M5ExpertFlags f{};
+        auto is_q = [](Codec c) { return roq::is_qt_codec(c) || c == Codec::ROQ_T158; };
+        auto is_qt_only = [](Codec c) { return roq::is_qt_codec(c); };
+        auto read_tbl = [&](const TensorEntry* te) {
+            int E_cnt = static_cast<int>(te->shape[0]);
+            std::vector<ExpertSlice> tbl(E_cnt);
+            rd.read_at(te->data_offset, tbl.data(), static_cast<size_t>(E_cnt) * sizeof(ExpertSlice), false);
+            return tbl;
+        };
+        if (w2_te) {
+            Codec tc = static_cast<Codec>(w2_te->codec);
+            if (is_q(tc)) {
+                f.w2_fast_qt_t158 = true;
+                f.w2_all_qt10 = (tc == Codec::ROQ_QT10);
+                if (is_qt_only(tc)) f.w2_uniform_qt = tc;
+            } else if (tc == Codec::ROQ_MXFP4) {
+                f.w2_all_mxfp4 = true;
+            } else if (tc == Codec::EXPERT_MIXED) {
+                auto tbl = read_tbl(w2_te);
+                f.w2_fast_qt_t158 = true; f.w2_all_qt10 = true; f.w2_all_mxfp4 = true;
+                bool uqt_ok = true;
+                Codec first_qt = Codec::FP32;
+                for (const auto& sl : tbl) {
+                    if (sl.bytes == 0) continue;
+                    Codec ec = static_cast<Codec>(sl.codec);
+                    if (!is_q(ec)) f.w2_fast_qt_t158 = false;
+                    if (ec != Codec::ROQ_QT10) f.w2_all_qt10 = false;
+                    if (ec != Codec::ROQ_MXFP4) f.w2_all_mxfp4 = false;
+                    if (!is_qt_only(ec)) uqt_ok = false;
+                    else if (first_qt == Codec::FP32) first_qt = ec;
+                    else if (ec != first_qt) uqt_ok = false;
+                }
+                if (uqt_ok && first_qt != Codec::FP32) f.w2_uniform_qt = first_qt;
+            }
+        }
+        if (w1_te) {
+            Codec tc1 = static_cast<Codec>(w1_te->codec);
+            if (is_qt_only(tc1)) { f.w1_fast_qt = true; f.w1_all_qt10 = (tc1 == Codec::ROQ_QT10); f.w1_uniform_qt = tc1; }
+            else if (tc1 == Codec::ROQ_MXFP4) { f.w1_all_mxfp4 = true; }
+            else if (tc1 == Codec::EXPERT_MIXED) {
+                auto tbl = read_tbl(w1_te);
+                f.w1_all_qt10 = true; f.w1_fast_qt = true; f.w1_all_mxfp4 = true;
+                bool uqt_ok = true;
+                Codec first_qt = Codec::FP32;
+                for (const auto& sl : tbl) {
+                    if (sl.bytes == 0) continue;
+                    Codec ec = static_cast<Codec>(sl.codec);
+                    if (ec != Codec::ROQ_QT10) f.w1_all_qt10 = false;
+                    if (!is_qt_only(ec)) { f.w1_fast_qt = false; uqt_ok = false; }
+                    else if (first_qt == Codec::FP32) first_qt = ec;
+                    else if (ec != first_qt) uqt_ok = false;
+                    if (ec != Codec::ROQ_MXFP4) f.w1_all_mxfp4 = false;
+                }
+                if (uqt_ok && first_qt != Codec::FP32) f.w1_uniform_qt = first_qt;
+            }
+        }
+        return f;
+    };
+
+    // Pass 1: Initialize ranks + load ALL non-expert weights + MTP in Read-Once block-batched io_uring order!
     for (int r = 0; r < tp_size_; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
@@ -1328,35 +1679,117 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         ROQ_HIP_CHECK(hipStreamCreate(&rs.stream));
         rs.codebooks.upload(rd.codebooks(), r);
         rs.codebooks.use_qt_v2 = (rd.header().flags & ROQ_FLAG_QT_V2) != 0;
-
-        if (pin_emb) {
-            rs.tok_emb.d_ptr = pinned_emb;
-            rs.tok_emb.bytes = emb_te->data_bytes;
-            rs.tok_emb.codec = static_cast<Codec>(emb_te->codec);
-            rs.tok_emb.rows = cfg_.vocab_size;
-            rs.tok_emb.cols = H;
-            rs.tok_emb.is_host_pinned = (r == 0);
-            if (r == 0) rs.gtt_bytes += emb_te->data_bytes;
-        } else {
-            rs.tok_emb = load_roq_matrix(rd, "tok_embeddings.weight", r, tp_size_, 0, r, rs.vram_bytes, false);
-        }
-
-        read_roq_wide_read(rd, "wide_residual_readout.read_logit", rs.final_rd);
-        rs.d_final_norm = load_roq_fp32_vec(rd, "norm.weight", 0, H, r, rs.vram_bytes);
         rs.vocab_count = cfg_.vocab_size / tp_size_;
         rs.vocab_start = r * rs.vocab_count;
-        rs.lm_head = load_roq_matrix(rd, "output.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-
         rs.blocks.resize(cfg_.blocks.size());
-        for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
-            const auto& spec = cfg_.blocks[bi];
+    }
+
+    // Global tensors (Read-Once for BOTH ranks!)
+    {
+        M5FastTensorView tv_glob;
+        std::vector<const TensorEntry*> gtes = {
+            rd.find_tensor("wide_residual_readout.read_logit"),
+            rd.find_tensor("norm.weight"),
+            rd.find_tensor("output.weight"),
+        };
+        if (!pin_emb) gtes.push_back(emb_te);
+        tv_glob.prefetch(rd, gtes);
+
+        for (int r = 0; r < tp_size_; ++r) {
+            auto& rs = ranks_[r];
+            if (pin_emb) {
+                rs.tok_emb.d_ptr = pinned_emb;
+                rs.tok_emb.bytes = emb_te->data_bytes;
+                rs.tok_emb.codec = static_cast<Codec>(emb_te->codec);
+                rs.tok_emb.rows = cfg_.vocab_size;
+                rs.tok_emb.cols = H;
+                rs.tok_emb.is_host_pinned = (r == 0);
+                if (r == 0) rs.gtt_bytes += emb_te->data_bytes;
+            } else {
+                rs.tok_emb = load_roq_matrix(rd, "tok_embeddings.weight", r, tp_size_, 0, r, rs.vram_bytes, false, &tv_glob, &uploader);
+            }
+            read_roq_wide_read(rd, "wide_residual_readout.read_logit", rs.final_rd, &tv_glob);
+            rs.d_final_norm = load_roq_fp32_vec(rd, "norm.weight", 0, H, r, rs.vram_bytes, &tv_glob, &uploader);
+            rs.lm_head = load_roq_matrix(rd, "output.weight", r, tp_size_, 1, r, rs.vram_bytes, true, &tv_glob, &uploader);
+        }
+    }
+
+    auto collect_dsa_tes = [&](const std::string& pfx, bool has_ix, std::vector<const TensorEntry*>& out) {
+        out.push_back(rd.find_tensor(pfx + ".attention.wq.weight"));
+        out.push_back(rd.find_tensor(pfx + ".attention.wk.weight"));
+        out.push_back(rd.find_tensor(pfx + ".attention.wv.weight"));
+        out.push_back(rd.find_tensor(pfx + ".attention.wo.weight"));
+        if (has_ix) {
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.wk.weight"));
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.q_input_norm.weight"));
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.q_input_norm.bias"));
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.wq_b.weight"));
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.k_norm.weight"));
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.k_norm.bias"));
+            out.push_back(rd.find_tensor(pfx + ".attention.indexer.weights_proj.weight"));
+        }
+    };
+    auto collect_moe_meta_tes = [&](const std::string& pfx, bool has_wide, std::vector<const TensorEntry*>& out) {
+        if (has_wide) out.push_back(rd.find_tensor(pfx + ".shortcut_moe_reader.read_logit"));
+        out.push_back(rd.find_tensor(pfx + ".shortcut_moe_pre_norm.weight"));
+        out.push_back(rd.find_tensor(pfx + ".gate.weight"));
+        out.push_back(rd.find_tensor(pfx + ".router_biases"));
+        out.push_back(rd.find_tensor(pfx + ".routed_expert_down_proj.weight"));
+        out.push_back(rd.find_tensor(pfx + ".routed_expert_norm.weight"));
+        out.push_back(rd.find_tensor(pfx + ".routed_expert_up_proj.weight"));
+        out.push_back(rd.find_tensor(pfx + ".shared_experts.w1.weight"));
+        out.push_back(rd.find_tensor(pfx + ".shared_experts.w2.weight"));
+    };
+
+    M5FastTensorView tv_blk;
+    for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
+        const auto& spec = cfg_.blocks[bi];
+        int sub = spec.mixer_sub;
+        std::string lp = "layers." + std::to_string(sub);
+        std::vector<const TensorEntry*> btes;
+        btes.reserve(32);
+        btes.push_back(rd.find_tensor(lp + ".attention_norm.weight"));
+        btes.push_back(rd.find_tensor(lp + ".attention_connection.reader.read_logit"));
+        btes.push_back(rd.find_tensor(lp + ".attention_connection.writer.write_logit"));
+        btes.push_back(rd.find_tensor(lp + ".attention_connection.writer.discount.retention_logit"));
+        if (spec.mixer == M5MixerKind::GDP) {
+            btes.push_back(rd.find_tensor(lp + ".attention.wq.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.wk.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.wv.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.wo_gate.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.w_decay.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.w_beta.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.wo.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.q_conv1d.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.k_conv1d.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.v_conv1d.weight"));
+            btes.push_back(rd.find_tensor(lp + ".attention.decay.A_log"));
+            btes.push_back(rd.find_tensor(lp + ".attention.decay.dt_bias"));
+            btes.push_back(rd.find_tensor(lp + ".attention.o_norm.weight"));
+        } else {
+            collect_dsa_tes(lp, spec.has_indexer, btes);
+        }
+        if (spec.ffn == M5FfnKind::DENSE || spec.ffn == M5FfnKind::MOE) {
+            std::string fp = "layers." + std::to_string(spec.ffn_sub);
+            btes.push_back(rd.find_tensor(fp + ".ffn_norm.weight"));
+            btes.push_back(rd.find_tensor(fp + ".ffn_connection.reader.read_logit"));
+            btes.push_back(rd.find_tensor(fp + ".ffn_connection.writer.write_logit"));
+            btes.push_back(rd.find_tensor(fp + ".ffn_connection.writer.discount.retention_logit"));
+            if (spec.ffn == M5FfnKind::DENSE) {
+                btes.push_back(rd.find_tensor(fp + ".ffn.ffn.w1.weight"));
+                btes.push_back(rd.find_tensor(fp + ".ffn.ffn.w2.weight"));
+            } else {
+                collect_moe_meta_tes(fp, true, btes);
+            }
+        }
+        tv_blk.prefetch(rd, btes);
+
+        for (int r = 0; r < tp_size_; ++r) {
+            auto& rs = ranks_[r];
             auto& blk = rs.blocks[bi];
             blk.spec = spec;
-            int sub = spec.mixer_sub;
-            std::string lp = "layers." + std::to_string(sub);
-
-            blk.d_attn_norm = load_roq_fp32_vec(rd, lp + ".attention_norm.weight", 0, H, r, rs.vram_bytes);
-            read_roq_wide_scales(rd, sub, "attention", cfg_.max_forget, blk.attn_ws);
+            blk.d_attn_norm = load_roq_fp32_vec(rd, lp + ".attention_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            read_roq_wide_scales(rd, sub, "attention", cfg_.max_forget, blk.attn_ws, &tv_blk);
 
             if (spec.mixer == M5MixerKind::GDP) {
                 int q0 = r * local_h * 128, qn = local_h * 128;
@@ -1379,11 +1812,11 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                         {lp + ".attention.wk.weight", k0, kn},
                         {lp + ".attention.wv.weight", v0, vn},
                         {lp + ".attention.wo_gate.weight", g0, gn},
-                    }, H, r, rs.vram_bytes);
+                    }, H, r, rs.vram_bytes, &tv_blk, &uploader);
                     blk.gdp.db_fused = load_roq_fused_rows(rd, {
                         {lp + ".attention.w_decay.weight", d0, dn},
                         {lp + ".attention.w_beta.weight", b0, bn},
-                    }, H, r, rs.vram_bytes);
+                    }, H, r, rs.vram_bytes, &tv_blk, &uploader);
                 } else {
                     blk.gdp.qkvg_fused = load_roq_fused_rows(rd, {
                         {lp + ".attention.wq.weight", q0, qn},
@@ -1392,138 +1825,107 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                         {lp + ".attention.wo_gate.weight", g0, gn},
                         {lp + ".attention.w_decay.weight", d0, dn},
                         {lp + ".attention.w_beta.weight", b0, bn},
-                    }, H, r, rs.vram_bytes);
+                    }, H, r, rs.vram_bytes, &tv_blk, &uploader);
                 }
-                blk.gdp.wo = load_roq_matrix(rd, lp + ".attention.wo.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
-                blk.gdp.d_conv_q = load_roq_fp32_vec(rd, lp + ".attention.q_conv1d.weight", q0 * 4, qn * 4, r, rs.vram_bytes);
-                blk.gdp.d_conv_k = load_roq_fp32_vec(rd, lp + ".attention.k_conv1d.weight", k0 * 4, kn * 4, r, rs.vram_bytes);
-                blk.gdp.d_conv_v = load_roq_fp32_vec(rd, lp + ".attention.v_conv1d.weight", v0 * 4, vn * 4, r, rs.vram_bytes);
-                blk.gdp.d_A_log = load_roq_fp32_vec(rd, lp + ".attention.decay.A_log", d0, dn, r, rs.vram_bytes);
-                blk.gdp.d_dt_bias = load_roq_fp32_vec(rd, lp + ".attention.decay.dt_bias", d0, dn, r, rs.vram_bytes);
-                blk.gdp.d_o_norm = load_roq_fp32_vec(rd, lp + ".attention.o_norm.weight", g0, gn, r, rs.vram_bytes);
+                blk.gdp.wo = load_roq_matrix(rd, lp + ".attention.wo.weight", r, tp_size_, 2, r, rs.vram_bytes, true, &tv_blk, &uploader);
+                blk.gdp.d_conv_q = load_roq_fp32_vec(rd, lp + ".attention.q_conv1d.weight", q0 * 4, qn * 4, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.gdp.d_conv_k = load_roq_fp32_vec(rd, lp + ".attention.k_conv1d.weight", k0 * 4, kn * 4, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.gdp.d_conv_v = load_roq_fp32_vec(rd, lp + ".attention.v_conv1d.weight", v0 * 4, vn * 4, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.gdp.d_A_log = load_roq_fp32_vec(rd, lp + ".attention.decay.A_log", d0, dn, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.gdp.d_dt_bias = load_roq_fp32_vec(rd, lp + ".attention.decay.dt_bias", d0, dn, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.gdp.d_o_norm = load_roq_fp32_vec(rd, lp + ".attention.o_norm.weight", g0, gn, r, rs.vram_bytes, &tv_blk, &uploader);
             } else {
-                load_dsa_roq(lp, spec.has_indexer, r, rs.vram_bytes, blk.dsa);
+                load_dsa_roq(lp, spec.has_indexer, r, rs.vram_bytes, blk.dsa, &tv_blk);
             }
 
             if (spec.ffn == M5FfnKind::DENSE) {
                 blk.has_ffn = true;
                 std::string fp = "layers." + std::to_string(spec.ffn_sub);
-                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes);
-                read_roq_wide_scales(rd, spec.ffn_sub, "ffn", cfg_.max_forget, blk.ffn_ws);
-                blk.dense.w1 = load_roq_matrix(rd, fp + ".ffn.ffn.w1.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                blk.dense.w2 = load_roq_matrix(rd, fp + ".ffn.ffn.w2.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                read_roq_wide_scales(rd, spec.ffn_sub, "ffn", cfg_.max_forget, blk.ffn_ws, &tv_blk);
+                blk.dense.w1 = load_roq_matrix(rd, fp + ".ffn.ffn.w1.weight", r, tp_size_, 1, r, rs.vram_bytes, true, &tv_blk, &uploader);
+                blk.dense.w2 = load_roq_matrix(rd, fp + ".ffn.ffn.w2.weight", r, tp_size_, 2, r, rs.vram_bytes, true, &tv_blk, &uploader);
             } else if (spec.ffn == M5FfnKind::MOE) {
                 blk.has_ffn = true;
                 std::string fp = "layers." + std::to_string(spec.ffn_sub);
-                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes);
-                read_roq_wide_scales(rd, spec.ffn_sub, "ffn", cfg_.max_forget, blk.ffn_ws);
-                load_moe_meta_roq(fp, true, r, rs.vram_bytes, blk.moe);
+                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                read_roq_wide_scales(rd, spec.ffn_sub, "ffn", cfg_.max_forget, blk.ffn_ws, &tv_blk);
+                load_moe_meta_roq(fp, true, r, rs.vram_bytes, blk.moe, &tv_blk);
             }
         }
+    }
+    tv_blk.slab.release();
 
-        auto check_w2_fast_qt = [&](const TensorEntry* te) -> bool {
-            if (!te) return false;
-            auto is_q = [](Codec c) {
-                return roq::is_qt_codec(c) || c == Codec::ROQ_T158;
-            };
-            Codec tc = static_cast<Codec>(te->codec);
-            if (is_q(tc)) return true;
-            if (tc != Codec::EXPERT_MIXED) return false;
-            int E_cnt = static_cast<int>(te->shape[0]);
-            const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*te));
-            for (int e = 0; e < E_cnt; ++e) {
-                if (sl[e].bytes > 0 && !is_q(static_cast<Codec>(sl[e].codec))) return false;
-            }
-            return true;
+    if (has_mtp_) {
+        std::vector<const TensorEntry*> mtes = {
+            rd.find_tensor("mtp_norm_e.weight"),
+            rd.find_tensor("mtp_norm_h.weight"),
+            rd.find_tensor("mtp_linear.weight"),
+            rd.find_tensor("mtp_layers.0.attention_norm.weight"),
+            rd.find_tensor("mtp_layers.0.ffn_norm.weight"),
+            rd.find_tensor("mtp_norm.weight"),
         };
+        collect_dsa_tes("mtp_layers.0", true, mtes);
+        collect_moe_meta_tes("mtp_layers.0", false, mtes);
+        tv_blk.prefetch(rd, mtes);
 
-        auto check_w2_all_qt10 = [&](const TensorEntry* te) -> bool {
-            if (!te) return false;
-            Codec tc = static_cast<Codec>(te->codec);
-            if (tc == Codec::ROQ_QT10) return true;
-            if (tc != Codec::EXPERT_MIXED) return false;
-            int E_cnt = static_cast<int>(te->shape[0]);
-            const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*te));
-            for (int e = 0; e < E_cnt; ++e) {
-                if (sl[e].bytes > 0 && static_cast<Codec>(sl[e].codec) != Codec::ROQ_QT10) return false;
-            }
-            return true;
-        };
+        const TensorEntry* w1m = rd.find_tensor("mtp_layers.0.experts.w1");
+        const TensorEntry* w2m = rd.find_tensor("mtp_layers.0.experts.w2");
+        M5ExpertFlags mf = inspect_expert_flags(w1m, w2m);
 
-        if (has_mtp_) {
+        for (int r = 0; r < tp_size_; ++r) {
+            auto& rs = ranks_[r];
             rs.mtp.present = true;
-            rs.mtp.d_norm_e = load_roq_fp32_vec(rd, "mtp_norm_e.weight", 0, H, r, rs.vram_bytes);
-            rs.mtp.d_norm_h = load_roq_fp32_vec(rd, "mtp_norm_h.weight", 0, H, r, rs.vram_bytes);
-            rs.mtp.linear = load_roq_matrix(rd, "mtp_linear.weight", r, tp_size_, 0, r, rs.vram_bytes, true);
-            rs.mtp.d_attn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.attention_norm.weight", 0, H, r, rs.vram_bytes);
-            load_dsa_roq("mtp_layers.0", true, r, rs.vram_bytes, rs.mtp.dsa);
-            rs.mtp.d_ffn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.ffn_norm.weight", 0, H, r, rs.vram_bytes);
-            load_moe_meta_roq("mtp_layers.0", false, r, rs.vram_bytes, rs.mtp.moe);
-            // Always keep MTP MoE experts in VRAM so MTP-3 drafting runs at 100% VRAM speed!
-            rs.mtp.moe.experts_w1 = load_roq_experts_3d(rd, "mtp_layers.0.experts.w1", r, tp_size_, true, r, rs.vram_bytes);
-            rs.mtp.moe.experts_w2 = load_roq_experts_3d(rd, "mtp_layers.0.experts.w2", r, tp_size_, false, r, rs.vram_bytes);
-            rs.mtp.moe.w2_fast_qt_t158 = check_w2_fast_qt(rd.find_tensor("mtp_layers.0.experts.w2"));
-            rs.mtp.moe.w2_all_qt10 = check_w2_all_qt10(rd.find_tensor("mtp_layers.0.experts.w2"));
-            rs.mtp.moe.w1_all_qt10 = check_w2_all_qt10(rd.find_tensor("mtp_layers.0.experts.w1"));
-            {
-                const TensorEntry* w1m = rd.find_tensor("mtp_layers.0.experts.w1");
-                const TensorEntry* w2m = rd.find_tensor("mtp_layers.0.experts.w2");
-                auto is_qt_only = [](Codec c) {
-                    return roq::is_qt_codec(c);
-                };
-                rs.mtp.moe.w1_all_mxfp4 = (w1m && static_cast<Codec>(w1m->codec) == Codec::ROQ_MXFP4);
-                rs.mtp.moe.w2_all_mxfp4 = (w2m && static_cast<Codec>(w2m->codec) == Codec::ROQ_MXFP4);
-                if (w2m && static_cast<Codec>(w2m->codec) == Codec::EXPERT_MIXED) {
-                    bool all_mx = true;
-                    int E_cnt = static_cast<int>(w2m->shape[0]);
-                    const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*w2m));
-                    for (int e = 0; e < E_cnt; ++e)
-                        if (sl[e].bytes > 0 && static_cast<Codec>(sl[e].codec) != Codec::ROQ_MXFP4) { all_mx = false; break; }
-                    rs.mtp.moe.w2_all_mxfp4 = all_mx;
-                }
-                bool fq = false;
-                Codec w1_uqt = Codec::FP32, w2_uqt = Codec::FP32;
-                auto detect_uniform_qt = [&](const TensorEntry* te) -> Codec {
-                    if (!te) return Codec::FP32;
-                    Codec tc = static_cast<Codec>(te->codec);
-                    if (is_qt_only(tc)) return tc;
-                    if (tc != Codec::EXPERT_MIXED) return Codec::FP32;
-                    int E_cnt = static_cast<int>(te->shape[0]);
-                    const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*te));
-                    Codec first = Codec::FP32;
-                    for (int e = 0; e < E_cnt; ++e) {
-                        if (sl[e].bytes == 0) continue;
-                        Codec ec = static_cast<Codec>(sl[e].codec);
-                        if (!is_qt_only(ec)) return Codec::FP32;
-                        if (first == Codec::FP32) first = ec;
-                        else if (ec != first) return Codec::FP32;
-                    }
-                    return first;
-                };
-                w1_uqt = detect_uniform_qt(w1m);
-                w2_uqt = detect_uniform_qt(w2m);
-                if (w1m) {
-                    Codec tc = static_cast<Codec>(w1m->codec);
-                    if (is_qt_only(tc)) fq = true;
-                    else if (tc == Codec::EXPERT_MIXED) {
-                        fq = true;
-                        int E_cnt = static_cast<int>(w1m->shape[0]);
-                        const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*w1m));
-                        for (int e = 0; e < E_cnt; ++e)
-                            if (sl[e].bytes > 0 && !is_qt_only(static_cast<Codec>(sl[e].codec))) { fq = false; break; }
-                    }
-                }
-                rs.mtp.moe.w1_fast_qt = fq;
-                rs.mtp.moe.w1_uniform_qt = w1_uqt;
-                rs.mtp.moe.w2_uniform_qt = w2_uqt;
-            }
-            rs.mtp.d_final_norm = load_roq_fp32_vec(rd, "mtp_norm.weight", 0, H, r, rs.vram_bytes);
+            rs.mtp.d_norm_e = load_roq_fp32_vec(rd, "mtp_norm_e.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            rs.mtp.d_norm_h = load_roq_fp32_vec(rd, "mtp_norm_h.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            rs.mtp.linear = load_roq_matrix(rd, "mtp_linear.weight", r, tp_size_, 0, r, rs.vram_bytes, true, &tv_blk, &uploader);
+            rs.mtp.d_attn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.attention_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            load_dsa_roq("mtp_layers.0", true, r, rs.vram_bytes, rs.mtp.dsa, &tv_blk);
+            rs.mtp.d_ffn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            load_moe_meta_roq("mtp_layers.0", false, r, rs.vram_bytes, rs.mtp.moe, &tv_blk);
+            rs.mtp.d_final_norm = load_roq_fp32_vec(rd, "mtp_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            rs.mtp.moe.w2_fast_qt_t158 = mf.w2_fast_qt_t158;
+            rs.mtp.moe.w2_all_qt10     = mf.w2_all_qt10;
+            rs.mtp.moe.w2_all_mxfp4    = mf.w2_all_mxfp4;
+            rs.mtp.moe.w1_all_qt10     = mf.w1_all_qt10;
+            rs.mtp.moe.w1_fast_qt      = mf.w1_fast_qt;
+            rs.mtp.moe.w1_all_mxfp4    = mf.w1_all_mxfp4;
+            rs.mtp.moe.w1_uniform_qt   = mf.w1_uniform_qt;
+            rs.mtp.moe.w2_uniform_qt   = mf.w2_uniform_qt;
         }
+        tv_blk.slab.release();
 
-        rs.scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, r);
+        // Read-Once MTP experts into VRAM via RoqPrefetchPipeline!
+        if (w1m && w2m) {
+            std::vector<PrefetchJob> mjobs = {
+                {w1m->data_offset, w1m->data_bytes, 0},
+                {w2m->data_offset, w2m->data_bytes, 1},
+            };
+            size_t vram_arr[2] = {ranks_[0].vram_bytes, tp_size_ == 2 ? ranks_[1].vram_bytes : 0};
+            size_t gtt_arr[2]  = {ranks_[0].gtt_bytes,  tp_size_ == 2 ? ranks_[1].gtt_bytes  : 0};
+            AlignedHostBuf mtp_reuse[2];
+            RoqPrefetchPipeline::run(rd.fast_io(), std::move(mjobs),
+                [&](const PrefetchJob& j, const uint8_t* data, size_t /*bytes*/) {
+                    DeviceMatrix out_m[2];
+                    const TensorEntry* te = (j.tag == 0) ? w1m : w2m;
+                    slice_and_upload_roq_experts_both_ranks(te, data, tp_size_, j.tag == 0, false,
+                                                            uploader, mtp_reuse, out_m, vram_arr, gtt_arr);
+                    for (int r = 0; r < tp_size_; ++r) {
+                        if (j.tag == 0) ranks_[r].mtp.moe.experts_w1 = out_m[r];
+                        else            ranks_[r].mtp.moe.experts_w2 = out_m[r];
+                    }
+                }, 2ULL * 1024 * 1024 * 1024, true);
+            for (int r = 0; r < tp_size_; ++r) ranks_[r].vram_bytes = vram_arr[r];
+        }
     }
 
-    // Pass 2: Place main MoE routed experts across 3 tiers: VRAM -> Pinned GTT Zero-Copy -> Host mmap Staged
+    uploader.sync_all();
+    for (int r = 0; r < tp_size_; ++r) {
+        ranks_[r].scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, r);
+    }
+
+    // Pass 2: Plan exact 3-tier placement for all MoE routed experts upfront, then stream ALL VRAM + GTT experts
+    // in ONE Read-Once ascending-file-offset io_uring O_DIRECT (cold) / mmap (warm) PrefetchPipeline!
     size_t vram_free0 = 0, vram_tot0 = 0;
     ROQ_HIP_CHECK(hipSetDevice(0));
     ROQ_HIP_CHECK(hipMemGetInfo(&vram_free0, &vram_tot0));
@@ -1535,6 +1937,16 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
     size_t gtt_total_budget = (54ULL * 1024 * 1024 * 1024 > used_emb_gtt)
                                   ? (54ULL * 1024 * 1024 * 1024 - used_emb_gtt) : 0;
     size_t gtt_budget_per_rank = gtt_total_budget / static_cast<size_t>(tp_size_);
+
+    struct M5ExpJobMeta {
+        size_t bi = 0;
+        bool is_w1 = true;
+        bool to_gtt = false;
+        const TensorEntry* te = nullptr;
+    };
+    std::vector<M5ExpJobMeta> exp_metas;
+    std::vector<PrefetchJob> exp_jobs;
+    std::vector<DirectGpuTransfer> tp1_direct_xfers;
 
     int n_vram = 0, n_gtt = 0, n_staged = 0;
     for (size_t bi = 0; bi < cfg_.blocks.size(); ++bi) {
@@ -1548,96 +1960,58 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                                 static_cast<size_t>(tp_size_);
         bool to_vram = (est_rank_bytes <= vram_budget);
         bool to_gtt = (!to_vram && est_rank_bytes <= gtt_budget_per_rank);
-        if (to_vram) ++n_vram;
-        else if (to_gtt) ++n_gtt;
+        if (to_vram) { ++n_vram; vram_budget = (vram_budget > est_rank_bytes) ? (vram_budget - est_rank_bytes) : 0; }
+        else if (to_gtt) { ++n_gtt; gtt_budget_per_rank = (gtt_budget_per_rank > est_rank_bytes) ? (gtt_budget_per_rank - est_rank_bytes) : 0; }
         else { ++n_staged; has_host_staged_layers_ = true; }
 
-        bool w2_is_fast_qt = false;
-        bool w2_is_all_qt10 = false;
-        bool w2_is_all_mxfp4 = false;
-        bool w1_is_all_qt10 = false;
-        bool w1_is_fast_qt = false;
-        bool w1_is_all_mxfp4 = false;
-        Codec w1_uqt = Codec::FP32;
-        Codec w2_uqt = Codec::FP32;
-        {
-            auto is_q = [](Codec c) {
-                return roq::is_qt_codec(c) || c == Codec::ROQ_T158;
-            };
-            auto is_qt_only = [](Codec c) {
-                return roq::is_qt_codec(c);
-            };
-            Codec tc = static_cast<Codec>(w2_te->codec);
-            if (is_q(tc)) {
-                w2_is_fast_qt = true;
-                w2_is_all_qt10 = (tc == Codec::ROQ_QT10);
-                if (is_qt_only(tc)) w2_uqt = tc;
-            }
-            else if (tc == Codec::ROQ_MXFP4) { w2_is_all_mxfp4 = true; }
-            else if (tc == Codec::EXPERT_MIXED) {
-                w2_is_fast_qt = true;
-                w2_is_all_qt10 = true;
-                w2_is_all_mxfp4 = true;
-                bool uqt_ok = true;
-                Codec first_qt = Codec::FP32;
-                int E_cnt = static_cast<int>(w2_te->shape[0]);
-                const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*w2_te));
-                for (int e = 0; e < E_cnt; ++e) {
-                    if (sl[e].bytes > 0) {
-                        Codec ec = static_cast<Codec>(sl[e].codec);
-                        if (!is_q(ec)) w2_is_fast_qt = false;
-                        if (ec != Codec::ROQ_QT10) w2_is_all_qt10 = false;
-                        if (ec != Codec::ROQ_MXFP4) w2_is_all_mxfp4 = false;
-                        if (!is_qt_only(ec)) uqt_ok = false;
-                        else if (first_qt == Codec::FP32) first_qt = ec;
-                        else if (ec != first_qt) uqt_ok = false;
-                    }
-                }
-                if (uqt_ok && first_qt != Codec::FP32) w2_uqt = first_qt;
-            }
-            Codec tc1 = static_cast<Codec>(w1_te->codec);
-            if (is_qt_only(tc1)) { w1_is_fast_qt = true; w1_is_all_qt10 = (tc1 == Codec::ROQ_QT10); w1_uqt = tc1; }
-            else if (tc1 == Codec::ROQ_MXFP4) w1_is_all_mxfp4 = true;
-            else if (tc1 == Codec::EXPERT_MIXED) {
-                w1_is_all_qt10 = true;
-                w1_is_fast_qt = true;
-                w1_is_all_mxfp4 = true;
-                bool uqt_ok = true;
-                Codec first_qt = Codec::FP32;
-                int E_cnt = static_cast<int>(w1_te->shape[0]);
-                const ExpertSlice* sl = static_cast<const ExpertSlice*>(rd.tensor_ptr(*w1_te));
-                for (int e = 0; e < E_cnt; ++e) {
-                    if (sl[e].bytes > 0) {
-                        Codec ec = static_cast<Codec>(sl[e].codec);
-                        if (ec != Codec::ROQ_QT10) w1_is_all_qt10 = false;
-                        if (!is_qt_only(ec)) { w1_is_fast_qt = false; uqt_ok = false; }
-                        else if (first_qt == Codec::FP32) first_qt = ec;
-                        else if (ec != first_qt) uqt_ok = false;
-                        if (ec != Codec::ROQ_MXFP4) w1_is_all_mxfp4 = false;
-                    }
-                }
-                if (uqt_ok && first_qt != Codec::FP32) w1_uqt = first_qt;
-            }
-        }
-        size_t actual_r0 = 0;
+        M5ExpertFlags fl = inspect_expert_flags(w1_te, w2_te);
         for (int r = 0; r < tp_size_; ++r) {
-            auto& rs = ranks_[r];
-            auto& moe = rs.blocks[bi].moe;
-            moe.w2_fast_qt_t158 = w2_is_fast_qt;
-            moe.w2_all_qt10 = w2_is_all_qt10;
-            moe.w2_all_mxfp4 = w2_is_all_mxfp4;
-            moe.w1_all_qt10 = w1_is_all_qt10;
-            moe.w1_fast_qt = w1_is_fast_qt;
-            moe.w1_all_mxfp4 = w1_is_all_mxfp4;
-            moe.w1_uniform_qt = w1_uqt;
-            moe.w2_uniform_qt = w2_uqt;
-            if (to_vram || to_gtt) {
-                moe.experts_w1 = load_roq_experts_3d(rd, fp + ".experts.w1", r, tp_size_, true, r, rs.vram_bytes,
-                                                     to_gtt, &rs.gtt_bytes);
-                moe.experts_w2 = load_roq_experts_3d(rd, fp + ".experts.w2", r, tp_size_, false, r, rs.vram_bytes,
-                                                     to_gtt, &rs.gtt_bytes);
-                if (r == 0) actual_r0 = moe.experts_w1.bytes + moe.experts_w2.bytes;
+            auto& moe = ranks_[r].blocks[bi].moe;
+            moe.w2_fast_qt_t158 = fl.w2_fast_qt_t158;
+            moe.w2_all_qt10     = fl.w2_all_qt10;
+            moe.w2_all_mxfp4    = fl.w2_all_mxfp4;
+            moe.w1_all_qt10     = fl.w1_all_qt10;
+            moe.w1_fast_qt      = fl.w1_fast_qt;
+            moe.w1_all_mxfp4    = fl.w1_all_mxfp4;
+            moe.w1_uniform_qt   = fl.w1_uniform_qt;
+            moe.w2_uniform_qt   = fl.w2_uniform_qt;
+        }
+
+        if (to_vram || to_gtt) {
+            if (tp_size_ == 1) {
+                auto plan_tp1 = [&](const TensorEntry* te, bool is_w1) {
+                    DeviceMatrix& dm = is_w1 ? ranks_[0].blocks[bi].moe.experts_w1 : ranks_[0].blocks[bi].moe.experts_w2;
+                    dm.codec = static_cast<Codec>(te->codec);
+                    dm.hadamard_seed = te->hadamard_seed;
+                    dm.rows = static_cast<int>(te->shape[1]);
+                    dm.cols = static_cast<int>(te->shape[2]);
+                    dm.bytes = te->data_bytes;
+                    dm.is_host_pinned = to_gtt;
+                    ROQ_HIP_CHECK(hipSetDevice(0));
+                    if (to_gtt) {
+                        ROQ_HIP_CHECK(hipHostMalloc(&dm.d_ptr, dm.bytes, hipHostMallocMapped));
+                        ranks_[0].gtt_bytes += dm.bytes;
+                    } else {
+                        ROQ_HIP_CHECK(hipMalloc(&dm.d_ptr, dm.bytes));
+                        ranks_[0].vram_bytes += dm.bytes;
+                    }
+                    tp1_direct_xfers.push_back({te->data_offset, te->data_bytes, dm.d_ptr, nullptr, 0, 1, to_gtt, false});
+                };
+                plan_tp1(w1_te, true);
+                plan_tp1(w2_te, false);
             } else {
+                uint32_t t1 = static_cast<uint32_t>(exp_metas.size());
+                exp_metas.push_back({bi, true, to_gtt, w1_te});
+                exp_jobs.push_back({w1_te->data_offset, w1_te->data_bytes, t1});
+                uint32_t t2 = static_cast<uint32_t>(exp_metas.size());
+                exp_metas.push_back({bi, false, to_gtt, w2_te});
+                exp_jobs.push_back({w2_te->data_offset, w2_te->data_bytes, t2});
+            }
+        } else {
+            rd.advise_random(*w1_te);
+            rd.advise_random(*w2_te);
+            for (int r = 0; r < tp_size_; ++r) {
+                auto& moe = ranks_[r].blocks[bi].moe;
                 moe.is_host_staged = true;
                 moe.h_w1_src = rd.tensor_ptr(*w1_te);
                 moe.h_w2_src = rd.tensor_ptr(*w2_te);
@@ -1650,9 +2024,39 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                 moe.h_full_L = static_cast<int>(w1_te->shape[2]);
             }
         }
-        if (to_vram) vram_budget = (vram_budget > actual_r0) ? (vram_budget - actual_r0) : 0;
-        else if (to_gtt) gtt_budget_per_rank = (gtt_budget_per_rank > actual_r0) ? (gtt_budget_per_rank - actual_r0) : 0;
     }
+
+    TransferStats exp_st{};
+    if (!tp1_direct_xfers.empty()) {
+        exp_st = uploader.stream_batch(rd.fast_io(), std::move(tp1_direct_xfers));
+    } else if (!exp_jobs.empty()) {
+        size_t vram_arr[2] = {ranks_[0].vram_bytes, ranks_[1].vram_bytes};
+        size_t gtt_arr[2]  = {ranks_[0].gtt_bytes,  ranks_[1].gtt_bytes};
+        AlignedHostBuf exp_reuse[2];
+        exp_st = RoqPrefetchPipeline::run(rd.fast_io(), std::move(exp_jobs),
+            [&](const PrefetchJob& j, const uint8_t* data, size_t /*bytes*/) {
+                const auto& m = exp_metas[j.tag];
+                DeviceMatrix out_m[2];
+                slice_and_upload_roq_experts_both_ranks(m.te, data, tp_size_, m.is_w1, m.to_gtt,
+                                                        uploader, exp_reuse, out_m, vram_arr, gtt_arr);
+                for (int r = 0; r < tp_size_; ++r) {
+                    if (m.is_w1) ranks_[r].blocks[m.bi].moe.experts_w1 = out_m[r];
+                    else         ranks_[r].blocks[m.bi].moe.experts_w2 = out_m[r];
+                }
+            }, 2ULL * 1024 * 1024 * 1024, true);
+        uploader.sync_all();
+        for (int r = 0; r < tp_size_; ++r) {
+            ranks_[r].vram_bytes = vram_arr[r];
+            ranks_[r].gtt_bytes  = gtt_arr[r];
+        }
+    }
+
+    double tot_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    printf("[Mistral5] FastIO load: %.2fs (experts %.2f GB @ %.2f GB/s %s)\n",
+           tot_sec, exp_st.total_file_bytes / 1e9,
+           (exp_st.total_file_bytes / 1e9) / std::max(exp_st.elapsed_sec, 1e-6),
+           exp_st.used_warm_cache ? "WARM-cache" : (exp_st.used_o_direct ? "COLD-uring-direct" : (exp_st.used_io_uring ? "COLD-uring" : "COLD-pread")));
+    fflush(stdout);
 
     if (has_host_staged_layers_) {
         kept_roq_reader_ = std::move(rd_ptr);

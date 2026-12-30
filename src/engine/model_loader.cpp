@@ -3,6 +3,7 @@
 
 #include "roq/runtime.h"
 #include "roq/engine_common.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/vision.h"
 #include "roq/hip_utils.h"
@@ -209,6 +210,11 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
            roq_path.c_str(), roq_reader_->header().total_file_bytes / 1e9,
            tp_size_, static_cast<int>(kv_codec));
 
+    // Read-Once O_DIRECT io_uring preload of all non-PLE GPU weights (zero double-reads across TP ranks!)
+    RoqFilePreloader preloader;
+    preloader.preload(*roq_reader_, "ple_embedding");
+    auto tptr = [&](const TensorEntry& e) -> const void* { return preloader.ptr(*roq_reader_, e); };
+
     if (tp_size_ == 2) {
         comm_.init(max_chunk_ * cfg_.hidden_size * 4);
         dual_runner_.start();
@@ -235,12 +241,12 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
         m.bytes = e->data_bytes;
         if (allow_soa && codec_supports_soa(m.codec)) {
             std::vector<uint8_t> tmp(e->data_bytes);
-            std::memcpy(tmp.data(), roq_reader_->tensor_ptr(*e), e->data_bytes);
+            std::memcpy(tmp.data(), tptr(*e), e->data_bytes);
             repack_matrix_aos_to_soa(tmp.data(), m.rows, m.cols, m.codec);
             m.d_ptr = upload_buf<uint8_t>(tmp.data(), tmp.size(), r);
             m.is_soa = true;
         } else {
-            m.d_ptr = upload_buf<uint8_t>(roq_reader_->tensor_ptr(*e), e->data_bytes, r);
+            m.d_ptr = upload_buf<uint8_t>(tptr(*e), e->data_bytes, r);
         }
         return m;
     };
@@ -251,7 +257,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
         int full_rows = static_cast<int>(e->shape[0]);
         int cols = static_cast<int>(e->shape[1]);
         int local_rows = full_rows / tp_size_;
-        auto sliced = slice_roq_rows(roq_reader_->tensor_ptr(*e), full_rows, cols,
+        auto sliced = slice_roq_rows(tptr(*e), full_rows, cols,
                                      static_cast<Codec>(e->codec), r * local_rows, local_rows);
         DeviceMatrix m;
         m.codec = static_cast<Codec>(e->codec);
@@ -274,7 +280,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
         int rows = static_cast<int>(e->shape[0]);
         int full_cols = static_cast<int>(e->shape[1]);
         int local_cols = full_cols / tp_size_;
-        auto sliced = slice_roq_cols(roq_reader_->tensor_ptr(*e), rows, full_cols,
+        auto sliced = slice_roq_cols(tptr(*e), rows, full_cols,
                                      static_cast<Codec>(e->codec), r * local_cols, local_cols);
         DeviceMatrix m;
         m.codec = static_cast<Codec>(e->codec);
@@ -294,7 +300,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
     auto load_fp32 = [&](int r, const std::string& name) -> float* {
         const TensorEntry* e = roq_reader_->find_tensor(name);
         if (!e) throw std::runtime_error("Missing FP32 tensor in .roq: " + name);
-        return upload_buf<float>(roq_reader_->tensor_ptr(*e), e->data_bytes, r);
+        return upload_buf<float>(tptr(*e), e->data_bytes, r);
     };
 
     auto load_hc = [&](int r, const std::string& pfx, bool has_inject) -> HCWeightsGPU {
@@ -304,7 +310,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
         const TensorEntry* ue = roq_reader_->find_tensor(pfx + "input_mix_weight_up.weight");
         if (!ue) throw std::runtime_error("Missing tensor in .roq: " + pfx + "input_mix_weight_up.weight");
         Codec uc = static_cast<Codec>(ue->codec);
-        auto up_inter = interleave_hc_up(roq_reader_->tensor_ptr(*ue), uc, cfg_.hc_count, cfg_.hidden_size,
+        auto up_inter = interleave_hc_up(tptr(*ue), uc, cfg_.hc_count, cfg_.hidden_size,
                                          static_cast<int>(ue->shape[1]));
         bool up_soa = codec_supports_soa(uc);
         if (up_soa) repack_matrix_aos_to_soa(up_inter.data(), static_cast<size_t>(ue->shape[0]), static_cast<size_t>(ue->shape[1]), uc);
@@ -348,7 +354,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
                 std::string lp = pfx + "linear_attn.";
                 const TensorEntry* qe = roq_reader_->find_tensor(lp + "in_proj_qkv.weight");
                 Codec qc = static_cast<Codec>(qe->codec);
-                auto qkv_s = slice_gdn_qkv(roq_reader_->tensor_ptr(*qe), cfg_.hidden_size, qc, r, tp_size_);
+                auto qkv_s = slice_gdn_qkv(tptr(*qe), cfg_.hidden_size, qc, r, tp_size_);
                 bool qkv_soa = codec_supports_soa(qc);
                 if (qkv_soa) repack_matrix_aos_to_soa(qkv_s.data(), 8192 / tp_size_, cfg_.hidden_size, qc);
                 lw.gdn_qkv = {upload_buf<uint8_t>(qkv_s.data(), qkv_s.size(), r), qkv_s.size(),
@@ -361,7 +367,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
 
                 // Slice conv1d [8192, 4] matching Q/K/V split!
                 const TensorEntry* ce = roq_reader_->find_tensor(lp + "conv1d.weight");
-                const float* cf = static_cast<const float*>(roq_reader_->tensor_ptr(*ce));
+                const float* cf = static_cast<const float*>(tptr(*ce));
                 int q_r = 2048 / tp_size_, k_r = 2048 / tp_size_, v_r = 4096 / tp_size_;
                 std::vector<float> lc((q_r + k_r + v_r) * 4);
                 std::memcpy(lc.data(), cf + (r * q_r) * 4, q_r * 4 * 4);
@@ -370,8 +376,8 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
                 lw.d_gdn_conv = upload_buf<float>(lc.data(), lc.size() * 4, r);
 
                 int lvh = cfg_.linear_num_value_heads / tp_size_;
-                const float* al = static_cast<const float*>(roq_reader_->tensor_ptr(*roq_reader_->find_tensor(lp + "A_log")));
-                const float* dt = static_cast<const float*>(roq_reader_->tensor_ptr(*roq_reader_->find_tensor(lp + "dt_bias")));
+                const float* al = static_cast<const float*>(tptr(*roq_reader_->find_tensor(lp + "A_log")));
+                const float* dt = static_cast<const float*>(tptr(*roq_reader_->find_tensor(lp + "dt_bias")));
                 lw.d_gdn_A_log = upload_buf<float>(al + r * lvh, lvh * 4, r);
                 lw.d_gdn_dt_bias = upload_buf<float>(dt + r * lvh, lvh * 4, r);
                 lw.d_gdn_norm = load_fp32(r, lp + "norm.weight");
@@ -387,7 +393,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
 
             const TensorEntry* gue = roq_reader_->find_tensor(mp + "experts.gate_up_proj");
             Codec gu_codec = Codec::EXPERT_MIXED;
-            auto gus = slice_experts_gate_up(roq_reader_->tensor_ptr(*gue), cfg_.num_experts,
+            auto gus = slice_experts_gate_up(tptr(*gue), cfg_.num_experts,
                                              cfg_.moe_intermediate_size, cfg_.hidden_size, r, tp_size_, gu_codec);
             repack_experts_aos_to_soa(gus.data(), cfg_.num_experts,
                                       2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, gu_codec);
@@ -397,7 +403,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
 
             const TensorEntry* dne = roq_reader_->find_tensor(mp + "experts.down_proj");
             Codec dn_codec = Codec::EXPERT_MIXED;
-            auto dns = slice_experts_down(roq_reader_->tensor_ptr(*dne), cfg_.num_experts,
+            auto dns = slice_experts_down(tptr(*dne), cfg_.num_experts,
                                           cfg_.hidden_size, cfg_.moe_intermediate_size, r, tp_size_, dn_codec);
             repack_experts_aos_to_soa(dns.data(), cfg_.num_experts,
                                       cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, dn_codec);
@@ -447,7 +453,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
 
             const TensorEntry* gue = roq_reader_->find_tensor(mp + "mlp.experts.gate_up_proj");
             Codec gu_codec = Codec::EXPERT_MIXED;
-            auto gus = slice_experts_gate_up(roq_reader_->tensor_ptr(*gue), cfg_.num_experts,
+            auto gus = slice_experts_gate_up(tptr(*gue), cfg_.num_experts,
                                              cfg_.moe_intermediate_size, cfg_.hidden_size, r, tp_size_, gu_codec);
             repack_experts_aos_to_soa(gus.data(), cfg_.num_experts,
                                       2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, gu_codec);
@@ -456,7 +462,7 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
                                        2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, false, true};
             const TensorEntry* dne = roq_reader_->find_tensor(mp + "mlp.experts.down_proj");
             Codec dn_codec = Codec::EXPERT_MIXED;
-            auto dns = slice_experts_down(roq_reader_->tensor_ptr(*dne), cfg_.num_experts,
+            auto dns = slice_experts_down(tptr(*dne), cfg_.num_experts,
                                           cfg_.hidden_size, cfg_.moe_intermediate_size, r, tp_size_, dn_codec);
             repack_experts_aos_to_soa(dns.data(), cfg_.num_experts,
                                       cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, dn_codec);
@@ -476,11 +482,13 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
     } else {
         load_rank(0);
     }
+    preloader.release();
 
     // Bind zero-copy host-pinned PLE n-gram table (stays in 123 GiB RAM -> 0 GB VRAM!)
     std::string ple_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight";
     const TensorEntry* pe = roq_reader_->find_tensor(ple_name);
     if (pe) {
+        roq_reader_->advise_random(*pe);
         ple_table_.host_table_ptr = static_cast<const uint8_t*>(roq_reader_->tensor_ptr(*pe));
         ple_table_.host_bytes = pe->data_bytes;
         ple_table_.num_rows = static_cast<int64_t>(pe->shape[0]);

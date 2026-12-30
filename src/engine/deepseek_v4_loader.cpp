@@ -3,6 +3,7 @@
 
 #include "roq/deepseek_v4_runtime.h"
 #include "roq/engine_common.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/hip_utils.h"
 #include <sys/mman.h>
@@ -920,10 +921,12 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
         if (const TensorEntry* te = rr.find_tensor(fp4_nm)) {
             engram_tables_[ei].is_fp4 = true;
             engram_tables_[ei].interleaved_rows = true;
+            rr.advise_random(*te);
             engram_tables_[ei].h_weight = static_cast<const uint8_t*>(rr.tensor_ptr(*te));
         } else if (const TensorEntry* te8 = rr.find_tensor(fp8_nm)) {
             engram_tables_[ei].is_fp4 = false;
             engram_tables_[ei].interleaved_rows = true;
+            rr.advise_random(*te8);
             engram_tables_[ei].h_weight = static_cast<const uint8_t*>(rr.tensor_ptr(*te8));
         }
     }
@@ -1135,10 +1138,9 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
             rk.gtt_bytes = total_gtt_need;
         }
 
-        // Reusable bounce buffer for pread -> VRAM (zero mmap page-cache bloat!)
-        std::vector<uint8_t> bounce(max_vram_buf);
-
-        // Pass 2b: Stream experts via pread() + POSIX_FADV_DONTNEED!
+        // Pass 2b: Allocate VRAM expert buffers & stream ALL VRAM + GTT experts via Zero-Drain io_uring O_DIRECT!
+        std::vector<DirectGpuTransfer> exp_xfers;
+        exp_xfers.reserve(static_cast<size_t>(cfg_.num_hidden_layers) * 2);
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             const auto& pl = plans[l];
             auto& lw = rk.layers[l];
@@ -1152,15 +1154,13 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
             if (pl.tier == ExpTier::VRAM) {
                 lw.experts_w13.codec = pl.c13; lw.experts_w13.rows = 2 * pl.inter; lw.experts_w13.cols = H;
                 lw.experts_w13.bytes = pl.loc13_b; lw.experts_w13.hadamard_seed = pl.te13->hadamard_seed; lw.experts_w13.out_fwht_seed = out13;
-                rr.read_at(off13, bounce.data(), pl.loc13_b, true);
                 ROQ_HIP_CHECK(hipMalloc(&lw.experts_w13.d_ptr, pl.loc13_b));
-                ROQ_HIP_CHECK(hipMemcpy(lw.experts_w13.d_ptr, bounce.data(), pl.loc13_b, hipMemcpyHostToDevice));
+                exp_xfers.push_back({off13, pl.loc13_b, lw.experts_w13.d_ptr, nullptr, r, 1, false, false});
 
                 lw.experts_w2.codec = pl.c2; lw.experts_w2.rows = H; lw.experts_w2.cols = pl.inter;
                 lw.experts_w2.bytes = pl.loc2_b; lw.experts_w2.hadamard_seed = pl.te2->hadamard_seed; lw.experts_w2.out_fwht_seed = out2;
-                rr.read_at(off2, bounce.data(), pl.loc2_b, true);
                 ROQ_HIP_CHECK(hipMalloc(&lw.experts_w2.d_ptr, pl.loc2_b));
-                ROQ_HIP_CHECK(hipMemcpy(lw.experts_w2.d_ptr, bounce.data(), pl.loc2_b, hipMemcpyHostToDevice));
+                exp_xfers.push_back({off2, pl.loc2_b, lw.experts_w2.d_ptr, nullptr, r, 1, false, false});
 
                 rk.vram_bytes += pl.loc13_b + pl.loc2_b;
             } else if (pl.tier == ExpTier::GTT) {
@@ -1171,13 +1171,13 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
                 lw.experts_w13.bytes = pl.loc13_b; lw.experts_w13.hadamard_seed = pl.te13->hadamard_seed; lw.experts_w13.out_fwht_seed = out13;
                 lw.experts_w13.is_host_pinned = true;
                 lw.experts_w13.d_ptr = pool_base + pl.gtt_off13;
-                rr.read_at(off13, lw.experts_w13.d_ptr, pl.loc13_b, true);
+                exp_xfers.push_back({off13, pl.loc13_b, lw.experts_w13.d_ptr, nullptr, r, 1, true, false});
 
                 lw.experts_w2.codec = pl.c2; lw.experts_w2.rows = H; lw.experts_w2.cols = pl.inter;
                 lw.experts_w2.bytes = pl.loc2_b; lw.experts_w2.hadamard_seed = pl.te2->hadamard_seed; lw.experts_w2.out_fwht_seed = out2;
                 lw.experts_w2.is_host_pinned = true;
                 lw.experts_w2.d_ptr = pool_base + pl.gtt_off2;
-                rr.read_at(off2, lw.experts_w2.d_ptr, pl.loc2_b, true);
+                exp_xfers.push_back({off2, pl.loc2_b, lw.experts_w2.d_ptr, nullptr, r, 1, true, false});
             } else {
                 lw.is_roq_host_staged = true;
                 lw.h_roq_w13_src   = static_cast<const uint8_t*>(rr.tensor_ptr(*pl.te13)) + static_cast<size_t>(r) * pl.loc13_b;
@@ -1189,6 +1189,15 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
                 lw.experts_w13.out_fwht_seed = out13;
                 lw.experts_w2.out_fwht_seed  = out2;
             }
+        }
+        (void)max_vram_buf;
+        {
+            DualGpuAsyncUploader exp_up(tp_size_);
+            auto st_exp = exp_up.stream_batch(rr.fast_io(), std::move(exp_xfers));
+            fprintf(stderr, "[DeepSeekV4] Rank %d FastIO experts: %.2f GB in %.2fs (%.2f GB/s %s)\n",
+                    r, st_exp.total_file_bytes / 1e9, st_exp.elapsed_sec,
+                    (st_exp.total_file_bytes / 1e9) / std::max(st_exp.elapsed_sec, 1e-6),
+                    st_exp.used_warm_cache ? "WARM-cache" : (st_exp.used_o_direct ? "COLD-uring-direct" : (st_exp.used_io_uring ? "COLD-uring" : "COLD-pread")));
         }
         (void)evict_mmap;
 

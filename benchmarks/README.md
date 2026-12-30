@@ -1,6 +1,10 @@
 # ROQ Benchmarks
 
-All ROQ quality, logit-fidelity, capability, 1M-context, and throughput benchmarks live in this directory.
+All ROQ quality, logit-fidelity, capability, 1M-context, load-speed, and throughput benchmarks live in this directory.
+
+## Engine & Infrastructure Reports
+
+- **[Fast Weight Loader (`io_uring` + `O_DIRECT` + `cachestat` + Read-Once Dual-GPU)](fast_io_loader.md)** — Zero-dependency Linux `io_uring` `O_DIRECT` + `SYS_cachestat` warm-cache oracle + persistent `256 MiB` pinned DMA ring across all 8 architectures: **`Hy4.1-flash`** (`197.6 s → 10.00 s` cold / `4.22–5.13 s` warm, **`19.8×–46.8×` faster**), **`NemoChonk-Nano-95B`** (`130.7 s → 18.47 s` cold / `12.78 s` warm, **`7.1×–10.2×` faster**), **`Muse-Glimmer-30B`** (`18.1 s → 5.30 s` `TP=2` / `2.97 s` `TP=1` cold, `2.33–2.58 s` warm), **`NemoChonk-Flash-422B`** (`36.18 s` cold into 54.3 GB VRAM + 28.5 GB GTT), and **`5.22 GB/s` cold / `14.72 GB/s` warm** raw 8 GB dual-GPU DMA microbench with 100% bit-exact parity.
 
 ## Model Reports
 

@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "roq/hy_v4_flash_runtime.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/hip_utils.h"
 #include "roq/quantizer.h"
 #include "roq/soa_repack.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -918,38 +920,117 @@ bool Hy4VisionEncoder::load_from_roq(const RoqReader& reader, const HyV4FlashCon
     const int P = cfg_.vit_patch_size;
     const int M = cfg_.vit_spatial_merge_size;
 
-    patch_embed_  = load_roq_matrix_full(reader, "vit.embeddings.patch_embedding.weight", device_id, vram_bytes_, D, 3 * P * P);
-    d_patch_bias_ = load_roq_f32(reader, "vit.embeddings.patch_embedding.bias", device_id, vram_bytes_);
-    d_pos_embed_  = load_roq_f32(reader, "vit.embeddings.position_embedding.weight", device_id, vram_bytes_);
+    DualGpuAsyncUploader uploader(1, 4, 16ULL * 1024 * 1024);
+    std::vector<DirectGpuTransfer> direct_xfers;
+    struct VitCpuTask {
+        const TensorEntry* te = nullptr;
+        bool is_f32 = false;
+        void* d_dst = nullptr;
+        int rows = 0, cols = 0;
+        Codec codec = Codec::FP32;
+        bool needs_soa = false;
+    };
+    std::vector<VitCpuTask> cpu_tasks;
+    std::vector<PrefetchJob> cpu_jobs;
+
+    ROQ_HIP_CHECK(hipSetDevice(device_id));
+    auto plan_f32 = [&](const std::string& name) -> float* {
+        const auto* e = reader.find_tensor(name);
+        if (!e) throw std::runtime_error("Hy4Vision missing tensor in .roq: " + name);
+        size_t n = 1;
+        for (uint32_t d = 0; d < e->ndims; ++d) n *= e->shape[d];
+        float* d_ptr = nullptr;
+        ROQ_HIP_CHECK(hipMalloc(&d_ptr, n * sizeof(float)));
+        vram_bytes_ += n * sizeof(float);
+        if (static_cast<Codec>(e->codec) == Codec::FP32) {
+            direct_xfers.push_back({e->data_offset, n * sizeof(float), d_ptr, nullptr, device_id, device_id, false, false});
+        } else {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            cpu_tasks.push_back({e, true, d_ptr, static_cast<int>(n), 1, static_cast<Codec>(e->codec), false});
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        }
+        return d_ptr;
+    };
+
+    auto plan_mat = [&](const std::string& name, int ov_r = 0, int ov_c = 0) -> DeviceMatrix {
+        const auto* e = reader.find_tensor(name);
+        if (!e) throw std::runtime_error("Hy4Vision missing matrix in .roq: " + name);
+        int rows = (ov_r > 0) ? ov_r : static_cast<int>(e->shape[0]);
+        int cols = (ov_c > 0) ? ov_c : static_cast<int>(e->shape[1]);
+        Codec c = static_cast<Codec>(e->codec);
+        DeviceMatrix m;
+        m.rows = rows; m.cols = cols; m.codec = c;
+        m.hadamard_seed = e->hadamard_seed;
+        m.out_fwht_seed = (e->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e->hadamard_seed) : 0u;
+        m.bytes = e->data_bytes;
+        m.is_soa = codec_supports_soa(c) && (cols % 128 == 0);
+        ROQ_HIP_CHECK(hipMalloc(&m.d_ptr, m.bytes));
+        vram_bytes_ += m.bytes;
+        if (m.is_soa) {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            cpu_tasks.push_back({e, false, m.d_ptr, rows, cols, c, true});
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        } else {
+            direct_xfers.push_back({e->data_offset, e->data_bytes, m.d_ptr, nullptr, device_id, device_id, false, false});
+        }
+        return m;
+    };
+
+    patch_embed_  = plan_mat("vit.embeddings.patch_embedding.weight", D, 3 * P * P);
+    d_patch_bias_ = plan_f32("vit.embeddings.patch_embedding.bias");
+    d_pos_embed_  = plan_f32("vit.embeddings.position_embedding.weight");
 
     blocks_.resize(cfg_.vit_depth);
     for (int i = 0; i < cfg_.vit_depth; ++i) {
         std::string p = "vit.layers." + std::to_string(i) + ".";
         auto& b = blocks_[i];
-        b.d_ln1_w = load_roq_f32(reader, p + "input_layernorm.weight", device_id, vram_bytes_);
-        b.d_ln1_b = load_roq_f32(reader, p + "input_layernorm.bias", device_id, vram_bytes_);
-        b.q_w     = load_roq_matrix_full(reader, p + "self_attn.q_proj.weight", device_id, vram_bytes_);
-        b.k_w     = load_roq_matrix_full(reader, p + "self_attn.k_proj.weight", device_id, vram_bytes_);
-        b.v_w     = load_roq_matrix_full(reader, p + "self_attn.v_proj.weight", device_id, vram_bytes_);
-        b.o_w     = load_roq_matrix_full(reader, p + "self_attn.o_proj.weight", device_id, vram_bytes_);
-        b.d_q_b   = load_roq_f32(reader, p + "self_attn.q_proj.bias", device_id, vram_bytes_);
-        b.d_k_b   = load_roq_f32(reader, p + "self_attn.k_proj.bias", device_id, vram_bytes_);
-        b.d_v_b   = load_roq_f32(reader, p + "self_attn.v_proj.bias", device_id, vram_bytes_);
-        b.d_o_b   = load_roq_f32(reader, p + "self_attn.o_proj.bias", device_id, vram_bytes_);
-        b.d_ln2_w = load_roq_f32(reader, p + "post_attention_layernorm.weight", device_id, vram_bytes_);
-        b.d_ln2_b = load_roq_f32(reader, p + "post_attention_layernorm.bias", device_id, vram_bytes_);
-        b.fc1_w   = load_roq_matrix_full(reader, p + "mlp.dense_h_to_4h.weight", device_id, vram_bytes_);
-        b.fc2_w   = load_roq_matrix_full(reader, p + "mlp.dense_4h_to_h.weight", device_id, vram_bytes_);
-        b.d_fc1_b = load_roq_f32(reader, p + "mlp.dense_h_to_4h.bias", device_id, vram_bytes_);
-        b.d_fc2_b = load_roq_f32(reader, p + "mlp.dense_4h_to_h.bias", device_id, vram_bytes_);
+        b.d_ln1_w = plan_f32(p + "input_layernorm.weight");
+        b.d_ln1_b = plan_f32(p + "input_layernorm.bias");
+        b.q_w     = plan_mat(p + "self_attn.q_proj.weight");
+        b.k_w     = plan_mat(p + "self_attn.k_proj.weight");
+        b.v_w     = plan_mat(p + "self_attn.v_proj.weight");
+        b.o_w     = plan_mat(p + "self_attn.o_proj.weight");
+        b.d_q_b   = plan_f32(p + "self_attn.q_proj.bias");
+        b.d_k_b   = plan_f32(p + "self_attn.k_proj.bias");
+        b.d_v_b   = plan_f32(p + "self_attn.v_proj.bias");
+        b.d_o_b   = plan_f32(p + "self_attn.o_proj.bias");
+        b.d_ln2_w = plan_f32(p + "post_attention_layernorm.weight");
+        b.d_ln2_b = plan_f32(p + "post_attention_layernorm.bias");
+        b.fc1_w   = plan_mat(p + "mlp.dense_h_to_4h.weight");
+        b.fc2_w   = plan_mat(p + "mlp.dense_4h_to_h.weight");
+        b.d_fc1_b = plan_f32(p + "mlp.dense_h_to_4h.bias");
+        b.d_fc2_b = plan_f32(p + "mlp.dense_4h_to_h.bias");
     }
 
-    d_perc_norm_   = load_roq_f32(reader, "vit.perceive.norm.weight", device_id, vram_bytes_);
-    perc_conv_     = load_roq_matrix_full(reader, "vit.perceive.proj.0.weight", device_id, vram_bytes_, D * M * M, D * M * M);
-    d_perc_b0_     = load_roq_f32(reader, "vit.perceive.proj.0.bias", device_id, vram_bytes_);
-    perc_out_      = load_roq_matrix_full(reader, "vit.perceive.proj.2.weight", device_id, vram_bytes_, cfg_.vit_out_hidden_size, D * M * M);
-    d_perc_b2_     = load_roq_f32(reader, "vit.perceive.proj.2.bias", device_id, vram_bytes_);
-    d_img_newline_ = load_roq_f32(reader, "vit.perceive.image_newline", device_id, vram_bytes_);
+    d_perc_norm_   = plan_f32("vit.perceive.norm.weight");
+    perc_conv_     = plan_mat("vit.perceive.proj.0.weight", D * M * M, D * M * M);
+    d_perc_b0_     = plan_f32("vit.perceive.proj.0.bias");
+    perc_out_      = plan_mat("vit.perceive.proj.2.weight", cfg_.vit_out_hidden_size, D * M * M);
+    d_perc_b2_     = plan_f32("vit.perceive.proj.2.bias");
+    d_img_newline_ = plan_f32("vit.perceive.image_newline");
+
+    if (!direct_xfers.empty()) {
+        uploader.stream_batch(reader.fast_io(), std::move(direct_xfers));
+    }
+    if (!cpu_jobs.empty()) {
+        RoqPrefetchPipeline::run(reader.fast_io(), std::move(cpu_jobs),
+            [&](const PrefetchJob& j, const uint8_t* data, size_t bytes) {
+                const auto& t = cpu_tasks[j.tag];
+                if (t.is_f32) {
+                    size_t n = static_cast<size_t>(t.rows);
+                    std::vector<float> tmp(n);
+                    const uint16_t* b = reinterpret_cast<const uint16_t*>(data);
+                    for (size_t k = 0; k < n; ++k) tmp[k] = h_bf16_to_f32(b[k]);
+                    uploader.upload_host_async(device_id, t.d_dst, tmp.data(), n * sizeof(float));
+                } else if (t.needs_soa) {
+                    std::vector<uint8_t> soa(bytes);
+                    std::memcpy(soa.data(), data, bytes);
+                    repack_matrix_aos_to_soa(soa.data(), t.rows, t.cols, t.codec);
+                    uploader.upload_host_async(device_id, t.d_dst, soa.data(), bytes);
+                }
+            }, 128ULL * 1024 * 1024, true);
+        uploader.sync_all();
+    }
 
     loaded_ = true;
     printf("[Hy4Vision] Loaded %dL SigLIP2 ViT from .roq on GPU %d (VRAM=%.2f GB)\n",
@@ -1585,6 +1666,7 @@ bool HyV4FlashEngine::attach_vision_from_dir(const std::string& model_dir) {
 
 void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
                                KVCodec kv_codec, int max_ctx, int max_prefill_chunk) {
+    auto t_load0 = std::chrono::steady_clock::now();
     free_all();
     verify_gfx1201_devices(tp_size);
     tp_size_ = tp_size;
@@ -1593,7 +1675,8 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
     bf16_ref_mode_ = false;
 
     roq_reader_ = std::make_unique<RoqReader>(roq_path);
-    cfg_ = HyV4FlashConfig::from_json_string(roq_reader_->metadata_json());
+    const RoqReader& rd = *roq_reader_;
+    cfg_ = HyV4FlashConfig::from_json_string(rd.metadata_json());
     max_ctx_ = std::min(max_ctx, cfg_.max_position_embeddings);
 
     if (tp_size_ == 2) {
@@ -1601,15 +1684,15 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
         tp2_runner_.start();
     }
 
-    // 1. Mount zero-VRAM mmap'd Engram tables [4]
+    // 1. Mount zero-VRAM mmap'd Engram tables [4] (MADV_RANDOM ONLY on Engram tables!)
     engram_tables_.clear();
     for (int slot = 0; slot < static_cast<int>(cfg_.engram_layer_ids_1based.size()); ++slot) {
         int lid1 = cfg_.engram_layer_ids_1based[slot];
         int l0   = lid1 - 1;
         std::string lp = "model.layers." + std::to_string(l0) + ".engram_layer.";
-        const auto* lt_e = roq_reader_->find_tensor(lp + "lookup_table");
-        const auto* e_fp4 = roq_reader_->find_tensor(lp + "multi_head_embedding.fp4");
-        const auto* e_fp8 = roq_reader_->find_tensor(lp + "multi_head_embedding.fp8");
+        const auto* lt_e  = rd.find_tensor(lp + "lookup_table");
+        const auto* e_fp4 = rd.find_tensor(lp + "multi_head_embedding.fp4");
+        const auto* e_fp8 = rd.find_tensor(lp + "multi_head_embedding.fp8");
         if (!lt_e || (!e_fp4 && !e_fp8)) continue;
 
         Hy4EngramHostTable tab;
@@ -1631,17 +1714,19 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
 
         size_t lt_n = lt_e->shape[0];
         tab.lookup_table.resize(lt_n);
-        std::memcpy(tab.lookup_table.data(), roq_reader_->tensor_ptr(*lt_e), lt_n * sizeof(int32_t));
+        rd.read_tensor(*lt_e, tab.lookup_table.data(), false);
         int32_t max_comp = 0;
         for (int32_t v : tab.lookup_table) if (v > max_comp) max_comp = v;
         tab.multipliers = hy4_draw_hash_multipliers(cfg_.engram_seed, lid1, max_comp + 1, tab.ngram_size);
 
         if (e_fp4) {
             tab.storage_mode = 2;
-            tab.h_data = static_cast<const uint8_t*>(roq_reader_->tensor_ptr(*e_fp4));
+            rd.advise_random(*e_fp4);
+            tab.h_data = static_cast<const uint8_t*>(rd.tensor_ptr(*e_fp4));
         } else {
             tab.storage_mode = 1;
-            tab.h_data = static_cast<const uint8_t*>(roq_reader_->tensor_ptr(*e_fp8));
+            rd.advise_random(*e_fp8);
+            tab.h_data = static_cast<const uint8_t*>(rd.tensor_ptr(*e_fp8));
         }
         engram_tables_.push_back(std::move(tab));
     }
@@ -1650,234 +1735,558 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
            (!engram_tables_.empty() && engram_tables_[0].storage_mode == 2) ? "ROQ-MXFP4 51B/row" : "Lossless FP8 100B/row");
     fflush(stdout);
 
-    // 2. Load GPU ranks in parallel across TP=1 or TP=2
-    auto load_rank = [&](int r) {
+    // 2. Plan & allocate ALL rank GPU/GTT buffers upfront, then execute ONE Read-Once
+    //    Zero-Drain io_uring O_DIRECT (cold) / cachestat parallel mmap (warm) streaming pass!
+    for (int r = 0; r < tp_size_; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         rs.device_id = r;
         ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
-
         CodebookBundle hcb = build_universal_codebooks();
         dev_cb_[r].upload(hcb, r);
-
-        // Vocab slice for lm_head (128-row aligned for FT/WMMA!)
         int v_half = align_up(cfg_.vocab_size / tp_size_, 128);
         rs.vocab_start = (r == 0) ? 0 : v_half;
         rs.vocab_count = (r == 0) ? std::min(v_half, cfg_.vocab_size) : (cfg_.vocab_size - rs.vocab_start);
-
-        rs.tok_emb         = load_roq_matrix_full(*roq_reader_, "model.embed_tokens.weight", r, rs.vram_bytes);
-        rs.d_hc_head_fn    = load_roq_f32(*roq_reader_, "model.hc_head.hc_head_fn",    r, rs.vram_bytes);
-        rs.d_hc_head_base  = load_roq_f32(*roq_reader_, "model.hc_head.hc_head_base",  r, rs.vram_bytes);
-        rs.d_hc_head_scale = load_roq_f32(*roq_reader_, "model.hc_head.hc_head_scale", r, rs.vram_bytes);
-        rs.d_final_norm    = load_roq_f32(*roq_reader_, "model.norm.weight",           r, rs.vram_bytes);
-        rs.lm_head         = load_roq_matrix_row_slice(*roq_reader_, "lm_head.weight",
-                                                       rs.vocab_start, rs.vocab_count, r, rs.vram_bytes);
-
-        // Pre-compute VRAM budget vs total expert bytes to decide VRAM vs GTT placement cleanly
-        size_t total_exp_rank = 0;
-        const int local_E = cfg_.n_routed_experts / tp_size_;
-        const int exp_start = r * local_E;
-        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-            if (!cfg_.is_moe(l)) continue;
-            std::string lp = "model.layers." + std::to_string(l) + ".";
-            const auto* e13 = roq_reader_->find_tensor(lp + "mlp.experts.gate_up_proj");
-            const auto* e2  = roq_reader_->find_tensor(lp + "mlp.experts.down_proj");
-            if (e13 && e2) {
-                total_exp_rank += (e13->data_bytes / tp_size_) + (e2->data_bytes / tp_size_);
-            }
-        }
-        size_t free_vram = 0, total_vram = 0;
-        ROQ_HIP_CHECK(hipMemGetInfo(&free_vram, &total_vram));
-        // Reserve ~5.5 GB for non-expert weights, scratch, and dynamic KV cache
-        size_t vram_exp_budget = (free_vram > (6ULL << 30)) ? (free_vram - (6ULL << 30)) : 0;
-
-        // First pass: load all dense/attn/iHC/engram/indexer weights + decide per-layer expert placement
         rs.layers.resize(cfg_.num_hidden_layers);
-        std::vector<bool> exp_in_vram(cfg_.num_hidden_layers, true);
-        size_t used_exp_vram = 0;
-        size_t need_gtt = 0;
-        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-            if (!cfg_.is_moe(l)) continue;
-            std::string lp = "model.layers." + std::to_string(l) + ".";
-            const auto* e13 = roq_reader_->find_tensor(lp + "mlp.experts.gate_up_proj");
-            const auto* e2  = roq_reader_->find_tensor(lp + "mlp.experts.down_proj");
-            size_t b13 = e13 ? (e13->data_bytes / tp_size_) : 0;
-            size_t b2  = e2  ? (e2->data_bytes  / tp_size_) : 0;
-            if (used_exp_vram + b13 + b2 <= vram_exp_budget) {
-                exp_in_vram[l] = true;
-                used_exp_vram += b13 + b2;
-            } else {
-                exp_in_vram[l] = false;
-                need_gtt += align_up(b13, 256) + align_up(b2, 256);
+    }
+
+    enum class CpuKind : uint8_t {
+        F32_FULL_REP,
+        F32_SLICE_TP,
+        MAT_FULL_SOA_REP,
+        MAT_ROW_SLICE_TP,
+        MAT_COL_SLICE_TP,
+        ROUTER_F32_TO_BF16_REP,
+    };
+    struct CpuTask {
+        const TensorEntry* te = nullptr;
+        CpuKind kind = CpuKind::F32_FULL_REP;
+        void* d_dst[2] = {nullptr, nullptr};
+        int start[2]   = {0, 0};
+        int count[2]   = {0, 0};
+        int rows = 0, cols = 0;
+        Codec codec = Codec::FP32;
+        bool needs_soa = false;
+    };
+
+    std::vector<DirectGpuTransfer> direct_xfers;
+    direct_xfers.reserve(1024);
+    std::vector<CpuTask> cpu_tasks;
+    std::vector<PrefetchJob> cpu_jobs;
+    cpu_tasks.reserve(512);
+    cpu_jobs.reserve(512);
+
+    auto req_tensor = [&](const std::string& name) -> const TensorEntry* {
+        const auto* e = rd.find_tensor(name);
+        if (!e) throw std::runtime_error("Hy4.1 missing tensor in .roq: " + name);
+        return e;
+    };
+
+    // Replicated 1D FP32/BF16 vector across all TP ranks (Read-Once!)
+    auto plan_f32_rep = [&](const std::string& name, float*& out0, float** out1) {
+        const auto* e = req_tensor(name);
+        size_t n = 1;
+        for (uint32_t d = 0; d < e->ndims; ++d) n *= e->shape[d];
+        size_t b = n * sizeof(float);
+        float* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            ROQ_HIP_CHECK(hipMalloc(&dp[r], b));
+            ranks_[r].vram_bytes += b;
+        }
+        out0 = dp[0];
+        if (out1 && tp_size_ == 2) *out1 = dp[1];
+        if (static_cast<Codec>(e->codec) == Codec::FP32) {
+            direct_xfers.push_back({e->data_offset, b, dp[0], (tp_size_ == 2 ? dp[1] : nullptr), 0, 1, false, false});
+        } else {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            CpuTask t;
+            t.te = e; t.kind = CpuKind::F32_FULL_REP;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+            t.count[0] = static_cast<int>(n); t.codec = static_cast<Codec>(e->codec);
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        }
+    };
+
+    // TP-sliced 1D FP32/BF16 vector (e.g. learnable_sink_param)
+    auto plan_f32_slice_tp = [&](const std::string& name, int st0, int cnt0, int st1, int cnt1,
+                                 float*& out0, float** out1) {
+        const auto* e = req_tensor(name);
+        Codec c = static_cast<Codec>(e->codec);
+        float* dp[2] = {nullptr, nullptr};
+        int sts[2] = {st0, st1}, cnts[2] = {cnt0, cnt1};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            size_t b = static_cast<size_t>(cnts[r]) * sizeof(float);
+            ROQ_HIP_CHECK(hipMalloc(&dp[r], b));
+            ranks_[r].vram_bytes += b;
+        }
+        out0 = dp[0];
+        if (out1 && tp_size_ == 2) *out1 = dp[1];
+        if (c == Codec::FP32) {
+            for (int r = 0; r < tp_size_; ++r) {
+                direct_xfers.push_back({e->data_offset + static_cast<uint64_t>(sts[r]) * sizeof(float),
+                                        static_cast<size_t>(cnts[r]) * sizeof(float),
+                                        dp[r], nullptr, r, 1, false, false});
+            }
+        } else {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            CpuTask t;
+            t.te = e; t.kind = CpuKind::F32_SLICE_TP;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+            t.start[0] = st0; t.count[0] = cnt0; t.start[1] = st1; t.count[1] = cnt1;
+            t.codec = c;
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        }
+    };
+
+    // Replicated full matrix across TP ranks (Read-Once -> simultaneous GPU 0 & GPU 1 DMA!)
+    auto plan_mat_rep = [&](const std::string& name, DeviceMatrix& m0, DeviceMatrix* m1,
+                            int ov_r = 0, int ov_c = 0) {
+        const auto* e = req_tensor(name);
+        int rows = (ov_r > 0) ? ov_r : static_cast<int>(e->shape[0]);
+        int cols = (ov_c > 0) ? ov_c : static_cast<int>(e->shape[1]);
+        Codec c = static_cast<Codec>(e->codec);
+        bool soa = codec_supports_soa(c) && (cols % 128 == 0);
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.rows = rows; dst.cols = cols; dst.codec = c;
+            dst.hadamard_seed = e->hadamard_seed;
+            dst.out_fwht_seed = (e->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e->hadamard_seed) : 0u;
+            dst.bytes = e->data_bytes;
+            dst.is_soa = soa;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, dst.bytes));
+            dp[r] = dst.d_ptr;
+            ranks_[r].vram_bytes += dst.bytes;
+        }
+        if (!soa) {
+            direct_xfers.push_back({e->data_offset, e->data_bytes, dp[0], (tp_size_ == 2 ? dp[1] : nullptr), 0, 1, false, false});
+        } else {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            CpuTask t;
+            t.te = e; t.kind = CpuKind::MAT_FULL_SOA_REP;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+            t.rows = rows; t.cols = cols; t.codec = c; t.needs_soa = true;
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        }
+    };
+
+    // Row-sliced matrix across TP ranks (zero-CPU-copy DirectGpuTransfer for BF16/FP32/ROQ-FT!)
+    auto plan_mat_row_tp = [&](const std::string& name, int st0, int cnt0, int st1, int cnt1,
+                               DeviceMatrix& m0, DeviceMatrix* m1) {
+        const auto* e = req_tensor(name);
+        int full_rows = static_cast<int>(e->shape[0]);
+        int cols = static_cast<int>(e->shape[1]);
+        Codec c = static_cast<Codec>(e->codec);
+        bool soa = codec_supports_soa(c) && (cols % 128 == 0);
+        int sts[2] = {st0, st1}, cnts[2] = {cnt0, cnt1};
+
+        if (tp_size_ == 1 && st0 == 0 && cnt0 == full_rows) {
+            plan_mat_rep(name, m0, nullptr);
+            return;
+        }
+
+        const bool direct_ok = !soa && (c == Codec::BF16 || c == Codec::FP32 || is_ft_codec(c));
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.rows = cnts[r]; dst.cols = cols; dst.codec = c;
+            dst.hadamard_seed = e->hadamard_seed;
+            dst.out_fwht_seed = (e->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e->hadamard_seed) : 0u;
+            dst.bytes = matrix_payload_bytes(cnts[r], cols, c);
+            dst.is_soa = soa;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, dst.bytes));
+            dp[r] = dst.d_ptr;
+            ranks_[r].vram_bytes += dst.bytes;
+
+            if (direct_ok) {
+                if (c == Codec::BF16 || c == Codec::FP32) {
+                    size_t eb = (c == Codec::BF16) ? 2u : 4u;
+                    direct_xfers.push_back({e->data_offset + static_cast<uint64_t>(sts[r]) * cols * eb,
+                                            static_cast<size_t>(cnts[r]) * cols * eb,
+                                            dp[r], nullptr, r, 1, false, false});
+                } else {
+                    // ROQ-FT: 2 contiguous ranges (row_scales header + 16x16 tile body)!
+                    size_t src_rs = row_scales_padded_bytes(full_rows, c);
+                    size_t dst_rs = row_scales_padded_bytes(cnts[r], c);
+                    size_t sc_b   = static_cast<size_t>(cnts[r]) * sizeof(float);
+                    if (sc_b < dst_rs) {
+                        ROQ_HIP_CHECK(hipMemset(static_cast<uint8_t*>(dp[r]) + sc_b, 0, dst_rs - sc_b));
+                    }
+                    size_t trow_b = static_cast<size_t>(cols / 16) * ft_tile_bytes(c);
+                    size_t tile_off = src_rs + static_cast<size_t>(sts[r] / 16) * trow_b;
+                    size_t tile_b   = static_cast<size_t>(cnts[r] / 16) * trow_b;
+                    direct_xfers.push_back({e->data_offset + static_cast<uint64_t>(sts[r]) * sizeof(float),
+                                            sc_b, dp[r], nullptr, r, 1, false, false});
+                    direct_xfers.push_back({e->data_offset + tile_off, tile_b,
+                                            static_cast<uint8_t*>(dp[r]) + dst_rs, nullptr, r, 1, false, false});
+                }
             }
         }
-        if (need_gtt > 0) {
-            ROQ_HIP_CHECK(hipHostMalloc(&rs.d_gtt_pool, need_gtt, hipHostMallocMapped));
-            rs.gtt_bytes = need_gtt;
+        if (!direct_ok) {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            CpuTask t;
+            t.te = e; t.kind = CpuKind::MAT_ROW_SLICE_TP;
+            t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+            t.start[0] = st0; t.count[0] = cnt0; t.start[1] = st1; t.count[1] = cnt1;
+            t.rows = full_rows; t.cols = cols; t.codec = c; t.needs_soa = soa;
+            cpu_tasks.push_back(t);
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
         }
-        size_t gtt_cursor = 0;
+    };
 
-        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-            auto& L = rs.layers[l];
+    // Col-sliced matrix across TP ranks (Read-Once via RoqPrefetchPipeline -> slice BOTH ranks!)
+    auto plan_mat_col_tp = [&](const std::string& name, int st0, int cnt0, int st1, int cnt1,
+                               DeviceMatrix& m0, DeviceMatrix* m1) {
+        const auto* e = req_tensor(name);
+        int rows = static_cast<int>(e->shape[0]);
+        int full_cols = static_cast<int>(e->shape[1]);
+        Codec c = static_cast<Codec>(e->codec);
+        if (tp_size_ == 1 && st0 == 0 && cnt0 == full_cols) {
+            plan_mat_rep(name, m0, nullptr);
+            return;
+        }
+        int cnts[2] = {cnt0, cnt1};
+        bool soa = codec_supports_soa(c) && (cnt0 % 128 == 0);
+        void* dp[2] = {nullptr, nullptr};
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            DeviceMatrix& dst = (r == 0) ? m0 : *m1;
+            dst.rows = rows; dst.cols = cnts[r]; dst.codec = c;
+            dst.hadamard_seed = e->hadamard_seed;
+            dst.out_fwht_seed = (e->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e->hadamard_seed) : 0u;
+            dst.bytes = matrix_payload_bytes(rows, cnts[r], c);
+            dst.is_soa = soa;
+            ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, dst.bytes));
+            dp[r] = dst.d_ptr;
+            ranks_[r].vram_bytes += dst.bytes;
+        }
+        uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+        CpuTask t;
+        t.te = e; t.kind = CpuKind::MAT_COL_SLICE_TP;
+        t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1];
+        t.start[0] = st0; t.count[0] = cnt0; t.start[1] = st1; t.count[1] = cnt1;
+        t.rows = rows; t.cols = full_cols; t.codec = c; t.needs_soa = soa;
+        cpu_tasks.push_back(t);
+        cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+    };
+
+    // Per-head kv_b_proj split (100% zero-CPU-copy DirectGpuTransfer for BOTH BF16 and ROQ_FP8M!)
+    auto plan_kv_b_tp = [&](const std::string& name, int local_h, int rows_per_h, int cols,
+                            void*& d_out0, Codec& c0, void** d_out1, Codec* c1) {
+        const auto* e = req_tensor(name);
+        Codec c = static_cast<Codec>(e->codec);
+        c0 = c;
+        if (c1) *c1 = c;
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            int h_start = r * local_h;
+            void*& dout = (r == 0) ? d_out0 : *d_out1;
+            if (c == Codec::BF16) {
+                size_t head_b = static_cast<size_t>(rows_per_h) * cols * 2;
+                size_t bytes = static_cast<size_t>(local_h) * head_b;
+                ROQ_HIP_CHECK(hipMalloc(&dout, bytes));
+                ranks_[r].vram_bytes += bytes;
+                direct_xfers.push_back({e->data_offset + static_cast<uint64_t>(h_start) * head_b,
+                                        bytes, dout, nullptr, r, 1, false, false});
+            } else if (c == Codec::ROQ_FP8M) {
+                int total_h = static_cast<int>(e->shape[0]);
+                int k_blks = cols / 32;
+                size_t fp8_per_h = static_cast<size_t>(rows_per_h) * cols;
+                size_t sc_per_h  = static_cast<size_t>(rows_per_h) * k_blks;
+                size_t dst_fp8_b = static_cast<size_t>(local_h) * fp8_per_h;
+                size_t dst_sc_b  = static_cast<size_t>(local_h) * sc_per_h;
+                ROQ_HIP_CHECK(hipMalloc(&dout, dst_fp8_b + dst_sc_b));
+                ranks_[r].vram_bytes += dst_fp8_b + dst_sc_b;
+                direct_xfers.push_back({e->data_offset + static_cast<uint64_t>(h_start) * fp8_per_h,
+                                        dst_fp8_b, dout, nullptr, r, 1, false, false});
+                direct_xfers.push_back({e->data_offset + static_cast<uint64_t>(total_h) * fp8_per_h +
+                                            static_cast<uint64_t>(h_start) * sc_per_h,
+                                        dst_sc_b, static_cast<uint8_t*>(dout) + dst_fp8_b, nullptr, r, 1, false, false});
+            } else {
+                throw std::runtime_error("Hy4.1 unsupported kv_b codec in .roq: " + name);
+            }
+        }
+    };
+
+    // Global weights (Read-Once!)
+    auto* rk1 = (tp_size_ == 2) ? &ranks_[1] : nullptr;
+    plan_mat_rep("model.embed_tokens.weight", ranks_[0].tok_emb, rk1 ? &rk1->tok_emb : nullptr);
+    plan_f32_rep("model.hc_head.hc_head_fn",    ranks_[0].d_hc_head_fn,    rk1 ? &rk1->d_hc_head_fn : nullptr);
+    plan_f32_rep("model.hc_head.hc_head_base",  ranks_[0].d_hc_head_base,  rk1 ? &rk1->d_hc_head_base : nullptr);
+    plan_f32_rep("model.hc_head.hc_head_scale", ranks_[0].d_hc_head_scale, rk1 ? &rk1->d_hc_head_scale : nullptr);
+    plan_f32_rep("model.norm.weight",           ranks_[0].d_final_norm,    rk1 ? &rk1->d_final_norm : nullptr);
+    plan_mat_row_tp("lm_head.weight",
+                    ranks_[0].vocab_start, ranks_[0].vocab_count,
+                    rk1 ? rk1->vocab_start : 0, rk1 ? rk1->vocab_count : 0,
+                    ranks_[0].lm_head, rk1 ? &rk1->lm_head : nullptr);
+
+    // Compute per-layer VRAM vs GTT expert placement (exact same 6 GiB headroom policy)
+    ROQ_HIP_CHECK(hipSetDevice(0));
+    size_t free_vram = 0, total_vram = 0;
+    ROQ_HIP_CHECK(hipMemGetInfo(&free_vram, &total_vram));
+    size_t vram_exp_budget = (free_vram > (6ULL << 30)) ? (free_vram - (6ULL << 30)) : 0;
+
+    const int local_E = cfg_.n_routed_experts / tp_size_;
+    std::vector<bool> exp_in_vram(cfg_.num_hidden_layers, true);
+    size_t used_exp_vram = 0;
+    size_t need_gtt_per_rank = 0;
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        if (!cfg_.is_moe(l)) continue;
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        const auto* e13 = rd.find_tensor(lp + "mlp.experts.gate_up_proj");
+        const auto* e2  = rd.find_tensor(lp + "mlp.experts.down_proj");
+        size_t b13 = e13 ? (e13->data_bytes / tp_size_) : 0;
+        size_t b2  = e2  ? (e2->data_bytes  / tp_size_) : 0;
+        if (used_exp_vram + b13 + b2 <= vram_exp_budget) {
+            exp_in_vram[l] = true;
+            used_exp_vram += b13 + b2;
+        } else {
+            exp_in_vram[l] = false;
+            need_gtt_per_rank += align_up(b13, 4096) + align_up(b2, 4096);
+        }
+    }
+    size_t gtt_cursor[2] = {0, 0};
+    if (need_gtt_per_rank > 0) {
+        for (int r = 0; r < tp_size_; ++r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            ROQ_HIP_CHECK(hipHostMalloc(&ranks_[r].d_gtt_pool, need_gtt_per_rank, hipHostMallocMapped));
+            ranks_[r].gtt_bytes = need_gtt_per_rank;
+        }
+    }
+
+    // Plan all 42 layers across both ranks in ONE pass!
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        int n_heads = cfg_.layer_num_heads(l);
+        int local_h = n_heads / tp_size_;
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+
+        for (int r = 0; r < tp_size_; ++r) {
+            auto& L = ranks_[r].layers[l];
             L.layer_id    = l;
             L.is_swa      = cfg_.is_swa(l);
             L.is_moe      = cfg_.is_moe(l);
             L.dsa_slot    = cfg_.dsa_slot(l);
             L.swa_slot    = cfg_.swa_slot(l);
-            int n_heads   = cfg_.layer_num_heads(l);
-            L.local_heads = n_heads / tp_size_;
-            int h_start   = r * L.local_heads;
-            std::string lp = "model.layers." + std::to_string(l) + ".";
+            L.local_heads = local_h;
+        }
+        auto& L0 = ranks_[0].layers[l];
+        auto* L1 = rk1 ? &rk1->layers[l] : nullptr;
 
-            // Engram dense GPU weights (layers 1, 11, 21, 31)
-            int eslot = cfg_.engram_slot(l);
-            if (eslot >= 0) {
-                std::string ep = lp + "engram_layer.";
-                L.engram.present        = true;
-                L.engram.engram_slot    = eslot;
-                L.engram.d_head_norms   = load_roq_f32(*roq_reader_, ep + "lookup_per_head_norms", r, rs.vram_bytes);
-                L.engram.value_proj     = load_roq_matrix_full(*roq_reader_, ep + "value_proj.weight", r, rs.vram_bytes);
-                L.engram.d_value_bias   = load_roq_f32(*roq_reader_, ep + "value_proj.bias", r, rs.vram_bytes);
-                L.engram.key_projs_cat  = load_roq_matrix_full(*roq_reader_, ep + "key_projs_cat.weight", r, rs.vram_bytes);
-                L.engram.d_key_bias_cat = load_roq_f32(*roq_reader_, ep + "key_projs_cat.bias", r, rs.vram_bytes);
-                L.engram.d_norm_key     = load_roq_f32(*roq_reader_, ep + "norm_key", r, rs.vram_bytes);
-                L.engram.d_norm_query   = load_roq_f32(*roq_reader_, ep + "norm_query", r, rs.vram_bytes);
-                L.engram.d_pre_gamma    = load_roq_f32(*roq_reader_, ep + "unified_pre_gamma", r, rs.vram_bytes);
-                L.engram.d_hc_scales    = load_roq_f32(*roq_reader_, ep + "unified_per_hc_scales", r, rs.vram_bytes);
-            }
+        int eslot = cfg_.engram_slot(l);
+        if (eslot >= 0) {
+            std::string ep = lp + "engram_layer.";
+            L0.engram.present = true; L0.engram.engram_slot = eslot;
+            if (L1) { L1->engram.present = true; L1->engram.engram_slot = eslot; }
+            plan_f32_rep(ep + "lookup_per_head_norms", L0.engram.d_head_norms,   L1 ? &L1->engram.d_head_norms : nullptr);
+            plan_mat_rep(ep + "value_proj.weight",     L0.engram.value_proj,     L1 ? &L1->engram.value_proj : nullptr);
+            plan_f32_rep(ep + "value_proj.bias",       L0.engram.d_value_bias,   L1 ? &L1->engram.d_value_bias : nullptr);
+            plan_mat_rep(ep + "key_projs_cat.weight",  L0.engram.key_projs_cat,  L1 ? &L1->engram.key_projs_cat : nullptr);
+            plan_f32_rep(ep + "key_projs_cat.bias",    L0.engram.d_key_bias_cat, L1 ? &L1->engram.d_key_bias_cat : nullptr);
+            plan_f32_rep(ep + "norm_key",              L0.engram.d_norm_key,     L1 ? &L1->engram.d_norm_key : nullptr);
+            plan_f32_rep(ep + "norm_query",            L0.engram.d_norm_query,   L1 ? &L1->engram.d_norm_query : nullptr);
+            plan_f32_rep(ep + "unified_pre_gamma",     L0.engram.d_pre_gamma,    L1 ? &L1->engram.d_pre_gamma : nullptr);
+            plan_f32_rep(ep + "unified_per_hc_scales", L0.engram.d_hc_scales,    L1 ? &L1->engram.d_hc_scales : nullptr);
+        }
 
-            // iHC FP32 weights
-            L.d_hc_attn_fn    = load_roq_f32(*roq_reader_, lp + "hc_attn_layer.hc_pre.hc_fn",    r, rs.vram_bytes);
-            L.d_hc_attn_base  = load_roq_f32(*roq_reader_, lp + "hc_attn_layer.hc_pre.hc_base",  r, rs.vram_bytes);
-            L.d_hc_attn_scale = load_roq_f32(*roq_reader_, lp + "hc_attn_layer.hc_pre.hc_scale", r, rs.vram_bytes);
-            L.d_hc_mlp_fn     = load_roq_f32(*roq_reader_, lp + "hc_mlp_layer.hc_pre.hc_fn",     r, rs.vram_bytes);
-            L.d_hc_mlp_base   = load_roq_f32(*roq_reader_, lp + "hc_mlp_layer.hc_pre.hc_base",   r, rs.vram_bytes);
-            L.d_hc_mlp_scale  = load_roq_f32(*roq_reader_, lp + "hc_mlp_layer.hc_pre.hc_scale",  r, rs.vram_bytes);
+        plan_f32_rep(lp + "hc_attn_layer.hc_pre.hc_fn",    L0.d_hc_attn_fn,    L1 ? &L1->d_hc_attn_fn : nullptr);
+        plan_f32_rep(lp + "hc_attn_layer.hc_pre.hc_base",  L0.d_hc_attn_base,  L1 ? &L1->d_hc_attn_base : nullptr);
+        plan_f32_rep(lp + "hc_attn_layer.hc_pre.hc_scale", L0.d_hc_attn_scale, L1 ? &L1->d_hc_attn_scale : nullptr);
+        plan_f32_rep(lp + "hc_mlp_layer.hc_pre.hc_fn",     L0.d_hc_mlp_fn,     L1 ? &L1->d_hc_mlp_fn : nullptr);
+        plan_f32_rep(lp + "hc_mlp_layer.hc_pre.hc_base",   L0.d_hc_mlp_base,   L1 ? &L1->d_hc_mlp_base : nullptr);
+        plan_f32_rep(lp + "hc_mlp_layer.hc_pre.hc_scale",  L0.d_hc_mlp_scale,  L1 ? &L1->d_hc_mlp_scale : nullptr);
 
-            // Attention
-            L.d_input_norm     = load_roq_f32(*roq_reader_, lp + "input_layernorm.weight", r, rs.vram_bytes);
-            L.d_post_attn_norm = load_roq_f32(*roq_reader_, lp + "self_attn.post_proj_norm.weight", r, rs.vram_bytes);
-            L.d_q_a_norm       = load_roq_f32(*roq_reader_, lp + "self_attn.q_a_layernorm.weight", r, rs.vram_bytes);
-            L.d_kv_a_norm      = load_roq_f32(*roq_reader_, lp + "self_attn.kv_a_layernorm.weight", r, rs.vram_bytes);
-            L.d_sinks          = load_roq_f32_slice(*roq_reader_, lp + "self_attn.learnable_sink_param",
-                                                    h_start, L.local_heads, r, rs.vram_bytes);
-            L.q_a_proj  = load_roq_matrix_full(*roq_reader_, lp + "self_attn.q_a_proj.weight", r, rs.vram_bytes);
-            L.q_b_proj  = load_roq_matrix_row_slice(*roq_reader_, lp + "self_attn.q_b_proj.weight",
-                                                    h_start * cfg_.qk_head_dim(), L.local_heads * cfg_.qk_head_dim(), r, rs.vram_bytes);
-            L.kv_a_proj = load_roq_matrix_full(*roq_reader_, lp + "self_attn.kv_a_proj_with_mqa.weight", r, rs.vram_bytes);
-            load_roq_kv_b_head_slice(*roq_reader_, lp + "self_attn.kv_b_proj.uk_t",
-                                     h_start, L.local_heads, cfg_.kv_lora_rank, cfg_.qk_nope_head_dim,
-                                     r, rs.vram_bytes, L.d_w_uk_t, L.kv_b_codec);
-            load_roq_kv_b_head_slice(*roq_reader_, lp + "self_attn.kv_b_proj.uv",
-                                     h_start, L.local_heads, cfg_.v_head_dim, cfg_.kv_lora_rank,
-                                     r, rs.vram_bytes, L.d_w_uv, L.kv_b_codec);
-            L.gate_proj = load_roq_matrix_row_slice(*roq_reader_, lp + "self_attn.linear_gate.weight",
-                                                    h_start * cfg_.v_head_dim, L.local_heads * cfg_.v_head_dim, r, rs.vram_bytes);
-            L.o_proj    = load_roq_matrix_col_slice(*roq_reader_, lp + "self_attn.o_proj.weight",
-                                                    h_start * cfg_.v_head_dim, L.local_heads * cfg_.v_head_dim, r, rs.vram_bytes);
+        plan_f32_rep(lp + "input_layernorm.weight",        L0.d_input_norm,     L1 ? &L1->d_input_norm : nullptr);
+        plan_f32_rep(lp + "self_attn.post_proj_norm.weight", L0.d_post_attn_norm, L1 ? &L1->d_post_attn_norm : nullptr);
+        plan_f32_rep(lp + "self_attn.q_a_layernorm.weight",  L0.d_q_a_norm,     L1 ? &L1->d_q_a_norm : nullptr);
+        plan_f32_rep(lp + "self_attn.kv_a_layernorm.weight", L0.d_kv_a_norm,    L1 ? &L1->d_kv_a_norm : nullptr);
+        plan_f32_slice_tp(lp + "self_attn.learnable_sink_param", 0, local_h, local_h, local_h,
+                          L0.d_sinks, L1 ? &L1->d_sinks : nullptr);
 
-            // Compressed Indexer (12 DSA layers)
-            if (!L.is_swa) {
-                std::string ip = lp + "self_attn.compressed_indexer.";
-                L.ix_wq_b        = load_roq_matrix_full(*roq_reader_, ip + "query_projection.weight", r, rs.vram_bytes);
-                L.ix_wk          = load_roq_matrix_full(*roq_reader_, ip + "token_key_projection.weight", r, rs.vram_bytes);
-                L.d_ix_tok_k_norm = load_roq_f32(*roq_reader_, ip + "token_key_norm.weight", r, rs.vram_bytes);
-                L.d_ix_w_val     = load_roq_f32(*roq_reader_, ip + "key_value_projection.weight", r, rs.vram_bytes);
-                L.d_ix_w_gate    = load_roq_f32(*roq_reader_, ip + "key_gate_projection.weight", r, rs.vram_bytes);
-                L.d_ix_pos_bias  = load_roq_f32(*roq_reader_, ip + "intra_group_ape", r, rs.vram_bytes);
-                L.d_ix_key_norm  = load_roq_f32(*roq_reader_, ip + "key_norm.weight", r, rs.vram_bytes);
-                L.ix_head_w_proj = load_roq_matrix_full(*roq_reader_, ip + "head_weight_projection.weight", r, rs.vram_bytes);
-            }
+        plan_mat_rep(lp + "self_attn.q_a_proj.weight", L0.q_a_proj, L1 ? &L1->q_a_proj : nullptr);
+        int qk_loc = local_h * cfg_.qk_head_dim();
+        plan_mat_row_tp(lp + "self_attn.q_b_proj.weight", 0, qk_loc, qk_loc, qk_loc,
+                        L0.q_b_proj, L1 ? &L1->q_b_proj : nullptr);
+        plan_mat_rep(lp + "self_attn.kv_a_proj_with_mqa.weight", L0.kv_a_proj, L1 ? &L1->kv_a_proj : nullptr);
+        plan_kv_b_tp(lp + "self_attn.kv_b_proj.uk_t", local_h, cfg_.kv_lora_rank, cfg_.qk_nope_head_dim,
+                     L0.d_w_uk_t, L0.kv_b_codec, L1 ? &L1->d_w_uk_t : nullptr, L1 ? &L1->kv_b_codec : nullptr);
+        plan_kv_b_tp(lp + "self_attn.kv_b_proj.uv", local_h, cfg_.v_head_dim, cfg_.kv_lora_rank,
+                     L0.d_w_uv, L0.kv_b_codec, L1 ? &L1->d_w_uv : nullptr, L1 ? &L1->kv_b_codec : nullptr);
+        int v_loc = local_h * cfg_.v_head_dim;
+        plan_mat_row_tp(lp + "self_attn.linear_gate.weight", 0, v_loc, v_loc, v_loc,
+                        L0.gate_proj, L1 ? &L1->gate_proj : nullptr);
+        plan_mat_col_tp(lp + "self_attn.o_proj.weight", 0, v_loc, v_loc, v_loc,
+                        L0.o_proj, L1 ? &L1->o_proj : nullptr);
 
-            // MLP / LatentMoE
-            L.d_post_attn_ln = load_roq_f32(*roq_reader_, lp + "post_attention_layernorm.weight", r, rs.vram_bytes);
-            if (!L.is_moe) {
-                int i_loc = cfg_.intermediate_size / tp_size_;
-                int i_st  = r * i_loc;
-                L.d_post_mlp_norm = load_roq_f32(*roq_reader_, lp + "mlp.post_fc2_norm.weight", r, rs.vram_bytes);
-                L.dense_gate = load_roq_matrix_row_slice(*roq_reader_, lp + "mlp.gate_proj.weight", i_st, i_loc, r, rs.vram_bytes);
-                L.dense_up   = load_roq_matrix_row_slice(*roq_reader_, lp + "mlp.up_proj.weight",   i_st, i_loc, r, rs.vram_bytes);
-                L.dense_down = load_roq_matrix_col_slice(*roq_reader_, lp + "mlp.down_proj.weight", i_st, i_loc, r, rs.vram_bytes);
-            } else {
-                int sh_loc = (cfg_.moe_intermediate_size * cfg_.n_shared_experts) / tp_size_;
-                int sh_st  = r * sh_loc;
-                L.d_post_mlp_norm  = load_roq_f32(*roq_reader_, lp + "mlp.combine_output_norm.weight", r, rs.vram_bytes);
-                // Native Hy4.1-flash router weights are BF16 in SafeTensors! Store as BF16 in VRAM
-                // (2x less decode bandwidth + enables native gfx1201 BF16 WMMA router prefill!).
-                {
-                    const auto* rg_e = roq_reader_->find_tensor(lp + "mlp.gate.weight");
-                    if (!rg_e) throw std::runtime_error("Hy4.1 missing router gate in .roq");
-                    int rg_rows = static_cast<int>(rg_e->shape[0]);
-                    int rg_cols = static_cast<int>(rg_e->shape[1]);
-                    Codec rg_c  = static_cast<Codec>(rg_e->codec);
-                    if (rg_c == Codec::FP32) {
-                        const float* fp = static_cast<const float*>(roq_reader_->tensor_ptr(*rg_e));
-                        size_t n_el = static_cast<size_t>(rg_rows) * rg_cols;
-                        std::vector<uint16_t> bf(n_el);
-                        for (size_t i = 0; i < n_el; ++i) bf[i] = h_f32_to_bf16(fp[i]);
-                        ROQ_HIP_CHECK(hipSetDevice(r));
-                        L.router_gate.rows  = rg_rows;
-                        L.router_gate.cols  = rg_cols;
-                        L.router_gate.codec = Codec::BF16;
-                        L.router_gate.bytes = n_el * 2;
-                        ROQ_HIP_CHECK(hipMalloc(&L.router_gate.d_ptr, L.router_gate.bytes));
-                        ROQ_HIP_CHECK(hipMemcpy(L.router_gate.d_ptr, bf.data(), L.router_gate.bytes, hipMemcpyHostToDevice));
-                        rs.vram_bytes += L.router_gate.bytes;
-                    } else {
-                        L.router_gate = load_roq_matrix_full(*roq_reader_, lp + "mlp.gate.weight", r, rs.vram_bytes);
-                    }
+        if (!L0.is_swa) {
+            std::string ip = lp + "self_attn.compressed_indexer.";
+            plan_mat_rep(ip + "query_projection.weight",      L0.ix_wq_b,        L1 ? &L1->ix_wq_b : nullptr);
+            plan_mat_rep(ip + "token_key_projection.weight",  L0.ix_wk,          L1 ? &L1->ix_wk : nullptr);
+            plan_f32_rep(ip + "token_key_norm.weight",        L0.d_ix_tok_k_norm, L1 ? &L1->d_ix_tok_k_norm : nullptr);
+            plan_f32_rep(ip + "key_value_projection.weight",  L0.d_ix_w_val,     L1 ? &L1->d_ix_w_val : nullptr);
+            plan_f32_rep(ip + "key_gate_projection.weight",   L0.d_ix_w_gate,    L1 ? &L1->d_ix_w_gate : nullptr);
+            plan_f32_rep(ip + "intra_group_ape",              L0.d_ix_pos_bias,  L1 ? &L1->d_ix_pos_bias : nullptr);
+            plan_f32_rep(ip + "key_norm.weight",              L0.d_ix_key_norm,  L1 ? &L1->d_ix_key_norm : nullptr);
+            plan_mat_rep(ip + "head_weight_projection.weight", L0.ix_head_w_proj, L1 ? &L1->ix_head_w_proj : nullptr);
+        }
+
+        plan_f32_rep(lp + "post_attention_layernorm.weight", L0.d_post_attn_ln, L1 ? &L1->d_post_attn_ln : nullptr);
+        if (!L0.is_moe) {
+            int i_loc = cfg_.intermediate_size / tp_size_;
+            plan_f32_rep(lp + "mlp.post_fc2_norm.weight", L0.d_post_mlp_norm, L1 ? &L1->d_post_mlp_norm : nullptr);
+            plan_mat_row_tp(lp + "mlp.gate_proj.weight", 0, i_loc, i_loc, i_loc, L0.dense_gate, L1 ? &L1->dense_gate : nullptr);
+            plan_mat_row_tp(lp + "mlp.up_proj.weight",   0, i_loc, i_loc, i_loc, L0.dense_up,   L1 ? &L1->dense_up : nullptr);
+            plan_mat_col_tp(lp + "mlp.down_proj.weight", 0, i_loc, i_loc, i_loc, L0.dense_down, L1 ? &L1->dense_down : nullptr);
+        } else {
+            int sh_loc = (cfg_.moe_intermediate_size * cfg_.n_shared_experts) / tp_size_;
+            plan_f32_rep(lp + "mlp.combine_output_norm.weight", L0.d_post_mlp_norm, L1 ? &L1->d_post_mlp_norm : nullptr);
+            const auto* rg_e = req_tensor(lp + "mlp.gate.weight");
+            if (static_cast<Codec>(rg_e->codec) == Codec::FP32) {
+                int rg_r = static_cast<int>(rg_e->shape[0]), rg_c = static_cast<int>(rg_e->shape[1]);
+                size_t nb = static_cast<size_t>(rg_r) * rg_c * 2;
+                void* dp[2] = {nullptr, nullptr};
+                for (int r = 0; r < tp_size_; ++r) {
+                    ROQ_HIP_CHECK(hipSetDevice(r));
+                    auto& rg = ranks_[r].layers[l].router_gate;
+                    rg.rows = rg_r; rg.cols = rg_c; rg.codec = Codec::BF16; rg.bytes = nb;
+                    ROQ_HIP_CHECK(hipMalloc(&rg.d_ptr, nb));
+                    dp[r] = rg.d_ptr;
+                    ranks_[r].vram_bytes += nb;
                 }
-                L.d_router_bias    = load_roq_f32(*roq_reader_, lp + "mlp.gate.e_score_correction_bias", r, rs.vram_bytes);
-                L.pre_expert_proj  = load_roq_matrix_full(*roq_reader_, lp + "mlp.routed_expert_down_proj.weight", r, rs.vram_bytes);
-                L.post_expert_proj = load_roq_matrix_full(*roq_reader_, lp + "mlp.routed_expert_up_proj.weight", r, rs.vram_bytes);
-                L.shared_gate      = load_roq_matrix_row_slice(*roq_reader_, lp + "mlp.shared_experts.gate_proj.weight", sh_st, sh_loc, r, rs.vram_bytes);
-                L.shared_up        = load_roq_matrix_row_slice(*roq_reader_, lp + "mlp.shared_experts.up_proj.weight",   sh_st, sh_loc, r, rs.vram_bytes);
-                L.shared_down      = load_roq_matrix_col_slice(*roq_reader_, lp + "mlp.shared_experts.down_proj.weight", sh_st, sh_loc, r, rs.vram_bytes);
+                uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+                CpuTask t;
+                t.te = rg_e; t.kind = CpuKind::ROUTER_F32_TO_BF16_REP;
+                t.d_dst[0] = dp[0]; t.d_dst[1] = dp[1]; t.rows = rg_r; t.cols = rg_c;
+                cpu_tasks.push_back(t);
+                cpu_jobs.push_back({rg_e->data_offset, rg_e->data_bytes, tag});
+            } else {
+                plan_mat_rep(lp + "mlp.gate.weight", L0.router_gate, L1 ? &L1->router_gate : nullptr);
+            }
+            plan_f32_rep(lp + "mlp.gate.e_score_correction_bias", L0.d_router_bias, L1 ? &L1->d_router_bias : nullptr);
+            plan_mat_rep(lp + "mlp.routed_expert_down_proj.weight", L0.pre_expert_proj, L1 ? &L1->pre_expert_proj : nullptr);
+            plan_mat_rep(lp + "mlp.routed_expert_up_proj.weight",   L0.post_expert_proj, L1 ? &L1->post_expert_proj : nullptr);
+            plan_mat_row_tp(lp + "mlp.shared_experts.gate_proj.weight", 0, sh_loc, sh_loc, sh_loc, L0.shared_gate, L1 ? &L1->shared_gate : nullptr);
+            plan_mat_row_tp(lp + "mlp.shared_experts.up_proj.weight",   0, sh_loc, sh_loc, sh_loc, L0.shared_up,   L1 ? &L1->shared_up : nullptr);
+            plan_mat_col_tp(lp + "mlp.shared_experts.down_proj.weight", 0, sh_loc, sh_loc, sh_loc, L0.shared_down, L1 ? &L1->shared_down : nullptr);
 
-                // Routed Experts [512, 3072, 1536] and [512, 1536, 1536] -> EP/TP split [local_E, ...]
-                auto load_exp = [&](const std::string& tname, int e_rows, int e_cols, DeviceMatrix& dst) {
-                    const auto* e = roq_reader_->find_tensor(tname);
-                    if (!e) throw std::runtime_error("Hy4.1 missing expert tensor: " + tname);
-                    Codec c = static_cast<Codec>(e->codec);
-                    size_t per_e = e->data_bytes / cfg_.n_routed_experts;
-                    size_t slice_b = static_cast<size_t>(local_E) * per_e;
-                    const uint8_t* src = static_cast<const uint8_t*>(roq_reader_->tensor_ptr(*e)) +
-                                         static_cast<size_t>(exp_start) * per_e;
-                    dst.rows = e_rows;
-                    dst.cols = e_cols;
-                    dst.codec = c;
+            auto plan_exp = [&](const std::string& tname, int e_rows, int e_cols, bool is_w13) {
+                const auto* e = req_tensor(tname);
+                Codec c = static_cast<Codec>(e->codec);
+                size_t per_e = e->data_bytes / cfg_.n_routed_experts;
+                size_t slice_b = static_cast<size_t>(local_E) * per_e;
+                for (int r = 0; r < tp_size_; ++r) {
+                    auto& L = ranks_[r].layers[l];
+                    DeviceMatrix& dst = is_w13 ? L.experts_w13 : L.experts_w2;
+                    dst.rows = e_rows; dst.cols = e_cols; dst.codec = c;
                     dst.hadamard_seed = e->hadamard_seed;
                     dst.out_fwht_seed = (e->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(e->hadamard_seed) : 0u;
                     dst.bytes = slice_b;
+                    uint64_t foff = e->data_offset + static_cast<uint64_t>(r * local_E) * per_e;
                     if (exp_in_vram[l]) {
+                        ROQ_HIP_CHECK(hipSetDevice(r));
                         ROQ_HIP_CHECK(hipMalloc(&dst.d_ptr, slice_b));
-                        ROQ_HIP_CHECK(hipMemcpy(dst.d_ptr, src, slice_b, hipMemcpyHostToDevice));
-                        rs.vram_bytes += slice_b;
+                        ranks_[r].vram_bytes += slice_b;
                         L.experts_from_pool = false;
+                        direct_xfers.push_back({foff, slice_b, dst.d_ptr, nullptr, r, 1, false, false});
                     } else {
-                        uint8_t* slot_ptr = static_cast<uint8_t*>(rs.d_gtt_pool) + gtt_cursor;
-                        std::memcpy(slot_ptr, src, slice_b);
+                        uint8_t* slot_ptr = static_cast<uint8_t*>(ranks_[r].d_gtt_pool) + gtt_cursor[r];
                         dst.d_ptr = slot_ptr;
                         dst.is_host_pinned = true;
-                        gtt_cursor += align_up(slice_b, 256);
+                        gtt_cursor[r] += align_up(slice_b, 4096);
                         L.experts_from_pool = true;
+                        direct_xfers.push_back({foff, slice_b, slot_ptr, nullptr, r, 1, true, false});
                     }
-                };
-                load_exp(lp + "mlp.experts.gate_up_proj", 2 * cfg_.moe_intermediate_size, cfg_.moe_hidden_size, L.experts_w13);
-                load_exp(lp + "mlp.experts.down_proj",    cfg_.moe_hidden_size, cfg_.moe_intermediate_size,     L.experts_w2);
-            }
+                }
+            };
+            plan_exp(lp + "mlp.experts.gate_up_proj", 2 * cfg_.moe_intermediate_size, cfg_.moe_hidden_size, true);
+            plan_exp(lp + "mlp.experts.down_proj",    cfg_.moe_hidden_size, cfg_.moe_intermediate_size,     false);
         }
+    }
 
-        rs.scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, false, r);
-    };
+    // Execute Stage A: Zero-Copy Zero-Drain Direct NVMe -> Pinned Ring -> Dual-GPU H2D / GTT!
+    DualGpuAsyncUploader uploader(tp_size_);
+    TransferStats st_direct = uploader.stream_batch(rd.fast_io(), std::move(direct_xfers));
 
-    if (tp_size_ == 2) {
-        std::thread t0(load_rank, 0);
-        std::thread t1(load_rank, 1);
-        t0.join();
-        t1.join();
-    } else {
-        load_rank(0);
+    // Execute Stage B: Read-Once Prefetch Pipeline for CPU-transformed / col-sliced tensors!
+    TransferStats st_cpu{};
+    if (!cpu_jobs.empty()) {
+        st_cpu = RoqPrefetchPipeline::run(rd.fast_io(), std::move(cpu_jobs),
+            [&](const PrefetchJob& j, const uint8_t* data, size_t bytes) {
+                const auto& t = cpu_tasks[j.tag];
+                switch (t.kind) {
+                    case CpuKind::F32_FULL_REP: {
+                        size_t n = static_cast<size_t>(t.count[0]);
+                        std::vector<float> tmp(n);
+                        const uint16_t* b = reinterpret_cast<const uint16_t*>(data);
+                        for (size_t k = 0; k < n; ++k) tmp[k] = h_bf16_to_f32(b[k]);
+                        uploader.upload_host_replicated_async(t.d_dst[0], t.d_dst[1], tmp.data(), n * sizeof(float));
+                        break;
+                    }
+                    case CpuKind::F32_SLICE_TP: {
+                        const uint16_t* b = reinterpret_cast<const uint16_t*>(data);
+                        for (int r = 0; r < tp_size_; ++r) {
+                            std::vector<float> tmp(static_cast<size_t>(t.count[r]));
+                            for (int k = 0; k < t.count[r]; ++k) tmp[k] = h_bf16_to_f32(b[t.start[r] + k]);
+                            uploader.upload_host_async(r, t.d_dst[r], tmp.data(), tmp.size() * sizeof(float));
+                        }
+                        break;
+                    }
+                    case CpuKind::MAT_FULL_SOA_REP: {
+                        std::vector<uint8_t> soa(bytes);
+                        parallel_memcpy(soa.data(), data, bytes);
+                        repack_matrix_aos_to_soa(soa.data(), t.rows, t.cols, t.codec);
+                        uploader.upload_host_replicated_async(t.d_dst[0], t.d_dst[1], soa.data(), bytes);
+                        break;
+                    }
+                    case CpuKind::MAT_ROW_SLICE_TP: {
+                        for (int r = 0; r < tp_size_; ++r) {
+                            auto sl = slice_roq_rows(data, t.rows, t.cols, t.codec, t.start[r], t.count[r]);
+                            if (t.needs_soa) repack_matrix_aos_to_soa(sl.data(), t.count[r], t.cols, t.codec);
+                            uploader.upload_host_async(r, t.d_dst[r], sl.data(), sl.size());
+                        }
+                        break;
+                    }
+                    case CpuKind::MAT_COL_SLICE_TP: {
+                        for (int r = 0; r < tp_size_; ++r) {
+                            std::vector<uint8_t> sl;
+                            if (t.codec == Codec::BF16) {
+                                sl.resize(static_cast<size_t>(t.rows) * t.count[r] * 2);
+                                const uint16_t* sb = reinterpret_cast<const uint16_t*>(data);
+                                uint16_t* db = reinterpret_cast<uint16_t*>(sl.data());
+                                for (int row = 0; row < t.rows; ++row) {
+                                    std::memcpy(db + static_cast<size_t>(row) * t.count[r],
+                                                sb + static_cast<size_t>(row) * t.cols + t.start[r],
+                                                static_cast<size_t>(t.count[r]) * 2);
+                                }
+                            } else {
+                                sl = slice_roq_cols(data, t.rows, t.cols, t.codec, t.start[r], t.count[r]);
+                            }
+                            if (t.needs_soa) repack_matrix_aos_to_soa(sl.data(), t.rows, t.count[r], t.codec);
+                            uploader.upload_host_async(r, t.d_dst[r], sl.data(), sl.size());
+                        }
+                        break;
+                    }
+                    case CpuKind::ROUTER_F32_TO_BF16_REP: {
+                        size_t n_el = static_cast<size_t>(t.rows) * t.cols;
+                        const float* fp = reinterpret_cast<const float*>(data);
+                        std::vector<uint16_t> bf(n_el);
+                        for (size_t k = 0; k < n_el; ++k) bf[k] = h_f32_to_bf16(fp[k]);
+                        uploader.upload_host_replicated_async(t.d_dst[0], t.d_dst[1], bf.data(), n_el * 2);
+                        break;
+                    }
+                }
+            }, 256ULL * 1024 * 1024, true);
+        uploader.sync_all();
+    }
+
+    for (int r = 0; r < tp_size_; ++r) {
+        ranks_[r].scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, false, r);
     }
 
     // 3. Load embedded 27L ViT and DFly2.1 speculative draft model if present in .roq
@@ -1885,7 +2294,11 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
     load_dfly_from_roq();
     loaded_ = true;
 
-    printf("[Hy4.1] Loaded ROQ checkpoint (TP=%d, VRAM=%.2f GB, GTT=%.2f GB, DFly2.1=%s, Vision=%s)\n",
+    double tot_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    double io_gb = static_cast<double>(st_direct.total_file_bytes + st_cpu.total_file_bytes) / 1e9;
+    printf("[Hy4.1] Loaded ROQ checkpoint in %.2fs (%.2f GB/s %s | TP=%d, VRAM=%.2f GB, GTT=%.2f GB, DFly2.1=%s, Vision=%s)\n",
+           tot_sec, io_gb / std::max(tot_sec, 1e-6),
+           st_direct.used_warm_cache ? "WARM-cache" : (st_direct.used_o_direct ? "COLD-uring-direct" : (st_direct.used_io_uring ? "COLD-uring" : "COLD-pread")),
            tp_size_, vram_used_gb(),
            (ranks_[0].gtt_bytes + (tp_size_ == 2 ? ranks_[1].gtt_bytes : 0)) / 1e9,
            has_mtp_ ? "ON" : "OFF",

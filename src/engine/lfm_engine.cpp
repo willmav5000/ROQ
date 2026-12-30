@@ -3,6 +3,7 @@
 
 #include "roq/lfm_runtime.h"
 #include "roq/engine_common.h"
+#include "roq/fast_io.h"
 #include "roq/ft_codecs.h"
 #include "roq/hip_utils.h"
 #include "roq/quantizer.h"
@@ -103,14 +104,15 @@ DeviceMatrix load_bf16_shortconv_in_lfm(const SafeTensorsDir& st, const std::str
 
 DeviceMatrix load_roq_mat_lfm(const RoqReader& rd, const std::string& name,
                               int rank, int tp, int split_mode /*0=rep, 1=row, 2=col*/,
-                              int dev, size_t& vram, bool allow_soa = true) {
+                              int dev, size_t& vram, bool allow_soa = true,
+                              const RoqFilePreloader* pre = nullptr) {
     const TensorEntry* te = rd.find_tensor(name);
     if (!te) throw std::runtime_error("LFM .roq missing tensor: " + name);
     Codec c = static_cast<Codec>(te->codec);
     uint32_t out_seed = (te->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te->hadamard_seed) : 0u;
     int rows = static_cast<int>(te->shape[0]);
     int cols = static_cast<int>(te->shape[1]);
-    const void* ptr = rd.tensor_ptr(*te);
+    const void* ptr = pre ? pre->ptr(rd, *te) : rd.tensor_ptr(*te);
     if (tp == 1 || split_mode == 0) {
         return upload_mat_lfm(ptr, te->data_bytes, c, te->hadamard_seed, rows, cols, dev, vram, allow_soa, out_seed);
     } else if (split_mode == 1) {
@@ -126,7 +128,8 @@ DeviceMatrix load_roq_mat_lfm(const RoqReader& rd, const std::string& name,
 
 DeviceMatrix load_roq_fused_lfm(const RoqReader& rd,
                                 const std::vector<std::tuple<std::string, int, int>>& parts,
-                                int cols, int dev, size_t& vram) {
+                                int cols, int dev, size_t& vram,
+                                const RoqFilePreloader* pre = nullptr) {
     const TensorEntry* te0 = rd.find_tensor(std::get<0>(parts[0]));
     if (!te0) throw std::runtime_error("LFM .roq missing fused tensor: " + std::get<0>(parts[0]));
     Codec c = static_cast<Codec>(te0->codec);
@@ -147,7 +150,7 @@ DeviceMatrix load_roq_fused_lfm(const RoqReader& rd,
             const TensorEntry* te = rd.find_tensor(std::get<0>(p));
             int r0 = std::get<1>(p), rn = std::get<2>(p);
             int full_r = static_cast<int>(te->shape[0]);
-            const uint8_t* src = static_cast<const uint8_t*>(rd.tensor_ptr(*te));
+            const uint8_t* src = static_cast<const uint8_t*>(pre ? pre->ptr(rd, *te) : rd.tensor_ptr(*te));
             size_t shdr = row_scales_padded_bytes(full_r, c);
             std::memcpy(dst_sc + cur, reinterpret_cast<const float*>(src) + r0, static_cast<size_t>(rn) * 4);
             std::memcpy(dst_body + static_cast<size_t>(cur / 16) * trow_b,
@@ -166,7 +169,7 @@ DeviceMatrix load_roq_fused_lfm(const RoqReader& rd,
         const TensorEntry* te = rd.find_tensor(std::get<0>(p));
         int r0 = std::get<1>(p), rn = std::get<2>(p);
         int full_r = static_cast<int>(te->shape[0]);
-        const uint8_t* src = static_cast<const uint8_t*>(rd.tensor_ptr(*te));
+        const uint8_t* src = static_cast<const uint8_t*>(pre ? pre->ptr(rd, *te) : rd.tensor_ptr(*te));
         size_t shdr = row_scales_padded_bytes(full_r, c);
         if (dst_sc) std::memcpy(dst_sc + cur, reinterpret_cast<const float*>(src) + r0, static_cast<size_t>(rn) * 4);
         std::memcpy(dst_body + static_cast<size_t>(cur) * row_b,
@@ -178,14 +181,14 @@ DeviceMatrix load_roq_fused_lfm(const RoqReader& rd,
 }
 
 float* load_roq_vec_lfm(const RoqReader& rd, const std::string& name, int cnt, int dev, size_t& vram,
-                        bool optional = false) {
+                        bool optional = false, const RoqFilePreloader* pre = nullptr) {
     const TensorEntry* te = rd.find_tensor(name);
     if (!te) {
         if (optional) return nullptr;
         throw std::runtime_error("LFM .roq missing vector: " + name);
     }
     Codec c = static_cast<Codec>(te->codec);
-    const void* ptr = rd.tensor_ptr(*te);
+    const void* ptr = pre ? pre->ptr(rd, *te) : rd.tensor_ptr(*te);
     std::vector<float> tmp(cnt);
     if (c == Codec::FP32) {
         std::memcpy(tmp.data(), ptr, static_cast<size_t>(cnt) * 4);
@@ -633,6 +636,7 @@ void LfmEngine::load_bf16_reference(const std::string& model_dir, int tp_size,
 
 void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
                          KVCodec kv_codec, int max_ctx, int max_prefill_chunk) {
+    auto t_load0 = std::chrono::steady_clock::now();
     free_all();
     RoqReader rd(roq_path);
     cfg_ = LfmConfig::from_json_str(rd.metadata_json());
@@ -640,6 +644,11 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
     max_ctx_ = max_ctx;
     max_prefill_chunk_ = max_prefill_chunk;
     kv_codec_ = (kv_codec == KVCodec::BF16) ? KVCodec::BF16 : KVCodec::FP8;
+
+    // Read-Once FastIO preload (COLD: single sorted O_DIRECT io_uring sweep; WARM: cachestat mmap hit!)
+    RoqFilePreloader pre;
+    pre.preload(rd);
+    const RoqFilePreloader* ppre = &pre;
 
     int H = cfg_.hidden_size;
     int H_local = H / tp_size_;
@@ -658,8 +667,8 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
         rs.codebooks.upload(rd.codebooks(), r);
 
         // Embeddings (full replicated [V, H] in AoS for fast lookup) + sharded lm_head
-        rs.tok_emb = load_roq_mat_lfm(rd, pfx + "embed_tokens.weight", r, tp_size_, 0, r, rs.vram_bytes, false);
-        rs.d_final_norm = load_roq_vec_lfm(rd, pfx + "embedding_norm.weight", H, r, rs.vram_bytes);
+        rs.tok_emb = load_roq_mat_lfm(rd, pfx + "embed_tokens.weight", r, tp_size_, 0, r, rs.vram_bytes, false, ppre);
+        rs.d_final_norm = load_roq_vec_lfm(rd, pfx + "embedding_norm.weight", H, r, rs.vram_bytes, false, ppre);
 
         rs.vocab_start = (r == 0) ? 0 : v_split;
         rs.vocab_count = (tp_size_ == 1) ? cfg_.vocab_size : ((r == 0) ? v_split : (cfg_.vocab_size - v_split));
@@ -667,11 +676,12 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
         const TensorEntry* te_lm = rd.find_tensor(lm_name);
         Codec lm_c = static_cast<Codec>(te_lm->codec);
         uint32_t lm_os = (te_lm->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te_lm->hadamard_seed) : 0u;
+        const void* lm_ptr = pre.ptr(rd, *te_lm);
         if (tp_size_ == 1) {
-            rs.lm_head = upload_mat_lfm(rd.tensor_ptr(*te_lm), te_lm->data_bytes, lm_c, te_lm->hadamard_seed,
+            rs.lm_head = upload_mat_lfm(lm_ptr, te_lm->data_bytes, lm_c, te_lm->hadamard_seed,
                                         rs.vocab_count, H, r, rs.vram_bytes, true, lm_os);
         } else {
-            auto sl = slice_roq_rows(rd.tensor_ptr(*te_lm), cfg_.vocab_size, H, lm_c, rs.vocab_start, rs.vocab_count);
+            auto sl = slice_roq_rows(lm_ptr, cfg_.vocab_size, H, lm_c, rs.vocab_start, rs.vocab_count);
             rs.lm_head = upload_mat_lfm(sl.data(), sl.size(), lm_c, te_lm->hadamard_seed,
                                         rs.vocab_count, H, r, rs.vram_bytes, true, lm_os);
         }
@@ -687,32 +697,32 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
             ly.rope_theta = (ly.kind == LfmLayerKind::SLIDING_ATTENTION) ? cfg_.sliding_rope_theta : cfg_.full_rope_theta;
             ly.rope_angles = (ly.kind == LfmLayerKind::SLIDING_ATTENTION) ? cfg_.sliding_rope_angles() : cfg_.full_rope_angles();
 
-            ly.d_op_norm  = load_roq_vec_lfm(rd, lp + "operator_norm.weight", H, r, rs.vram_bytes);
-            ly.d_ffn_norm = load_roq_vec_lfm(rd, lp + "ffn_norm.weight", H, r, rs.vram_bytes);
+            ly.d_op_norm  = load_roq_vec_lfm(rd, lp + "operator_norm.weight", H, r, rs.vram_bytes, false, ppre);
+            ly.d_ffn_norm = load_roq_vec_lfm(rd, lp + "ffn_norm.weight", H, r, rs.vram_bytes, false, ppre);
             if (ly.has_sandwich) {
-                ly.d_post_op_norm  = load_roq_vec_lfm(rd, lp + "post_operator_norm.weight", H, r, rs.vram_bytes);
-                ly.d_post_ffn_norm = load_roq_vec_lfm(rd, lp + "post_ffn_norm.weight", H, r, rs.vram_bytes);
+                ly.d_post_op_norm  = load_roq_vec_lfm(rd, lp + "post_operator_norm.weight", H, r, rs.vram_bytes, false, ppre);
+                ly.d_post_ffn_norm = load_roq_vec_lfm(rd, lp + "post_ffn_norm.weight", H, r, rs.vram_bytes, false, ppre);
             }
 
             if (ly.kind == LfmLayerKind::CONV) {
                 if (tp_size_ == 1) {
-                    ly.conv_in_proj = load_roq_mat_lfm(rd, lp + "conv.in_proj.weight", r, 1, 0, r, rs.vram_bytes, true);
+                    ly.conv_in_proj = load_roq_mat_lfm(rd, lp + "conv.in_proj.weight", r, 1, 0, r, rs.vram_bytes, true, ppre);
                 } else {
                     ly.conv_in_proj = load_roq_fused_lfm(rd, {
                         {lp + "conv.in_proj.weight", 0 * H + r * H_local, H_local},
                         {lp + "conv.in_proj.weight", 1 * H + r * H_local, H_local},
                         {lp + "conv.in_proj.weight", 2 * H + r * H_local, H_local},
-                    }, H, r, rs.vram_bytes);
+                    }, H, r, rs.vram_bytes, ppre);
                 }
                 const TensorEntry* te_cw = rd.find_tensor(lp + "conv.conv.weight");
-                const float* cwp = static_cast<const float*>(rd.tensor_ptr(*te_cw));
+                const float* cwp = static_cast<const float*>(pre.ptr(rd, *te_cw));
                 ly.d_conv_w = upload_fp32_lfm(cwp + static_cast<size_t>(r * H_local) * cfg_.conv_L_cache,
                                               static_cast<size_t>(H_local) * cfg_.conv_L_cache, r, rs.vram_bytes);
-                if (rd.find_tensor(lp + "conv.conv.bias") != nullptr) {
-                    const float* cbp = static_cast<const float*>(rd.tensor_ptr(*rd.find_tensor(lp + "conv.conv.bias")));
+                if (const TensorEntry* te_cb = rd.find_tensor(lp + "conv.conv.bias")) {
+                    const float* cbp = static_cast<const float*>(pre.ptr(rd, *te_cb));
                     ly.d_conv_b = upload_fp32_lfm(cbp + r * H_local, H_local, r, rs.vram_bytes);
                 }
-                ly.conv_out_proj = load_roq_mat_lfm(rd, lp + "conv.out_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+                ly.conv_out_proj = load_roq_mat_lfm(rd, lp + "conv.out_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true, ppre);
             } else {
                 const auto* te_q = rd.find_tensor(lp + "self_attn.q_proj.weight");
                 const auto* te_k = rd.find_tensor(lp + "self_attn.k_proj.weight");
@@ -728,27 +738,27 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
                         {lp + "self_attn.q_proj.weight", r * local_q * hd,  local_q * hd},
                         {lp + "self_attn.k_proj.weight", r * local_kv * hd, local_kv * hd},
                         {lp + "self_attn.v_proj.weight", r * local_kv * hd, local_kv * hd},
-                    }, H, r, rs.vram_bytes);
+                    }, H, r, rs.vram_bytes, ppre);
                 } else {
                     ly.has_fused_qkv = false;
-                    ly.q_proj = load_roq_mat_lfm(rd, lp + "self_attn.q_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                    ly.k_proj = load_roq_mat_lfm(rd, lp + "self_attn.k_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                    ly.v_proj = load_roq_mat_lfm(rd, lp + "self_attn.v_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
+                    ly.q_proj = load_roq_mat_lfm(rd, lp + "self_attn.q_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true, ppre);
+                    ly.k_proj = load_roq_mat_lfm(rd, lp + "self_attn.k_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true, ppre);
+                    ly.v_proj = load_roq_mat_lfm(rd, lp + "self_attn.v_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, true, ppre);
                 }
-                ly.d_q_norm = load_roq_vec_lfm(rd, lp + "self_attn.q_norm.weight", hd, r, rs.vram_bytes);
-                ly.d_k_norm = load_roq_vec_lfm(rd, lp + "self_attn.k_norm.weight", hd, r, rs.vram_bytes);
+                ly.d_q_norm = load_roq_vec_lfm(rd, lp + "self_attn.q_norm.weight", hd, r, rs.vram_bytes, false, ppre);
+                ly.d_k_norm = load_roq_vec_lfm(rd, lp + "self_attn.k_norm.weight", hd, r, rs.vram_bytes, false, ppre);
                 if (ly.has_attn_gate) {
-                    ly.gate_proj = load_roq_mat_lfm(rd, lp + "self_attn.gate_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, false);
+                    ly.gate_proj = load_roq_mat_lfm(rd, lp + "self_attn.gate_proj.weight", r, tp_size_, 1, r, rs.vram_bytes, false, ppre);
                 }
-                ly.o_proj = load_roq_mat_lfm(rd, lp + "self_attn.o_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+                ly.o_proj = load_roq_mat_lfm(rd, lp + "self_attn.o_proj.weight", r, tp_size_, 2, r, rs.vram_bytes, true, ppre);
             }
 
             if (ly.is_moe) {
                 int E = cfg_.num_experts;
                 int Im = cfg_.moe_intermediate_size;
                 int Im_local = Im / tp_size_;
-                ly.moe_router = load_roq_mat_lfm(rd, lp + "feed_forward.gate.weight", r, 1, 0, r, rs.vram_bytes, false);
-                ly.d_expert_bias = load_roq_vec_lfm(rd, lp + "feed_forward.expert_bias", E, r, rs.vram_bytes, true);
+                ly.moe_router = load_roq_mat_lfm(rd, lp + "feed_forward.gate.weight", r, 1, 0, r, rs.vram_bytes, false, ppre);
+                ly.d_expert_bias = load_roq_vec_lfm(rd, lp + "feed_forward.expert_bias", E, r, rs.vram_bytes, true, ppre);
 
                 const auto* te_gu = rd.find_tensor(lp + "feed_forward.experts.gate_up_proj");
                 const auto* te_dn = rd.find_tensor(lp + "feed_forward.experts.down_proj");
@@ -756,19 +766,21 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
                 Codec dn_c = static_cast<Codec>(te_dn->codec);
                 uint32_t gu_os = (te_gu->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te_gu->hadamard_seed) : 0u;
                 uint32_t dn_os = (te_dn->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(te_dn->hadamard_seed) : 0u;
+                const void* gu_ptr = pre.ptr(rd, *te_gu);
+                const void* dn_ptr = pre.ptr(rd, *te_dn);
                 if (gu_c == Codec::EXPERT_MIXED) {
                     Codec out_c = Codec::EXPERT_MIXED;
-                    auto sl = slice_experts_gate_up(rd.tensor_ptr(*te_gu), E, Im, H, r, tp_size_, out_c);
+                    auto sl = slice_experts_gate_up(gu_ptr, E, Im, H, r, tp_size_, out_c);
                     ly.moe_gate_up = upload_mat_lfm(sl.data(), sl.size(), out_c, te_gu->hadamard_seed,
                                                     2 * Im_local, H, r, rs.vram_bytes, false, gu_os);
                 } else if (tp_size_ == 1) {
-                    ly.moe_gate_up = upload_mat_lfm(rd.tensor_ptr(*te_gu), te_gu->data_bytes, gu_c, te_gu->hadamard_seed,
+                    ly.moe_gate_up = upload_mat_lfm(gu_ptr, te_gu->data_bytes, gu_c, te_gu->hadamard_seed,
                                                     2 * Im_local, H, r, rs.vram_bytes, false, gu_os);
                 } else {
                     size_t per_e_src = matrix_payload_bytes(2 * Im, H, gu_c);
                     size_t per_e_dst = matrix_payload_bytes(2 * Im_local, H, gu_c);
                     std::vector<uint8_t> stacked(static_cast<size_t>(E) * per_e_dst);
-                    const uint8_t* sp = static_cast<const uint8_t*>(rd.tensor_ptr(*te_gu));
+                    const uint8_t* sp = static_cast<const uint8_t*>(gu_ptr);
                     for (int e = 0; e < E; ++e) {
                         const uint8_t* ep = sp + static_cast<size_t>(e) * per_e_src;
                         auto s1 = slice_roq_rows(ep, 2 * Im, H, gu_c, r * Im_local, Im_local);
@@ -791,17 +803,17 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
 
                 if (dn_c == Codec::EXPERT_MIXED) {
                     Codec out_c = Codec::EXPERT_MIXED;
-                    auto sl = slice_experts_down(rd.tensor_ptr(*te_dn), E, H, Im, r, tp_size_, out_c);
+                    auto sl = slice_experts_down(dn_ptr, E, H, Im, r, tp_size_, out_c);
                     ly.moe_down = upload_mat_lfm(sl.data(), sl.size(), out_c, te_dn->hadamard_seed,
                                                  H, Im_local, r, rs.vram_bytes, false, dn_os);
                 } else if (tp_size_ == 1) {
-                    ly.moe_down = upload_mat_lfm(rd.tensor_ptr(*te_dn), te_dn->data_bytes, dn_c, te_dn->hadamard_seed,
+                    ly.moe_down = upload_mat_lfm(dn_ptr, te_dn->data_bytes, dn_c, te_dn->hadamard_seed,
                                                  H, Im_local, r, rs.vram_bytes, false, dn_os);
                 } else {
                     size_t per_e_src = matrix_payload_bytes(H, Im, dn_c);
                     size_t per_e_dst = matrix_payload_bytes(H, Im_local, dn_c);
                     std::vector<uint8_t> stacked(static_cast<size_t>(E) * per_e_dst);
-                    const uint8_t* sp = static_cast<const uint8_t*>(rd.tensor_ptr(*te_dn));
+                    const uint8_t* sp = static_cast<const uint8_t*>(dn_ptr);
                     for (int e = 0; e < E; ++e) {
                         auto sl = slice_roq_cols(sp + static_cast<size_t>(e) * per_e_src, H, Im, dn_c, r * Im_local, Im_local);
                         std::memcpy(stacked.data() + static_cast<size_t>(e) * per_e_dst, sl.data(), sl.size());
@@ -820,19 +832,26 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
                     ly.mlp_gate_up = load_roq_fused_lfm(rd, {
                         {lp + "feed_forward.w1.weight", r * I_local, I_local},
                         {lp + "feed_forward.w3.weight", r * I_local, I_local},
-                    }, H, r, rs.vram_bytes);
+                    }, H, r, rs.vram_bytes, ppre);
                 } else {
                     ly.split_mlp_gu = true;
-                    ly.mlp_w1 = load_roq_mat_lfm(rd, lp + "feed_forward.w1.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
-                    ly.mlp_w3 = load_roq_mat_lfm(rd, lp + "feed_forward.w3.weight", r, tp_size_, 1, r, rs.vram_bytes, true);
+                    ly.mlp_w1 = load_roq_mat_lfm(rd, lp + "feed_forward.w1.weight", r, tp_size_, 1, r, rs.vram_bytes, true, ppre);
+                    ly.mlp_w3 = load_roq_mat_lfm(rd, lp + "feed_forward.w3.weight", r, tp_size_, 1, r, rs.vram_bytes, true, ppre);
                 }
-                ly.mlp_w2 = load_roq_mat_lfm(rd, lp + "feed_forward.w2.weight", r, tp_size_, 2, r, rs.vram_bytes, true);
+                ly.mlp_w2 = load_roq_mat_lfm(rd, lp + "feed_forward.w2.weight", r, tp_size_, 2, r, rs.vram_bytes, true, ppre);
             }
         }
         rs.scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, r);
         printf("[%s] ROQ Rank %d loaded (%.2f GiB VRAM)\n",
                cfg_.model_name.c_str(), r, rs.vram_bytes / (1024.0 * 1024.0 * 1024.0));
     }
+    const auto st_pre = pre.stats();
+    pre.release();
+    double load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+    printf("[%s] FastIO load complete in %.2fs (%.2f GB/s %s)\n",
+           cfg_.model_name.c_str(), load_sec,
+           (st_pre.total_file_bytes / 1e9) / std::max(load_sec, 1e-6),
+           st_pre.used_warm_cache ? "WARM-cache" : (st_pre.used_o_direct ? "COLD-uring-direct" : (st_pre.used_io_uring ? "COLD-uring" : "COLD-pread")));
 
     if (tp_size_ == 2) {
         comm_.init(static_cast<int>(static_cast<size_t>(max_prefill_chunk_) * H));

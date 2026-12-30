@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "roq/format.h"
+#include "roq/fast_io.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -174,7 +175,7 @@ void RoqWriter::finalize() {
     ::fsync(fd_);
 }
 
-RoqReader::RoqReader(const std::string& path) {
+RoqReader::RoqReader(const std::string& path) : path_(path) {
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         throw std::runtime_error("Failed to open .roq file " + path + ": " + std::strerror(errno));
@@ -190,17 +191,19 @@ RoqReader::RoqReader(const std::string& path) {
         ::close(fd_);
         throw std::runtime_error("mmap failed for " + path);
     }
-    if (mmap_size_ <= (32ULL << 30)) {
-        ::madvise(mmap_base_, mmap_size_, MADV_WILLNEED);
-    } else {
-        ::madvise(mmap_base_, mmap_size_, MADV_RANDOM);
-    }
+    // Note: Do NOT issue blocking MADV_WILLNEED or global MADV_RANDOM here!
+    // FastFileReader uses Linux cachestat() + io_uring O_DIRECT for cold reads and parallel mmap
+    // for warm reads; callers that mount mmap-only lookup tables (e.g. Engram) call advise_random(e).
 
     std::memcpy(&header_, mmap_base_, sizeof(FileHeader));
     if (std::memcmp(header_.magic, ROQ_MAGIC, sizeof(ROQ_MAGIC)) != 0) {
+        ::munmap(mmap_base_, mmap_size_);
+        ::close(fd_);
         throw std::runtime_error("Bad ROQ magic in " + path);
     }
     if (header_.version != ROQ_VERSION) {
+        ::munmap(mmap_base_, mmap_size_);
+        ::close(fd_);
         throw std::runtime_error("Unsupported ROQ version in " + path);
     }
 
@@ -219,9 +222,15 @@ RoqReader::RoqReader(const std::string& path) {
         std::memcpy(entries_.data(), base + header_.tensor_dir_offset,
                     header_.num_tensors * sizeof(TensorEntry));
     }
+    name_index_.reserve(entries_.size() * 2 + 16);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        name_index_.emplace(entries_[i].name, i);
+    }
+    fast_io_ = std::make_unique<FastFileReader>(path_, fd_, mmap_base_, mmap_size_);
 }
 
 RoqReader::~RoqReader() {
+    fast_io_.reset();
     if (mmap_base_ && mmap_base_ != MAP_FAILED) {
         ::munmap(mmap_base_, mmap_size_);
     }
@@ -229,10 +238,9 @@ RoqReader::~RoqReader() {
 }
 
 const TensorEntry* RoqReader::find_tensor(const std::string& name) const {
-    for (const auto& e : entries_) {
-        if (name == e.name) return &e;
-    }
-    return nullptr;
+    auto it = name_index_.find(name);
+    if (it == name_index_.end()) return nullptr;
+    return &entries_[it->second];
 }
 
 const void* RoqReader::tensor_ptr(const TensorEntry& e) const {
@@ -240,20 +248,27 @@ const void* RoqReader::tensor_ptr(const TensorEntry& e) const {
 }
 
 void RoqReader::read_at(uint64_t file_offset, void* dst, size_t bytes, bool evict_cache) const {
-    uint8_t* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < bytes) {
-        ssize_t n = ::pread(fd_, out + done, bytes - done, static_cast<off_t>(file_offset + done));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error(std::string("RoqReader::read_at pread failed: ") + std::strerror(errno));
-        }
-        if (n == 0) throw std::runtime_error("RoqReader::read_at unexpected EOF");
-        done += static_cast<size_t>(n);
-    }
-    if (evict_cache && bytes > 0) {
-        (void)::posix_fadvise(fd_, static_cast<off_t>(file_offset), static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
-    }
+    fast_io_->read_smart(file_offset, dst, bytes, evict_cache);
+}
+
+void RoqReader::read_tensor(const TensorEntry& e, void* dst, bool evict_cache) const {
+    fast_io_->read_smart(e.data_offset, dst, e.data_bytes, evict_cache);
+}
+
+void RoqReader::advise_random(const TensorEntry& e) const {
+    if (!mmap_base_ || e.data_bytes == 0) return;
+    uintptr_t p = reinterpret_cast<uintptr_t>(mmap_base_) + e.data_offset;
+    uintptr_t p0 = p & ~static_cast<uintptr_t>(4095);
+    size_t sz = (p - p0) + e.data_bytes;
+    (void)::madvise(reinterpret_cast<void*>(p0), sz, MADV_RANDOM);
+}
+
+void RoqReader::advise_dontneed(const TensorEntry& e) const {
+    if (!mmap_base_ || e.data_bytes == 0) return;
+    uintptr_t p = reinterpret_cast<uintptr_t>(mmap_base_) + e.data_offset;
+    uintptr_t p0 = p & ~static_cast<uintptr_t>(4095);
+    size_t sz = (p - p0) + e.data_bytes;
+    (void)::madvise(reinterpret_cast<void*>(p0), sz, MADV_DONTNEED);
 }
 
 void patch_roq_row_scales(const std::string& path,

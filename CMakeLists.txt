@@ -33,6 +33,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_D
 add_library(roq_common STATIC
     src/common/codebooks.cpp
     src/common/qt_v2_tables.cpp
+    src/common/fast_io.cpp
     src/common/format_io.cpp
     src/common/qwen4_config.cpp
     src/common/mistral5_config.cpp
@@ -226,4 +227,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hy_v4_flash_ops.hip")
     set_target_properties(test_hy_v4_flash_ops PROPERTIES HIP_ARCHITECTURES "gfx1201")
     target_link_libraries(test_hy_v4_flash_ops PRIVATE roq_engine)
     add_test(NAME test_hy_v4_flash_ops COMMAND test_hy_v4_flash_ops)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fast_io.hip")
+    add_executable(test_fast_io tests/test_fast_io.hip)
+    set_target_properties(test_fast_io PROPERTIES HIP_ARCHITECTURES "gfx1201")
+    target_link_libraries(test_fast_io PRIVATE roq_common hip::host Threads::Threads)
+    add_test(NAME test_fast_io COMMAND test_fast_io)
 endif()

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "roq/multimodal_vision.h"
+#include "roq/fast_io.h"
 #include "roq/hip_utils.h"
 #include "roq/quantizer.h"
 #include "roq/soa_repack.h"
@@ -25,58 +26,95 @@ float* upload_fp32_vec(const std::vector<float>& v, int dev, size_t& vram) {
     return d;
 }
 
-float* load_roq_fp32(const RoqReader& reader, const std::string& name, int dev, size_t& vram) {
-    const auto* e = reader.find_tensor(name);
-    if (!e) throw std::runtime_error("Missing vision tensor in .roq: " + name);
-    size_t n = 1;
-    for (uint32_t d = 0; d < e->ndims; ++d) n *= e->shape[d];
-    std::vector<float> tmp(n);
-    const void* p = reader.tensor_ptr(*e);
-    Codec c = static_cast<Codec>(e->codec);
-    if (c == Codec::FP32) {
-        std::memcpy(tmp.data(), p, n * sizeof(float));
-    } else if (c == Codec::BF16) {
-        const uint16_t* b = static_cast<const uint16_t*>(p);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t u = static_cast<uint32_t>(b[i]) << 16;
-            std::memcpy(&tmp[i], &u, 4);
+struct VisionFastLoader {
+    const RoqReader& reader;
+    int dev = 0;
+    size_t& vram;
+    std::vector<DirectGpuTransfer> direct_xfers;
+    struct CpuTask {
+        const TensorEntry* te = nullptr;
+        bool is_f32 = false;
+        void* d_dst = nullptr;
+        int rows = 0, cols = 0;
+        Codec codec = Codec::FP32;
+    };
+    std::vector<CpuTask> cpu_tasks;
+    std::vector<PrefetchJob> cpu_jobs;
+
+    float* plan_fp32(const std::string& name) {
+        const auto* e = reader.find_tensor(name);
+        if (!e) throw std::runtime_error("Missing vision tensor in .roq: " + name);
+        size_t n = 1;
+        for (uint32_t d = 0; d < e->ndims; ++d) n *= e->shape[d];
+        ROQ_HIP_CHECK(hipSetDevice(dev));
+        float* d = nullptr;
+        ROQ_HIP_CHECK(hipMalloc(&d, n * sizeof(float)));
+        vram += n * sizeof(float);
+        Codec c = static_cast<Codec>(e->codec);
+        if (c == Codec::FP32) {
+            direct_xfers.push_back({e->data_offset, n * sizeof(float), d, nullptr, dev, dev, false, false});
+        } else if (c == Codec::BF16) {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            cpu_tasks.push_back({e, true, d, static_cast<int>(n), 1, c});
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        } else {
+            throw std::runtime_error("Unsupported 1D vision tensor codec in .roq: " + name);
         }
-    } else {
-        throw std::runtime_error("Unsupported 1D vision tensor codec in .roq: " + name);
+        return d;
     }
-    return upload_fp32_vec(tmp, dev, vram);
-}
 
-DeviceMatrix load_roq_mat(const RoqReader& reader, const std::string& name, int dev, size_t& vram,
-                          int override_rows = 0, int override_cols = 0) {
-    const auto* e = reader.find_tensor(name);
-    if (!e) throw std::runtime_error("Missing vision matrix in .roq: " + name);
-    int rows = (override_rows > 0) ? override_rows : static_cast<int>(e->shape[0]);
-    int cols = (override_cols > 0) ? override_cols : static_cast<int>(e->shape[1]);
-    Codec c = static_cast<Codec>(e->codec);
-
-    ROQ_HIP_CHECK(hipSetDevice(dev));
-    DeviceMatrix m;
-    m.bytes = e->data_bytes;
-    m.codec = c;
-    m.hadamard_seed = e->hadamard_seed;
-    m.rows = rows;
-    m.cols = cols;
-
-    if (codec_supports_soa(c) && (cols % 128 == 0)) {
-        std::vector<uint8_t> soa(e->data_bytes);
-        std::memcpy(soa.data(), reader.tensor_ptr(*e), e->data_bytes);
-        repack_matrix_aos_to_soa(soa.data(), rows, cols, c);
-        m.is_soa = true;
+    DeviceMatrix plan_mat(const std::string& name, int override_rows = 0, int override_cols = 0) {
+        const auto* e = reader.find_tensor(name);
+        if (!e) throw std::runtime_error("Missing vision matrix in .roq: " + name);
+        int rows = (override_rows > 0) ? override_rows : static_cast<int>(e->shape[0]);
+        int cols = (override_cols > 0) ? override_cols : static_cast<int>(e->shape[1]);
+        Codec c = static_cast<Codec>(e->codec);
+        ROQ_HIP_CHECK(hipSetDevice(dev));
+        DeviceMatrix m;
+        m.bytes = e->data_bytes; m.codec = c; m.hadamard_seed = e->hadamard_seed;
+        m.rows = rows; m.cols = cols;
+        m.is_soa = codec_supports_soa(c) && (cols % 128 == 0);
         ROQ_HIP_CHECK(hipMalloc(&m.d_ptr, m.bytes));
-        ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, soa.data(), m.bytes, hipMemcpyHostToDevice));
-    } else {
-        ROQ_HIP_CHECK(hipMalloc(&m.d_ptr, m.bytes));
-        ROQ_HIP_CHECK(hipMemcpy(m.d_ptr, reader.tensor_ptr(*e), m.bytes, hipMemcpyHostToDevice));
+        vram += m.bytes;
+        if (m.is_soa) {
+            uint32_t tag = static_cast<uint32_t>(cpu_tasks.size());
+            cpu_tasks.push_back({e, false, m.d_ptr, rows, cols, c});
+            cpu_jobs.push_back({e->data_offset, e->data_bytes, tag});
+        } else {
+            direct_xfers.push_back({e->data_offset, e->data_bytes, m.d_ptr, nullptr, dev, dev, false, false});
+        }
+        return m;
     }
-    vram += m.bytes;
-    return m;
-}
+
+    void execute() {
+        DualGpuAsyncUploader up(dev > 0 ? 2 : 1, 4, 32ULL * 1024 * 1024);
+        if (!direct_xfers.empty()) {
+            up.stream_batch(reader.fast_io(), std::move(direct_xfers));
+        }
+        if (!cpu_jobs.empty()) {
+            RoqPrefetchPipeline::run(reader.fast_io(), std::move(cpu_jobs),
+                [&](const PrefetchJob& j, const uint8_t* data, size_t bytes) {
+                    const auto& t = cpu_tasks[j.tag];
+                    if (t.is_f32) {
+                        size_t n = static_cast<size_t>(t.rows);
+                        std::vector<float> tmp(n);
+                        const uint16_t* b = reinterpret_cast<const uint16_t*>(data);
+                        for (size_t i = 0; i < n; ++i) {
+                            uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+                            std::memcpy(&tmp[i], &u, 4);
+                        }
+                        up.upload_host_async(dev, t.d_dst, tmp.data(), n * sizeof(float));
+                    } else {
+                        std::vector<uint8_t> soa(bytes);
+                        parallel_memcpy(soa.data(), data, bytes);
+                        repack_matrix_aos_to_soa(soa.data(), t.rows, t.cols, t.codec);
+                        up.upload_host_async(dev, t.d_dst, soa.data(), bytes);
+                    }
+                }, 256ULL * 1024 * 1024, true);
+            up.sync_all();
+        }
+    }
+};
 
 DeviceMatrix load_st_mat(const SafeTensorsDir& st, const std::string& name, int dev, size_t& vram,
                          bool quantize_fp8m, int override_rows = 0, int override_cols = 0) {
@@ -177,29 +215,31 @@ bool Mistral5VisionEncoder::load_from_roq(const RoqReader& reader, int device_id
     if (depth <= 0) return false;
     cfg_.depth = depth;
 
-    patch_conv_ = load_roq_mat(reader, "vision_encoder.patch_conv.weight", device_id, vram_bytes_,
-                               cfg_.hidden_size, 3 * cfg_.patch_size * cfg_.patch_size);
-    d_ln_pre_   = load_roq_fp32(reader, "vision_encoder.ln_pre.weight", device_id, vram_bytes_);
+    VisionFastLoader fl{reader, device_id, vram_bytes_, {}, {}, {}};
+    patch_conv_ = fl.plan_mat("vision_encoder.patch_conv.weight",
+                              cfg_.hidden_size, 3 * cfg_.patch_size * cfg_.patch_size);
+    d_ln_pre_   = fl.plan_fp32("vision_encoder.ln_pre.weight");
 
     blocks_.resize(cfg_.depth);
     for (int i = 0; i < cfg_.depth; ++i) {
         std::string p = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
         auto& b = blocks_[i];
-        b.d_attn_norm = load_roq_fp32(reader, p + "attention_norm.weight", device_id, vram_bytes_);
-        b.wq = load_roq_mat(reader, p + "attention.wq.weight", device_id, vram_bytes_);
-        b.wk = load_roq_mat(reader, p + "attention.wk.weight", device_id, vram_bytes_);
-        b.wv = load_roq_mat(reader, p + "attention.wv.weight", device_id, vram_bytes_);
-        b.wo = load_roq_mat(reader, p + "attention.wo.weight", device_id, vram_bytes_);
-        b.d_ffn_norm = load_roq_fp32(reader, p + "ffn_norm.weight", device_id, vram_bytes_);
-        b.w1 = load_roq_mat(reader, p + "feed_forward.w1.weight", device_id, vram_bytes_);
-        b.w3 = load_roq_mat(reader, p + "feed_forward.w3.weight", device_id, vram_bytes_);
-        b.w2 = load_roq_mat(reader, p + "feed_forward.w2.weight", device_id, vram_bytes_);
+        b.d_attn_norm = fl.plan_fp32(p + "attention_norm.weight");
+        b.wq = fl.plan_mat(p + "attention.wq.weight");
+        b.wk = fl.plan_mat(p + "attention.wk.weight");
+        b.wv = fl.plan_mat(p + "attention.wv.weight");
+        b.wo = fl.plan_mat(p + "attention.wo.weight");
+        b.d_ffn_norm = fl.plan_fp32(p + "ffn_norm.weight");
+        b.w1 = fl.plan_mat(p + "feed_forward.w1.weight");
+        b.w3 = fl.plan_mat(p + "feed_forward.w3.weight");
+        b.w2 = fl.plan_mat(p + "feed_forward.w2.weight");
     }
 
-    d_pre_mm_norm_ = load_roq_fp32(reader, "pre_mm_projector_norm.weight", device_id, vram_bytes_);
-    patch_merger_  = load_roq_mat(reader, "patch_merger.merging_layer.weight", device_id, vram_bytes_);
-    adapter_in_    = load_roq_mat(reader, "vision_language_adapter.w_in.weight", device_id, vram_bytes_);
-    adapter_out_   = load_roq_mat(reader, "vision_language_adapter.w_out.weight", device_id, vram_bytes_);
+    d_pre_mm_norm_ = fl.plan_fp32("pre_mm_projector_norm.weight");
+    patch_merger_  = fl.plan_mat("patch_merger.merging_layer.weight");
+    adapter_in_    = fl.plan_mat("vision_language_adapter.w_in.weight");
+    adapter_out_   = fl.plan_mat("vision_language_adapter.w_out.weight");
+    fl.execute();
 
     loaded_ = true;
     printf("[Mistral5Vision] Loaded %d-layer Pixtral ViT from .roq on GPU %d (codec=%s, out_H=%d, VRAM=%.2f GB)\n",
@@ -413,40 +453,40 @@ bool MuseGlimmerVisionEncoder::load_from_roq(const RoqReader& reader, int device
     cfg_.depth = depth;
     init_mg_layer_types(cfg_);
 
-    patch_embed_ = load_roq_mat(reader, "model.vision_tower.patch_embedder.patch_embedding.weight",
-                                device_id, vram_bytes_);
-    d_pos_table_ = load_roq_fp32(reader, "model.vision_tower.patch_embedder.position_embedding_table.weight",
-                                 device_id, vram_bytes_);
-    d_ln_pre_w_  = load_roq_fp32(reader, "model.vision_tower.ln_pre.weight", device_id, vram_bytes_);
-    d_ln_pre_b_  = load_roq_fp32(reader, "model.vision_tower.ln_pre.bias", device_id, vram_bytes_);
+    VisionFastLoader fl{reader, device_id, vram_bytes_, {}, {}, {}};
+    patch_embed_ = fl.plan_mat("model.vision_tower.patch_embedder.patch_embedding.weight");
+    d_pos_table_ = fl.plan_fp32("model.vision_tower.patch_embedder.position_embedding_table.weight");
+    d_ln_pre_w_  = fl.plan_fp32("model.vision_tower.ln_pre.weight");
+    d_ln_pre_b_  = fl.plan_fp32("model.vision_tower.ln_pre.bias");
 
     blocks_.resize(cfg_.depth);
     for (int i = 0; i < cfg_.depth; ++i) {
         std::string p = "model.vision_tower.layers." + std::to_string(i) + ".";
         auto& b = blocks_[i];
-        b.d_norm1_w = load_roq_fp32(reader, p + "norm1.weight", device_id, vram_bytes_);
-        b.d_norm1_b = load_roq_fp32(reader, p + "norm1.bias", device_id, vram_bytes_);
-        b.q_w       = load_roq_mat(reader, p + "attn.q_proj.weight", device_id, vram_bytes_);
-        b.d_q_b     = load_roq_fp32(reader, p + "attn.q_proj.bias", device_id, vram_bytes_);
-        b.k_w       = load_roq_mat(reader, p + "attn.k_proj.weight", device_id, vram_bytes_);
-        b.d_k_b     = load_roq_fp32(reader, p + "attn.k_proj.bias", device_id, vram_bytes_);
-        b.v_w       = load_roq_mat(reader, p + "attn.v_proj.weight", device_id, vram_bytes_);
-        b.d_v_b     = load_roq_fp32(reader, p + "attn.v_proj.bias", device_id, vram_bytes_);
-        b.proj_w    = load_roq_mat(reader, p + "attn.proj.weight", device_id, vram_bytes_);
-        b.d_proj_b  = load_roq_fp32(reader, p + "attn.proj.bias", device_id, vram_bytes_);
-        b.d_norm2_w = load_roq_fp32(reader, p + "norm2.weight", device_id, vram_bytes_);
-        b.d_norm2_b = load_roq_fp32(reader, p + "norm2.bias", device_id, vram_bytes_);
-        b.fc1_w     = load_roq_mat(reader, p + "mlp.fc1.weight", device_id, vram_bytes_);
-        b.d_fc1_b   = load_roq_fp32(reader, p + "mlp.fc1.bias", device_id, vram_bytes_);
-        b.fc2_w     = load_roq_mat(reader, p + "mlp.fc2.weight", device_id, vram_bytes_);
-        b.d_fc2_b   = load_roq_fp32(reader, p + "mlp.fc2.bias", device_id, vram_bytes_);
+        b.d_norm1_w = fl.plan_fp32(p + "norm1.weight");
+        b.d_norm1_b = fl.plan_fp32(p + "norm1.bias");
+        b.q_w       = fl.plan_mat(p + "attn.q_proj.weight");
+        b.d_q_b     = fl.plan_fp32(p + "attn.q_proj.bias");
+        b.k_w       = fl.plan_mat(p + "attn.k_proj.weight");
+        b.d_k_b     = fl.plan_fp32(p + "attn.k_proj.bias");
+        b.v_w       = fl.plan_mat(p + "attn.v_proj.weight");
+        b.d_v_b     = fl.plan_fp32(p + "attn.v_proj.bias");
+        b.proj_w    = fl.plan_mat(p + "attn.proj.weight");
+        b.d_proj_b  = fl.plan_fp32(p + "attn.proj.bias");
+        b.d_norm2_w = fl.plan_fp32(p + "norm2.weight");
+        b.d_norm2_b = fl.plan_fp32(p + "norm2.bias");
+        b.fc1_w     = fl.plan_mat(p + "mlp.fc1.weight");
+        b.d_fc1_b   = fl.plan_fp32(p + "mlp.fc1.bias");
+        b.fc2_w     = fl.plan_mat(p + "mlp.fc2.weight");
+        b.d_fc2_b   = fl.plan_fp32(p + "mlp.fc2.bias");
     }
 
-    d_ln_post_w_ = load_roq_fp32(reader, "model.vision_tower.ln_post.weight", device_id, vram_bytes_);
-    d_ln_post_b_ = load_roq_fp32(reader, "model.vision_tower.ln_post.bias", device_id, vram_bytes_);
-    adapter_fc1_ = load_roq_mat(reader, "model.vision_adapter.fc1.weight", device_id, vram_bytes_);
-    adapter_fc2_ = load_roq_mat(reader, "model.vision_adapter.fc2.weight", device_id, vram_bytes_);
-    vision_proj_ = load_roq_mat(reader, "model.vision_projection.weight", device_id, vram_bytes_);
+    d_ln_post_w_ = fl.plan_fp32("model.vision_tower.ln_post.weight");
+    d_ln_post_b_ = fl.plan_fp32("model.vision_tower.ln_post.bias");
+    adapter_fc1_ = fl.plan_mat("model.vision_adapter.fc1.weight");
+    adapter_fc2_ = fl.plan_mat("model.vision_adapter.fc2.weight");
+    vision_proj_ = fl.plan_mat("model.vision_projection.weight");
+    fl.execute();
     cfg_.out_hidden_size = vision_proj_.rows;
 
     loaded_ = true;
@@ -723,31 +763,33 @@ bool DeepSeekV4VisionEncoder::load_from_roq(const RoqReader& reader, int device_
     if (depth <= 0) return false;
     cfg_.depth = depth;
 
-    patch_proj_   = load_roq_mat(reader, "vision.patch_embed.proj.weight", device_id, vram_bytes_);
-    d_patch_bias_ = load_roq_fp32(reader, "vision.patch_embed.proj.bias", device_id, vram_bytes_);
+    VisionFastLoader fl{reader, device_id, vram_bytes_, {}, {}, {}};
+    patch_proj_   = fl.plan_mat("vision.patch_embed.proj.weight");
+    d_patch_bias_ = fl.plan_fp32("vision.patch_embed.proj.bias");
 
     blocks_.resize(cfg_.depth);
     for (int i = 0; i < cfg_.depth; ++i) {
         std::string p = "vision.blocks." + std::to_string(i) + ".";
         auto& b = blocks_[i];
-        b.d_norm1  = load_roq_fp32(reader, p + "norm1.weight", device_id, vram_bytes_);
-        b.wqkv     = load_roq_mat(reader, p + "attn.wqkv.weight", device_id, vram_bytes_);
-        b.d_wqkv_b = load_roq_fp32(reader, p + "attn.wqkv.bias", device_id, vram_bytes_);
-        b.wo       = load_roq_mat(reader, p + "attn.wo.weight", device_id, vram_bytes_);
-        b.d_wo_b   = load_roq_fp32(reader, p + "attn.wo.bias", device_id, vram_bytes_);
-        b.d_norm2  = load_roq_fp32(reader, p + "norm2.weight", device_id, vram_bytes_);
-        b.mlp_w1   = load_roq_mat(reader, p + "mlp.w1.weight", device_id, vram_bytes_);
-        b.mlp_w2   = load_roq_mat(reader, p + "mlp.w2.weight", device_id, vram_bytes_);
+        b.d_norm1  = fl.plan_fp32(p + "norm1.weight");
+        b.wqkv     = fl.plan_mat(p + "attn.wqkv.weight");
+        b.d_wqkv_b = fl.plan_fp32(p + "attn.wqkv.bias");
+        b.wo       = fl.plan_mat(p + "attn.wo.weight");
+        b.d_wo_b   = fl.plan_fp32(p + "attn.wo.bias");
+        b.d_norm2  = fl.plan_fp32(p + "norm2.weight");
+        b.mlp_w1   = fl.plan_mat(p + "mlp.w1.weight");
+        b.mlp_w2   = fl.plan_mat(p + "mlp.w2.weight");
     }
 
-    d_final_norm_  = load_roq_fp32(reader, "vision.norm.weight", device_id, vram_bytes_);
-    aligner_w1_    = load_roq_mat(reader, "aligner.w1.weight", device_id, vram_bytes_);
-    d_aligner_b1_  = load_roq_fp32(reader, "aligner.w1.bias", device_id, vram_bytes_);
-    aligner_w2_    = load_roq_mat(reader, "aligner.w2.weight", device_id, vram_bytes_);
-    d_aligner_b2_  = load_roq_fp32(reader, "aligner.w2.bias", device_id, vram_bytes_);
-    d_img_start_   = load_roq_fp32(reader, "image_start", device_id, vram_bytes_);
-    d_img_newline_ = load_roq_fp32(reader, "image_newline", device_id, vram_bytes_);
-    d_img_end_     = load_roq_fp32(reader, "image_end", device_id, vram_bytes_);
+    d_final_norm_  = fl.plan_fp32("vision.norm.weight");
+    aligner_w1_    = fl.plan_mat("aligner.w1.weight");
+    d_aligner_b1_  = fl.plan_fp32("aligner.w1.bias");
+    aligner_w2_    = fl.plan_mat("aligner.w2.weight");
+    d_aligner_b2_  = fl.plan_fp32("aligner.w2.bias");
+    d_img_start_   = fl.plan_fp32("image_start");
+    d_img_newline_ = fl.plan_fp32("image_newline");
+    d_img_end_     = fl.plan_fp32("image_end");
+    fl.execute();
     cfg_.out_hidden_size = aligner_w2_.rows;
 
     loaded_ = true;
