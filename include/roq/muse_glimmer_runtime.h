@@ -74,43 +74,56 @@ struct MgDFlashWeightsGPU {
 
 struct MgDFlashScratchGPU {
     bool allocated = false;
-    static constexpr int kMaxCtxChunk = 256;
+    static constexpr int kMaxCtxChunk  = 256;
+    static constexpr int kMaxSpecBatch = 8;
     int max_aux_rows = 0;
     int fc_cols      = 0;
 
-    int32_t* d_df_tokens     = nullptr; // [16]
-    int32_t* d_df_pos        = nullptr; // [1]
+    int32_t* d_df_tokens     = nullptr; // [kMaxSpecBatch * 16]
+    int32_t* d_df_pos        = nullptr; // [kMaxSpecBatch]
     float*   d_aux_cat       = nullptr; // [max_aux_rows, fc_cols]
+    float*   d_aux_compact   = nullptr; // [kMaxSpecBatch * 16, fc_cols]
     float*   d_ctx_h         = nullptr; // [kMaxCtxChunk, H]
     float*   d_ctx_norm      = nullptr; // [kMaxCtxChunk, H]
     float*   d_ctx_kv        = nullptr; // [kMaxCtxChunk, num_layers * 2 * local_kv * 128]
-    float*   d_df_res        = nullptr; // [16, H]
-    float*   d_df_norm       = nullptr; // [16, H]
-    float*   d_df_conv_in    = nullptr; // [16, H]
-    float*   d_df_conv_coeff = nullptr; // [16, 4 * G]
-    float*   d_df_qkv        = nullptr; // [16, (local_q + 2*local_kv)*128]
-    float*   d_df_attn_out   = nullptr; // [16, local_q*128]
-    float*   d_df_sub        = nullptr; // [16, H]
-    float*   d_df_sub_conv   = nullptr; // [16, H]
-    float*   d_df_mlp_gu     = nullptr; // [16, 2*I_local]
-    float*   d_df_mlp_act    = nullptr; // [16, I_local]
-    float*   d_df_topk_blk_v = nullptr; // [15 * 32 * 16]
-    int32_t* d_df_topk_blk_i = nullptr; // [15 * 32 * 16]
-    float*   d_df_topk_v     = nullptr; // [15 * 16]
-    int32_t* d_df_topk_i     = nullptr; // [15 * 16]
+    float*   d_df_res        = nullptr; // [kMaxSpecBatch * 16, H]
+    float*   d_df_norm       = nullptr; // [kMaxSpecBatch * 16, H]
+    float*   d_df_conv_in    = nullptr; // [kMaxSpecBatch * 16, H]
+    float*   d_df_conv_coeff = nullptr; // [kMaxSpecBatch * 16, 4 * G]
+    float*   d_df_qkv        = nullptr; // [kMaxSpecBatch * 16, (local_q + 2*local_kv)*128]
+    float*   d_df_attn_out   = nullptr; // [kMaxSpecBatch * 16, local_q*128]
+    float*   d_df_sub        = nullptr; // [kMaxSpecBatch * 16, H]
+    float*   d_df_sub_conv   = nullptr; // [kMaxSpecBatch * 16, H]
+    float*   d_df_mlp_gu     = nullptr; // [kMaxSpecBatch * 16, 2*I_local]
+    float*   d_df_mlp_act    = nullptr; // [kMaxSpecBatch * 16, I_local]
+    float*   d_df_topk_blk_v = nullptr; // [kMaxSpecBatch * 15 * 32 * 16]
+    int32_t* d_df_topk_blk_i = nullptr; // [kMaxSpecBatch * 15 * 32 * 16]
+    float*   d_df_topk_v     = nullptr; // [kMaxSpecBatch * 15 * 16]
+    int32_t* d_df_topk_i     = nullptr; // [kMaxSpecBatch * 15 * 16]
+    // Batched ring/gather staging (kMaxSpecBatch = 8)
+    uint16_t** d_df_k_ring_ptrs = nullptr; // [kMaxSpecBatch]
+    uint16_t** d_df_v_ring_ptrs = nullptr; // [kMaxSpecBatch]
+    int32_t*   d_mask_gather_idx = nullptr; // [kMaxSpecBatch * 15]
+    int32_t*   d_commit_src_idx  = nullptr; // [kMaxSpecBatch * 16]
+    int32_t*   d_commit_seq_idx  = nullptr; // [kMaxSpecBatch * 16]
+    int32_t*   d_commit_pos_arr  = nullptr; // [kMaxSpecBatch * 16]
     // Rank 0 candidate selector scratch
-    float*   d_sel_h_proj     = nullptr; // [15, rank]
-    int32_t* d_sel_cand_ids   = nullptr; // [15 * 16]
-    float*   d_sel_unary      = nullptr; // [15 * 16]
-    int32_t* d_sel_draft_toks = nullptr; // [15]
-    float*   d_sel_scores     = nullptr; // [15 * 16]
-    // Verify T=16 stochastic Top-64 scratch
-    float*   d_v16_blk_max   = nullptr; // [16 * 64]
-    float*   d_v16_blk_sum   = nullptr; // [16 * 64]
-    float*   d_v16_out_vals  = nullptr; // [16 * 64]
-    int32_t* d_v16_out_idx   = nullptr; // [16 * 64]
-    float*   d_v16_out_max   = nullptr; // [16]
-    float*   d_v16_out_sum   = nullptr; // [16]
+    float*    d_sel_h_proj     = nullptr; // [kMaxSpecBatch * 15, rank]
+    int32_t*  d_sel_cand_ids   = nullptr; // [kMaxSpecBatch * 15 * 16]
+    float*    d_sel_unary      = nullptr; // [kMaxSpecBatch * 15 * 16]
+    int32_t*  d_sel_draft_toks = nullptr; // [kMaxSpecBatch * 15]
+    float*    d_sel_scores     = nullptr; // [kMaxSpecBatch * 15 * 16]
+    int32_t*  d_sel_anchors    = nullptr; // [kMaxSpecBatch]
+    float*    d_sel_temps      = nullptr; // [kMaxSpecBatch]
+    uint64_t* d_sel_seeds      = nullptr; // [kMaxSpecBatch]
+    // Verify stochastic Top-64 scratch (sized for kMaxSpecBatch * 16 = 128 rows!)
+    float*   d_v16_blk_max   = nullptr; // [kMaxSpecBatch * 16 * 64]
+    float*   d_v16_blk_sum   = nullptr; // [kMaxSpecBatch * 16 * 64]
+    float*   d_v16_out_vals  = nullptr; // [kMaxSpecBatch * 16 * 64]
+    int32_t* d_v16_out_idx   = nullptr; // [kMaxSpecBatch * 16 * 64]
+    float*   d_v16_out_max   = nullptr; // [kMaxSpecBatch * 16]
+    float*   d_v16_out_sum   = nullptr; // [kMaxSpecBatch * 16]
+    float*   d_v16_inv_temp  = nullptr; // [kMaxSpecBatch * 16]
 
     void allocate(const MuseGlimmerConfig& cfg, const MuseGlimmerDFlashConfig& df,
                   int tp, int max_tok, int dev, bool is_rank0);
@@ -248,6 +261,15 @@ public:
                              std::vector<ISequenceState*>& states,
                              std::vector<int32_t>& out_next_tokens) override;
     void destroy_decode_graphs() override;
+
+    int max_spec_batch_size() const override { return has_dflash_ ? MgDFlashScratchGPU::kMaxSpecBatch : 0; }
+    void prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
+                          ISequenceState& state,
+                          std::vector<float>& out_logits,
+                          int checkpoint_rel_pos = -1) override;
+    void decode_batch_spec(const std::vector<SpecBatchSeqInput>& inputs,
+                           int mtp_steps,
+                           std::vector<SpecBatchSeqResult>& out_results) override;
 
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids,
                                   int max_new_tokens,

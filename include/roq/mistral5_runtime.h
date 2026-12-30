@@ -178,14 +178,21 @@ struct M5ScratchGPU {
     float* d_tk_out_max = nullptr;   // [8]
     float* d_tk_out_sum = nullptr;   // [8]
 
-    // Continuous-batching pointer tables (max_batch = 64; uploaded ONCE per step!)
+    // Continuous-batching & batched-MTP pointer tables (max_batch = 64; uploaded ONCE per step!)
     static constexpr int kMaxBatch = 64;
-    float**    d_batch_gdp_S = nullptr;     // [num_gdp * 64]
-    float**    d_batch_gdp_conv = nullptr;  // [num_gdp * 64]
-    uint8_t**  d_batch_kv_data = nullptr;   // [num_dsa * 64]
-    __half**   d_batch_kv_scales = nullptr; // [num_dsa * 64]
-    uint16_t** d_batch_ix_k = nullptr;      // [num_dsa * 64]
-    int32_t*   d_batch_pos = nullptr;       // [64]
+    static constexpr int kMaxSpecBatch = 8;
+    float**    d_batch_gdp_S = nullptr;         // [num_gdp * 64]
+    float**    d_batch_gdp_conv = nullptr;      // [num_gdp * 64]
+    float**    d_batch_gdp_S_snap = nullptr;    // [num_gdp * 64]
+    float**    d_batch_gdp_conv_snap = nullptr; // [num_gdp * 64]
+    uint8_t**  d_batch_kv_data = nullptr;       // [num_dsa * 64]
+    __half**   d_batch_kv_scales = nullptr;     // [num_dsa * 64]
+    uint16_t** d_batch_ix_k = nullptr;          // [num_dsa * 64]
+    int32_t*   d_batch_pos = nullptr;           // [64]
+    float*     d_mtp_h_in = nullptr;            // [64 * H]
+    uint8_t**  d_mtp_kv_data = nullptr;         // [64]
+    __half**   d_mtp_kv_scales = nullptr;       // [64]
+    uint16_t** d_mtp_ix_k = nullptr;            // [64]
 
     void allocate(const Mistral5Config& cfg, int tp_size, int max_tok, int dev);
     void ensure_ix_scores(int rows, int needed_len, int dev);
@@ -238,9 +245,11 @@ public:
         std::vector<float*> d_gdp_conv;   // each [local_h, 3, 704] FP32
         std::vector<bool>   gdp_S_gtt;
         std::vector<bool>   gdp_conv_gtt;
-        // MTP zero-replay per-step GDP snapshots (up to 5 steps: ~60 MB/GPU!)
+        // MTP zero-replay per-step GDP snapshots (up to 5 steps: ~60-180 MB/GPU, auto-spills to GTT!)
         std::vector<float*> d_gdp_S_snap;
         std::vector<float*> d_gdp_conv_snap;
+        std::vector<bool>   gdp_S_snap_gtt;
+        std::vector<bool>   gdp_conv_snap_gtt;
         float** d_gdp_S_ptr_arr = nullptr;
         float** d_gdp_S_snap_ptr_arr = nullptr;
         float** d_gdp_conv_ptr_arr = nullptr;
@@ -335,6 +344,15 @@ public:
                              std::vector<int32_t>& out_next_tokens) override;
 
     void destroy_decode_graphs() override;
+
+    int max_spec_batch_size() const override { return has_mtp_ ? M5ScratchGPU::kMaxSpecBatch : 0; }
+    void prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
+                          ISequenceState& state,
+                          std::vector<float>& out_logits,
+                          int checkpoint_rel_pos = -1) override;
+    void decode_batch_spec(const std::vector<SpecBatchSeqInput>& inputs,
+                           int mtp_steps,
+                           std::vector<SpecBatchSeqResult>& out_results) override;
 
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids,
                                   int max_new_tokens,

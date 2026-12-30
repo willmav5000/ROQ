@@ -953,6 +953,221 @@ int main() {
         (void)hipFree(dcw); (void)hipFree(dcb); (void)hipFree(dconf);
     }
 
+    // ------------------------------------------------------------------------
+    // 11. Batched Decode & Batched DFly2.1 Kernels (B=3, heterogeneous positions!)
+    //     Direct Bit-for-Bit Parity vs Single-Sequence Kernels!
+    // ------------------------------------------------------------------------
+    {
+        constexpr int B = 3, V = 4, Q_W = 7, H_loc = 16, D_nope = 192, D_rope = 64, R = 512, D_ix = 128;
+        constexpr int V_loc = 2048, rank = 128, topk_s = 64;
+        constexpr float theta = 10000000.0f, eps = 1e-5f;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D_nope + D_rope));
+        const int32_t pos0[3] = {11, 29, 44};
+        const int32_t cap_arr[3] = {128, 128, 128};
+        const int32_t ix_cap[3]  = {32, 32, 32};
+
+        // 11a. Batched MLA Prep + KV Write + Indexer Pool + Score/Select + WMMA Attn + O(1) Tail Restore
+        Hy4LatentKVCache kv_ref[3], kv_bat[3];
+        Hy4IndexerKCache ix_ref[3], ix_bat[3];
+        std::vector<float> h_kvnw(R), h_sinks(H_loc), h_wv(D_ix * D_ix), h_wg(D_ix * D_ix), h_pb(4 * D_ix), h_kn(D_ix);
+        for (auto& v : h_kvnw)  v = 0.9f + dist(rng) * 0.2f;
+        for (auto& v : h_sinks) v = dist(rng) * 0.4f;
+        for (auto& v : h_wv)    v = dist(rng) * 0.1f;
+        for (auto& v : h_wg)    v = dist(rng) * 0.1f;
+        for (auto& v : h_pb)    v = dist(rng) * 0.1f;
+        for (auto& v : h_kn)    v = 1.0f + dist(rng) * 0.1f;
+
+        float *dkvnw, *dsinks, *dwv, *dwg, *dpb, *dkn;
+        auto up = [](float*& p, const std::vector<float>& v) {
+            ROQ_HIP_CHECK(hipMalloc(&p, v.size() * 4));
+            ROQ_HIP_CHECK(hipMemcpy(p, v.data(), v.size() * 4, hipMemcpyHostToDevice));
+        };
+        up(dkvnw, h_kvnw); up(dsinks, h_sinks); up(dwv, h_wv); up(dwg, h_wg); up(dpb, h_pb); up(dkn, h_kn);
+
+        std::vector<float> kv_ver_cat(B * V * (R + D_rope)), qf_cat(B * V * H_loc * (D_nope + D_rope));
+        std::vector<float> qa_cat(B * V * H_loc * R), ixk_cat(B * V * D_ix), ixq_cat(B * V * 16 * D_ix), ixw_cat(B * V * 16);
+        for (auto& v : kv_ver_cat) v = dist(rng) * 0.4f;
+        for (auto& v : qf_cat)     v = dist(rng) * 0.4f;
+        for (auto& v : qa_cat)     v = dist(rng) * 0.3f;
+        for (auto& v : ixk_cat)    v = dist(rng) * 0.5f;
+        for (auto& v : ixq_cat)    v = dist(rng) * 0.4f;
+        for (auto& v : ixw_cat)    v = dist(rng) * 0.5f;
+
+        for (int b = 0; b < B; ++b) {
+            auto init_pair = [&](Hy4LatentKVCache& kv, Hy4IndexerKCache& ix) {
+                kv.is_ring = false; kv.use_fp8 = true; kv.capacity = 128; kv.kv_lora_rank = R; kv.rope_dim = D_rope;
+                ROQ_HIP_CHECK(hipMalloc(&kv.d_ckv_fp8,   128 * R));
+                ROQ_HIP_CHECK(hipMalloc(&kv.d_ckv_scale, 128 * (R / 32)));
+                ROQ_HIP_CHECK(hipMalloc(&kv.d_krot_bf16, 128 * D_rope * 2));
+                ix.capacity_groups = 32; ix.head_dim = D_ix; ix.group_size = 4;
+                ROQ_HIP_CHECK(hipMalloc(&ix.d_k_groups,    32 * D_ix * 2));
+                ROQ_HIP_CHECK(hipMalloc(&ix.d_tail_keys,   4 * D_ix * 4));
+                ROQ_HIP_CHECK(hipMalloc(&ix.d_tail_pos3,   3 * 4));
+                ROQ_HIP_CHECK(hipMalloc(&ix.d_recent_keys, 16 * D_ix * 4));
+                ROQ_HIP_CHECK(hipMalloc(&ix.d_recent_pos3, 16 * 3 * 4));
+                ROQ_HIP_CHECK(hipMemset(ix.d_k_groups, 0, 32 * D_ix * 2));
+                ROQ_HIP_CHECK(hipMemset(ix.d_tail_keys, 0, 4 * D_ix * 4));
+                ROQ_HIP_CHECK(hipMemset(ix.d_tail_pos3, 0, 3 * 4));
+                ROQ_HIP_CHECK(hipMemset(ix.d_recent_keys, 0, 16 * D_ix * 4));
+                ROQ_HIP_CHECK(hipMemset(ix.d_recent_pos3, 0, 16 * 3 * 4));
+            };
+            init_pair(kv_ref[b], ix_ref[b]);
+            init_pair(kv_bat[b], ix_bat[b]);
+
+            std::vector<float> h_kv_h(pos0[b] * (R + D_rope)), h_ixk_h(pos0[b] * D_ix);
+            for (auto& v : h_kv_h)  v = dist(rng) * 0.4f;
+            for (auto& v : h_ixk_h) v = dist(rng) * 0.5f;
+            float *dkh = nullptr, *dikh = nullptr;
+            up(dkh, h_kv_h); up(dikh, h_ixk_h);
+            launch_hy4_kv_norm_mrope_write(dkh, dkvnw, kv_ref[b], pos0[b], 0, nullptr, nullptr, theta, eps, 0);
+            launch_hy4_kv_norm_mrope_write(dkh, dkvnw, kv_bat[b], pos0[b], 0, nullptr, nullptr, theta, eps, 0);
+            launch_hy4_indexer_pool_and_store(dikh, dwv, dwg, dpb, dkn, ix_ref[b], pos0[b], 0, nullptr, nullptr, theta, eps, 0);
+            launch_hy4_indexer_pool_and_store(dikh, dwv, dwg, dpb, dkn, ix_bat[b], pos0[b], 0, nullptr, nullptr, theta, eps, 0);
+            ROQ_HIP_CHECK(hipDeviceSynchronize());
+            (void)hipFree(dkh); (void)hipFree(dikh);
+        }
+
+        // Single-sequence references
+        std::vector<float> ref_o(B * V * H_loc * R);
+        std::vector<int32_t> ref_tk(B * V * topk_s);
+        for (int b = 0; b < B; ++b) {
+            float *dkv, *dqf, *dqn, *dqr, *dqa, *dik, *diq, *diw, *dsc, *dol;
+            int32_t *dtk;
+            ROQ_HIP_CHECK(hipMalloc(&dkv, V * (R + D_rope) * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dqf, V * H_loc * (D_nope + D_rope) * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dqn, V * H_loc * D_nope * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dqr, V * H_loc * D_rope * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dqa, V * H_loc * R * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dik, V * D_ix * 4));
+            ROQ_HIP_CHECK(hipMalloc(&diq, V * 16 * D_ix * 4));
+            ROQ_HIP_CHECK(hipMalloc(&diw, V * 16 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dsc, V * 32 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dtk, V * topk_s * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dol, V * H_loc * R * 4));
+            ROQ_HIP_CHECK(hipMemcpy(dkv, kv_ver_cat.data() + b * V * (R + D_rope), V * (R + D_rope) * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(dqf, qf_cat.data() + b * V * H_loc * (D_nope + D_rope), V * H_loc * (D_nope + D_rope) * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(dqa, qa_cat.data() + b * V * H_loc * R, V * H_loc * R * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(dik, ixk_cat.data() + b * V * D_ix, V * D_ix * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(diq, ixq_cat.data() + b * V * 16 * D_ix, V * 16 * D_ix * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(diw, ixw_cat.data() + b * V * 16, V * 16 * 4, hipMemcpyHostToDevice));
+
+            launch_hy4_split_q_mrope(dqf, dqn, dqr, V, H_loc, D_nope, D_rope, theta, pos0[b], nullptr, nullptr, 0);
+            launch_hy4_kv_norm_mrope_write(dkv, dkvnw, kv_ref[b], V, pos0[b], nullptr, nullptr, theta, eps, 0);
+            launch_hy4_mrope_interleaved(diq, V, 16, D_ix, D_rope, theta, pos0[b], nullptr, nullptr, 0);
+            launch_hy4_indexer_pool_and_store(dik, dwv, dwg, dpb, dkn, ix_ref[b], V, pos0[b], nullptr, nullptr, theta, eps, 0);
+            launch_hy4_indexer_score_and_select(diq, diw, ix_ref[b], dsc, dtk, V, pos0[b], nullptr, 16, D_ix, topk_s, 32, 0);
+            launch_hy4_mla_absorbed_attn(dqa, dqr, dsinks, kv_ref[b], dtk, topk_s, dol, nullptr,
+                                         V, pos0[b], nullptr, H_loc, R, D_rope, 512, scale, 0, false);
+            ROQ_HIP_CHECK(hipDeviceSynchronize());
+            ROQ_HIP_CHECK(hipMemcpy(ref_o.data() + b * V * H_loc * R, dol, V * H_loc * R * 4, hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(ref_tk.data() + b * V * topk_s, dtk, V * topk_s * 4, hipMemcpyDeviceToHost));
+            (void)hipFree(dkv); (void)hipFree(dqf); (void)hipFree(dqn); (void)hipFree(dqr); (void)hipFree(dqa);
+            (void)hipFree(dik); (void)hipFree(diq); (void)hipFree(diw); (void)hipFree(dsc); (void)hipFree(dtk); (void)hipFree(dol);
+        }
+
+        // Batched kernels (ONE call each across all B=3 sequences!)
+        float *dkv_b, *dqf_b, *dqn_b, *dqr_b, *dqa_b, *dik_b, *diq_b, *diw_b, *dsc_b, *dol_b;
+        int32_t *dtk_b, *dpos_b, *dcap_b, *dixcap_b;
+        uint8_t **dcfp8, **dcsc;
+        uint16_t **dkr, **dixkg;
+        float **dixtk, **dixrk;
+        int32_t **dixtp, **dixrp;
+        up(dkv_b, kv_ver_cat); up(dqf_b, qf_cat); up(dqa_b, qa_cat);
+        up(dik_b, ixk_cat); up(diq_b, ixq_cat); up(diw_b, ixw_cat);
+        ROQ_HIP_CHECK(hipMalloc(&dqn_b, B * V * H_loc * D_nope * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dqr_b, B * V * H_loc * D_rope * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dsc_b, B * V * 32 * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dtk_b, B * V * topk_s * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dol_b, B * V * H_loc * R * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dpos_b, B * 4)); ROQ_HIP_CHECK(hipMemcpy(dpos_b, pos0, B * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&dcap_b, B * 4)); ROQ_HIP_CHECK(hipMemcpy(dcap_b, cap_arr, B * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&dixcap_b, B * 4)); ROQ_HIP_CHECK(hipMemcpy(dixcap_b, ix_cap, B * 4, hipMemcpyHostToDevice));
+
+        uint8_t *h_fp8[3], *h_sc[3]; uint16_t *h_kr[3], *h_kg[3];
+        float *h_tk[3], *h_rk[3]; int32_t *h_tp[3], *h_rp[3];
+        for (int b = 0; b < B; ++b) {
+            h_fp8[b] = kv_bat[b].d_ckv_fp8; h_sc[b] = kv_bat[b].d_ckv_scale; h_kr[b] = kv_bat[b].d_krot_bf16;
+            h_kg[b] = ix_bat[b].d_k_groups; h_tk[b] = ix_bat[b].d_tail_keys; h_tp[b] = ix_bat[b].d_tail_pos3;
+            h_rk[b] = ix_bat[b].d_recent_keys; h_rp[b] = ix_bat[b].d_recent_pos3;
+        }
+        auto up_ptr = [](auto*& dst, auto* src, size_t n) {
+            ROQ_HIP_CHECK(hipMalloc(&dst, n * sizeof(*dst)));
+            ROQ_HIP_CHECK(hipMemcpy(dst, src, n * sizeof(*dst), hipMemcpyHostToDevice));
+        };
+        up_ptr(dcfp8, h_fp8, B); up_ptr(dcsc, h_sc, B); up_ptr(dkr, h_kr, B);
+        up_ptr(dixkg, h_kg, B); up_ptr(dixtk, h_tk, B); up_ptr(dixtp, h_tp, B);
+        up_ptr(dixrk, h_rk, B); up_ptr(dixrp, h_rp, B);
+
+        launch_hy4_split_q_mrope_batch(dqf_b, dqn_b, dqr_b, B, V, H_loc, D_nope, D_rope, theta, dpos_b, 0);
+        launch_hy4_kv_norm_mrope_write_batch(dkv_b, dkvnw, dcfp8, dcsc, nullptr, dkr, dcap_b, dpos_b, dpos_b,
+                                             B, V, false, true, R, D_rope, theta, eps, 0);
+        launch_hy4_mrope_interleaved_batch(diq_b, B, V, 16, D_ix, D_rope, theta, dpos_b, 0);
+        launch_hy4_indexer_pool_and_store_batch(dik_b, dwv, dwg, dpb, dkn, dixkg, dixtk, dixtp, dixrk, dixrp,
+                                                dixcap_b, dpos_b, dpos_b, B, V, theta, eps, 0);
+        launch_hy4_indexer_score_and_select_batch(diq_b, diw_b, dixkg, dsc_b, dtk_b, dpos_b,
+                                                  B, V, (44 + V - 1) >> 2, 16, D_ix, topk_s, 32, 0);
+        launch_hy4_mla_absorbed_attn_batch(dqa_b, dqr_b, dsinks, dcfp8, dcsc, nullptr, dkr, dcap_b, dpos_b,
+                                           dtk_b, topk_s, dol_b, nullptr, B, V, false, true, H_loc, R, D_rope,
+                                           512, scale, 44 + V - 1, 0, false);
+        ROQ_HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> got_o(ref_o.size());
+        std::vector<int32_t> got_tk(ref_tk.size());
+        ROQ_HIP_CHECK(hipMemcpy(got_o.data(),  dol_b, got_o.size() * 4,  hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(got_tk.data(), dtk_b, got_tk.size() * 4, hipMemcpyDeviceToHost));
+        float err_bat = 0.0f;
+        for (size_t i = 0; i < got_o.size(); ++i) err_bat = std::max(err_bat, std::fabs(got_o[i] - ref_o[i]));
+        check_ok(got_tk == ref_tk && err_bat < 1e-6f,
+                 "Batched Hy4.1 MLA Prep + Indexer + WMMA Absorbed Attn (B=3, V=4) BIT-EXACT vs B=1!");
+
+        // 11b. Batched DFly2.1 lc_add_argmax_batch (B=3) vs single-sequence lc_add_argmax
+        std::vector<float> h_bl(B * Q_W * V_loc), h_lo(B * rank);
+        std::vector<uint16_t> h_op(V_loc * rank);
+        for (auto& v : h_bl) v = dist(rng) * 4.0f;
+        for (auto& v : h_lo) v = dist(rng);
+        for (auto& v : h_op) v = f32_to_bf16(dist(rng) * 0.3f);
+        float *dbl, *dlo, *dbv, *dov_r, *dov_b; int32_t *dbi, *doi_r, *doi_b; uint16_t *dop;
+        up(dbl, h_bl); up(dlo, h_lo);
+        ROQ_HIP_CHECK(hipMalloc(&dop, h_op.size() * 2)); ROQ_HIP_CHECK(hipMemcpy(dop, h_op.data(), h_op.size() * 2, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&dbv, B * 128 * 4)); ROQ_HIP_CHECK(hipMalloc(&dbi, B * 128 * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dov_r, B * 4)); ROQ_HIP_CHECK(hipMalloc(&doi_r, B * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dov_b, B * 4)); ROQ_HIP_CHECK(hipMalloc(&doi_b, B * 4));
+        constexpr int test_step = 3;
+        for (int b = 0; b < B; ++b) {
+            launch_hy4_dfly_lc_add_argmax(dbl + (b * Q_W + test_step) * V_loc, dop, Codec::BF16,
+                                          dlo + b * rank, 0.85f, V_loc, rank, dbv, dbi, dov_r + b, doi_r + b, 0);
+        }
+        launch_hy4_dfly_lc_add_argmax_batch(dbl, dop, Codec::BF16, dlo, 0.85f, B, Q_W, test_step,
+                                            V_loc, rank, dbv, dbi, dov_b, doi_b, 0);
+        ROQ_HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> ov1(B), ov2(B); std::vector<int32_t> oi1(B), oi2(B);
+        ROQ_HIP_CHECK(hipMemcpy(ov1.data(), dov_r, B * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(ov2.data(), dov_b, B * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(oi1.data(), doi_r, B * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(oi2.data(), doi_b, B * 4, hipMemcpyDeviceToHost));
+        float err_lc = (oi1 == oi2) ? 0.0f : 1e6f;
+        for (int b = 0; b < B; ++b) err_lc = std::max(err_lc, std::fabs(ov1[b] - ov2[b]));
+        check_ok(err_lc < 1e-6f, "Batched DFly2.1 Rank-128 LogitCorrection Argmax (B=3) BIT-EXACT vs B=1!");
+
+        for (int b = 0; b < B; ++b) {
+            for (auto* kv : {&kv_ref[b], &kv_bat[b]}) {
+                (void)hipFree(kv->d_ckv_fp8); (void)hipFree(kv->d_ckv_scale); (void)hipFree(kv->d_krot_bf16);
+            }
+            for (auto* ix : {&ix_ref[b], &ix_bat[b]}) {
+                (void)hipFree(ix->d_k_groups); (void)hipFree(ix->d_tail_keys); (void)hipFree(ix->d_tail_pos3);
+                (void)hipFree(ix->d_recent_keys); (void)hipFree(ix->d_recent_pos3);
+            }
+        }
+        (void)hipFree(dkvnw); (void)hipFree(dsinks); (void)hipFree(dwv); (void)hipFree(dwg); (void)hipFree(dpb); (void)hipFree(dkn);
+        (void)hipFree(dkv_b); (void)hipFree(dqf_b); (void)hipFree(dqn_b); (void)hipFree(dqr_b); (void)hipFree(dqa_b);
+        (void)hipFree(dik_b); (void)hipFree(diq_b); (void)hipFree(diw_b); (void)hipFree(dsc_b); (void)hipFree(dtk_b); (void)hipFree(dol_b);
+        (void)hipFree(dpos_b); (void)hipFree(dcap_b); (void)hipFree(dixcap_b);
+        (void)hipFree(dcfp8); (void)hipFree(dcsc); (void)hipFree(dkr);
+        (void)hipFree(dixkg); (void)hipFree(dixtk); (void)hipFree(dixtp); (void)hipFree(dixrk); (void)hipFree(dixrp);
+        (void)hipFree(dbl); (void)hipFree(dlo); (void)hipFree(dop); (void)hipFree(dbv); (void)hipFree(dbi);
+        (void)hipFree(dov_r); (void)hipFree(doi_r); (void)hipFree(dov_b); (void)hipFree(doi_b);
+    }
+
     printf("\nAll Hy4.1-flash AMD gfx1201 kernel & HIP Graph unit tests PASSED!\n");
     return 0;
 }

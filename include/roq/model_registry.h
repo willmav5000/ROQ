@@ -110,6 +110,25 @@ public:
     virtual void debug_populate_to_pos(int pos) = 0;
 };
 
+// Per-sequence input descriptor for continuous-batched speculative decoding (B = 1..8)
+struct SpecBatchSeqInput {
+    ISequenceState* state       = nullptr;
+    int32_t         last_tok    = 0;     // Anchor token (already emitted, not yet committed to KV)
+    int             max_emit    = 1;     // Remaining token budget for this request
+    float           temperature = 0.0f;  // <= 1e-5 => exact greedy; > 0 => lossless speculative rejection sampling
+    float           top_p       = 0.95f;
+    uint64_t        rng_seed    = 42ULL; // Advancing per-request RNG seed
+    int32_t         eos_id      = -1;    // Optional primary EOS ID for exact KV commit truncation
+};
+
+// Per-sequence result returned from one batched speculative step
+struct SpecBatchSeqResult {
+    std::vector<int32_t> tokens;         // Accepted draft tokens + 1 bonus/corrected token (1..k+1)
+    std::vector<int32_t> fed_tokens;     // Exact tokens committed into KV cache during this step
+    int                  drafted  = 0;   // Draft tokens verified this step
+    int                  accepted = 0;   // Draft tokens accepted this step
+};
+
 // Model-agnostic AMD gfx1201 inference engine interface implemented by each architecture plug-in
 class IModelEngine {
 public:
@@ -156,6 +175,27 @@ public:
                                      std::vector<ISequenceState*>& states,
                                      std::vector<int32_t>& out_next_tokens) = 0;
     virtual void destroy_decode_graphs() = 0;
+
+    // Continuous-batched speculative decoding (B = 1..8, greedy & stochastic!)
+    // Returns 0 when this architecture does not support batched speculative decoding.
+    virtual int max_spec_batch_size() const { return 0; }
+
+    // Prefill suffix_tokens and initialize/sync auxiliary drafter state for speculative batch admission.
+    // Returns last-token [V] logits in out_logits; optionally saves prefill checkpoint at checkpoint_rel_pos.
+    virtual void prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
+                                  ISequenceState& state,
+                                  std::vector<float>& out_logits,
+                                  int /*checkpoint_rel_pos*/ = -1) {
+        forward(suffix_tokens, state, out_logits, false);
+    }
+
+    // Step B concurrent sequences (1 <= B <= max_spec_batch_size()) through ONE shared-weight
+    // speculative draft + batched target verify + O(1) rollback + drafter commit cycle!
+    virtual void decode_batch_spec(const std::vector<SpecBatchSeqInput>& /*inputs*/,
+                                   int /*mtp_steps*/,
+                                   std::vector<SpecBatchSeqResult>& /*out_results*/) {
+        throw std::runtime_error("decode_batch_spec not implemented for " + metadata().arch_name);
+    }
 
     // End-to-end text and multimodal generation
     virtual std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids,

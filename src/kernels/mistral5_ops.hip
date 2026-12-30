@@ -7878,6 +7878,196 @@ void launch_m5_gdp_forward_batch(const float* d_qkvg,
                        d_S_ptrs, d_conv_ptrs, d_y_out, B, local_heads, eps, decay_lb);
 }
 
+// Speculative-batched V-step GDP forward across B sequences (register-resident S across all V steps!)
+__global__ __launch_bounds__(512)
+void m5_gdp_forward_spec_batch_kernel(const float* __restrict__ qkvg,
+                                      const float* __restrict__ conv_q,
+                                      const float* __restrict__ conv_k,
+                                      const float* __restrict__ conv_v,
+                                      const float* __restrict__ A_log,
+                                      const float* __restrict__ dt_bias,
+                                      const float* __restrict__ o_norm,
+                                      float* const* __restrict__ S_ptrs,
+                                      float* const* __restrict__ conv_ptrs,
+                                      float* const* __restrict__ S_snap_ptrs,
+                                      float* const* __restrict__ conv_snap_ptrs,
+                                      float* __restrict__ y_out,
+                                      int B, int V, int H_num, float eps, float decay_lb) {
+    constexpr int DK = 128;
+    constexpr int DV = 64;
+    constexpr int NH = 3;
+    constexpr int HEAD_CH = DK + NH * DK + NH * DV; // 704
+    constexpr float Q_SCALE = 0.08838834764831845f;
+
+    __shared__ float t_qkv[HEAD_CH];
+    __shared__ float t_gb[4];
+    __shared__ float t_u[DV];
+
+    const int h = blockIdx.x;
+    const int b = blockIdx.y;
+    if (h >= H_num || b >= B || V <= 0) return;
+
+    const int t = threadIdx.x;
+    const int sg = t >> 5;
+    const int lane = t & 31;
+
+    const int k_off = H_num * DK;
+    const int v_off = k_off + H_num * NH * DK;
+    const int g_off = v_off + H_num * NH * DV;
+    const int d_off = g_off + H_num * DV;
+    const int b_off = d_off + H_num;
+    const int qkvg_stride = b_off + H_num * NH;
+    const int y_stride = H_num * DV;
+
+    const size_t s_layer_elems = static_cast<size_t>(H_num) * DV * DK;
+    const size_t c_layer_elems = static_cast<size_t>(H_num) * 3 * HEAD_CH;
+    float* s_head = S_ptrs[b] + static_cast<size_t>(h) * DV * DK;
+    float* c_head = conv_ptrs[b] + static_cast<size_t>(h) * 3 * HEAD_CH;
+    float* s_snap_base = (S_snap_ptrs && S_snap_ptrs[b]) ? (S_snap_ptrs[b] + static_cast<size_t>(h) * DV * DK) : nullptr;
+    float* c_snap_base = (conv_snap_ptrs && conv_snap_ptrs[b]) ? (conv_snap_ptrs[b] + static_cast<size_t>(h) * 3 * HEAD_CH) : nullptr;
+
+    // Load S head state ONCE into registers across all V speculative steps!
+    float st[4][4];
+    const int v_row0 = sg << 2;
+    const int k_col0 = lane << 2;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float4 sv = *reinterpret_cast<const float4*>(s_head + (v_row0 + j) * DK + k_col0);
+        st[j][0] = sv.x; st[j][1] = sv.y; st[j][2] = sv.z; st[j][3] = sv.w;
+    }
+
+    const bool has_c1 = (t < (HEAD_CH - 512));
+    const float neg_a = -expf(A_log[h]);
+    const float dt_b  = dt_bias[h];
+
+    for (int step = 0; step < V; ++step) {
+        const int row_idx = b * V + step;
+        const float* row = qkvg + static_cast<size_t>(row_idx) * qkvg_stride;
+        float* c_snap = c_snap_base ? (c_snap_base + static_cast<size_t>(step) * c_layer_elems) : nullptr;
+        float* s_snap = s_snap_base ? (s_snap_base + static_cast<size_t>(step) * s_layer_elems) : nullptr;
+
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            if (c == 0 || has_c1) {
+                int lc = (c == 0) ? t : (t + 512);
+                int ch_qkv = 0;
+                const float* cwp = nullptr;
+                if (lc < DK) {
+                    int qi = h * DK + lc;
+                    ch_qkv = qi;
+                    cwp = conv_q + qi * 4;
+                } else if (lc < DK + NH * DK) {
+                    int ki = h * (NH * DK) + (lc - DK);
+                    ch_qkv = k_off + ki;
+                    cwp = conv_k + ki * 4;
+                } else {
+                    int vi = h * (NH * DV) + (lc - DK - NH * DK);
+                    ch_qkv = v_off + vi;
+                    cwp = conv_v + vi * 4;
+                }
+                float w0 = c_head[0 * HEAD_CH + lc];
+                float w1 = c_head[1 * HEAD_CH + lc];
+                float w2 = c_head[2 * HEAD_CH + lc];
+                float x = round_bf16_f32(row[ch_qkv]);
+                float acc = fmaf(w0, cwp[0], fmaf(w1, cwp[1], fmaf(w2, cwp[2], x * cwp[3])));
+                t_qkv[lc] = round_bf16_f32(dev_silu(acc));
+                c_head[0 * HEAD_CH + lc] = w1;
+                c_head[1 * HEAD_CH + lc] = w2;
+                c_head[2 * HEAD_CH + lc] = x;
+                if (c_snap) {
+                    c_snap[0 * HEAD_CH + lc] = w1;
+                    c_snap[1 * HEAD_CH + lc] = w2;
+                    c_snap[2 * HEAD_CH + lc] = x;
+                }
+            }
+        }
+
+        if (t == 0) {
+            float d_in = round_bf16_f32(row[d_off + h]);
+            float log_g = fmaxf(neg_a * dev_softplus(d_in + dt_b), decay_lb);
+            t_gb[0] = expf(log_g);
+            int bb = b_off + h * NH;
+            t_gb[1] = dev_sigmoid(round_bf16_f32(row[bb + 0]));
+            t_gb[2] = dev_sigmoid(round_bf16_f32(row[bb + 1]));
+            t_gb[3] = dev_sigmoid(round_bf16_f32(row[bb + 2]));
+        }
+        __syncthreads();
+
+        const float ge = t_gb[0];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            st[j][0] *= ge; st[j][1] *= ge; st[j][2] *= ge; st[j][3] *= ge;
+        }
+
+        #pragma unroll
+        for (int m = 0; m < NH; ++m) {
+            float bm = t_gb[1 + m];
+            int k_base = DK + m * DK + k_col0;
+            float km0 = t_qkv[k_base + 0], km1 = t_qkv[k_base + 1], km2 = t_qkv[k_base + 2], km3 = t_qkv[k_base + 3];
+            float k_inv = rsqrtf(dev_wave32_sum(fmaf(km0, km0, fmaf(km1, km1, fmaf(km2, km2, km3 * km3)))) + 1e-6f);
+            km0 *= k_inv; km1 *= k_inv; km2 *= k_inv; km3 *= k_inv;
+            int v_base = DK + NH * DK + m * DV + v_row0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float kv_mem = dev_wave32_sum(fmaf(st[j][0], km0, fmaf(st[j][1], km1, fmaf(st[j][2], km2, st[j][3] * km3))));
+                float delta = (t_qkv[v_base + j] - kv_mem) * bm;
+                st[j][0] = fmaf(delta, km0, st[j][0]);
+                st[j][1] = fmaf(delta, km1, st[j][1]);
+                st[j][2] = fmaf(delta, km2, st[j][2]);
+                st[j][3] = fmaf(delta, km3, st[j][3]);
+            }
+        }
+
+        float qn0 = t_qkv[k_col0 + 0], qn1 = t_qkv[k_col0 + 1], qn2 = t_qkv[k_col0 + 2], qn3 = t_qkv[k_col0 + 3];
+        float q_inv = rsqrtf(dev_wave32_sum(fmaf(qn0, qn0, fmaf(qn1, qn1, fmaf(qn2, qn2, qn3 * qn3)))) + 1e-6f) * Q_SCALE;
+        qn0 *= q_inv; qn1 *= q_inv; qn2 *= q_inv; qn3 *= q_inv;
+
+        const int g_base = g_off + h * DV + v_row0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float dq = fmaf(st[j][0], qn0, fmaf(st[j][1], qn1, fmaf(st[j][2], qn2, st[j][3] * qn3)));
+            float oj = round_bf16_f32(dev_wave32_sum(dq));
+            if (lane == 0) t_u[v_row0 + j] = oj * dev_silu(round_bf16_f32(row[g_base + j]));
+            if (s_snap) {
+                *reinterpret_cast<float4*>(s_snap + (v_row0 + j) * DK + k_col0) =
+                    make_float4(st[j][0], st[j][1], st[j][2], st[j][3]);
+            }
+        }
+        __syncthreads();
+
+        if (sg == 0) {
+            float u0 = t_u[lane], u1 = t_u[lane + 32];
+            float rstd = rsqrtf(dev_wave32_sum(fmaf(u0, u0, u1 * u1)) * (1.0f / static_cast<float>(DV)) + eps);
+            int h_off = h * DV;
+            float* yr = y_out + static_cast<size_t>(row_idx) * y_stride + h_off;
+            yr[lane]      = round_bf16_f32(u0 * rstd * o_norm[h_off + lane]);
+            yr[lane + 32] = round_bf16_f32(u1 * rstd * o_norm[h_off + lane + 32]);
+        }
+        __syncthreads();
+    }
+
+    // Store final S state ONCE after all V steps!
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        *reinterpret_cast<float4*>(s_head + (v_row0 + j) * DK + k_col0) =
+            make_float4(st[j][0], st[j][1], st[j][2], st[j][3]);
+    }
+}
+
+void launch_m5_gdp_forward_spec_batch(const float* d_qkvg,
+                                      const float* d_conv_q, const float* d_conv_k, const float* d_conv_v,
+                                      const float* d_A_log, const float* d_dt_bias, const float* d_o_norm,
+                                      float* const* d_S_ptrs, float* const* d_conv_ptrs,
+                                      float* const* d_S_snap_ptrs, float* const* d_conv_snap_ptrs,
+                                      float* d_y_out, int B, int V, int local_heads, float eps, float decay_lb,
+                                      hipStream_t stream) {
+    if (B <= 0 || V <= 0) return;
+    hipLaunchKernelGGL(m5_gdp_forward_spec_batch_kernel, dim3(local_heads, B), dim3(512), 0, stream,
+                       d_qkvg, d_conv_q, d_conv_k, d_conv_v, d_A_log, d_dt_bias, d_o_norm,
+                       d_S_ptrs, d_conv_ptrs, d_S_snap_ptrs, d_conv_snap_ptrs,
+                       d_y_out, B, V, local_heads, eps, decay_lb);
+}
+
 // ============================================================================
 // DSA KV Cache Allocation & Dynamic Growth (16K -> 1M context)
 // ============================================================================
@@ -7890,23 +8080,30 @@ void M5DsaKVCacheLayer::allocate(int initial_cap, int hard_max, KVCodec kvc, boo
     cur_tokens = 0;
     has_indexer = with_ix;
 
+    constexpr size_t kVramHeadroom = 512ULL << 20;
     size_t kv_row_bytes = (codec == KVCodec::BF16) ? (512 * sizeof(uint16_t)) : 512;
-    if (hipMalloc(&d_kv_data, static_cast<size_t>(max_tokens) * kv_row_bytes) != hipSuccess) {
+    size_t kv_bytes = static_cast<size_t>(max_tokens) * kv_row_bytes;
+    size_t free_b = 0, tot_b = 0;
+    (void)hipMemGetInfo(&free_b, &tot_b);
+    if (free_b <= kv_bytes + kVramHeadroom || hipMalloc(&d_kv_data, kv_bytes) != hipSuccess) {
         (void)hipGetLastError();
-        ROQ_HIP_CHECK(hipHostMalloc(&d_kv_data, static_cast<size_t>(max_tokens) * kv_row_bytes, hipHostMallocMapped));
+        ROQ_HIP_CHECK(hipHostMalloc(&d_kv_data, kv_bytes, hipHostMallocMapped));
         kv_on_gtt = true;
     }
     if (codec != KVCodec::BF16) {
+        size_t sc_bytes = static_cast<size_t>(max_tokens) * 2 * sizeof(__half);
         if (kv_on_gtt) {
-            ROQ_HIP_CHECK(hipHostMalloc(&d_kv_scales, static_cast<size_t>(max_tokens) * 2 * sizeof(__half), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&d_kv_scales, sc_bytes, hipHostMallocMapped));
         } else {
-            ROQ_HIP_CHECK(hipMalloc(&d_kv_scales, static_cast<size_t>(max_tokens) * 2 * sizeof(__half)));
+            ROQ_HIP_CHECK(hipMalloc(&d_kv_scales, sc_bytes));
         }
     }
     if (has_indexer) {
-        if (hipMalloc(&d_ix_k_bf16, static_cast<size_t>(max_tokens) * ix_dim * sizeof(uint16_t)) != hipSuccess) {
+        size_t ix_bytes = static_cast<size_t>(max_tokens) * ix_dim * sizeof(uint16_t);
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        if (free_b <= ix_bytes + kVramHeadroom || hipMalloc(&d_ix_k_bf16, ix_bytes) != hipSuccess) {
             (void)hipGetLastError();
-            ROQ_HIP_CHECK(hipHostMalloc(&d_ix_k_bf16, static_cast<size_t>(max_tokens) * ix_dim * sizeof(uint16_t), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&d_ix_k_bf16, ix_bytes, hipHostMallocMapped));
             ix_on_gtt = true;
         }
     }

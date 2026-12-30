@@ -175,4 +175,69 @@ void launch_mg_dflash2_selector_walk(const int32_t* d_cand_ids,
                                      float* d_realized_scores,
                                      hipStream_t stream);
 
+// ============================================================================
+// 13. Batched Speculative DFlash-2 Kernels (B = 1..8 concurrent sequences, SCR=0B)
+// ============================================================================
+
+// Gather arbitrary FP32 rows: dst[r, 0..cols) = src[d_src_rows[r], 0..cols)
+void launch_mg_gather_rows_f32(const float* d_src, float* d_dst,
+                               const int32_t* d_src_rows, int n_rows, int cols,
+                               hipStream_t stream);
+
+// Speculative-batch (B seqs x V tokens) QK-Norm + RoPE + KV Cache Write
+void launch_mg_qkv_prep_kv_write_spec_batch(float* d_qkvg,
+                                            uint8_t* const* d_k_ptrs, uint8_t* const* d_v_ptrs,
+                                            __half* const* d_ks_ptrs, __half* const* d_vs_ptrs,
+                                            const int32_t* d_pos_arr, const int32_t* d_cap_arr,
+                                            KVCodec kvc, bool is_local,
+                                            int B, int V, int local_q, int local_kv,
+                                            float rms_eps, float qk_scale, float rope_theta,
+                                            hipStream_t stream);
+
+// Speculative-batch (B seqs x V<=16 tokens) BF16->FP32 WMMA FlashAttention-2 + Sigmoid(Gate)
+void launch_mg_gqa_attn_gate_spec_batch(const float* d_qkvg,
+                                        uint8_t* const* d_k_ptrs, uint8_t* const* d_v_ptrs,
+                                        __half* const* d_ks_ptrs, __half* const* d_vs_ptrs,
+                                        const int32_t* d_pos_arr, const int32_t* d_cap_arr,
+                                        KVCodec kvc, bool is_local, int sliding_window,
+                                        float* d_out, int B, int V, int local_q, int local_kv,
+                                        hipStream_t stream);
+
+// Batched DFlash-2 Context KV Store (scatters compacted accepted rows into per-seq BF16 rings)
+void launch_mg_dflash_ctx_kv_store_batch(const float* d_ctx_kv, const float* d_k_norms_packed,
+                                         uint16_t* const* d_k_ring_ptrs, uint16_t* const* d_v_ring_ptrs,
+                                         const int32_t* d_seq_arr, const int32_t* d_pos_arr,
+                                         int num_layers, int ring_cap, int tot_rows,
+                                         int local_kv, float rms_eps, float rope_theta,
+                                         hipStream_t stream);
+
+// Batched DFlash-2 Query QKV Weighted Norm + NeoX RoPE (B seqs x V tokens)
+void launch_mg_dflash_qkv_norm_rope_batch(float* d_qkv,
+                                          const float* d_q_norm, const float* d_k_norm,
+                                          int B, int V, const int32_t* d_ctx_len_arr,
+                                          int local_q, int local_kv, float rms_eps, float rope_theta,
+                                          hipStream_t stream);
+
+// Batched DFlash-2 BF16->FP32 WMMA Non-Causal Sliding-2048 GQA Attention (B seqs x T_q<=16)
+void launch_mg_dflash_attn_wmma_batch(const float* d_qkv,
+                                      uint16_t* const* d_k_ring_ptrs, uint16_t* const* d_v_ring_ptrs,
+                                      size_t layer_elem_off, float* d_out,
+                                      int ring_cap, int sliding_window,
+                                      int B, int T_q, const int32_t* d_ctx_len_arr,
+                                      int local_q, int local_kv, hipStream_t stream);
+
+// Batched DFlash-2 Parallel 15-Step Candidate Selector Walk (dim3(B), per-seq anchor/temp/seed)
+void launch_mg_dflash2_selector_walk_batch(const int32_t* d_cand_ids,
+                                           const float* d_unary_logits,
+                                           const float* d_hidden_proj,
+                                           const uint16_t* d_pred_cb,
+                                           const uint16_t* d_succ_cb,
+                                           const int32_t* d_anchor_arr,
+                                           const float* d_temp_arr,
+                                           const uint64_t* d_seed_arr,
+                                           int B, int num_steps, int top_k, int rank, int vocab_size,
+                                           int32_t* d_draft_tokens,
+                                           float* d_realized_scores,
+                                           hipStream_t stream);
+
 } // namespace roq

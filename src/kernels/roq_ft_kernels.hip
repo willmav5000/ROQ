@@ -1515,11 +1515,11 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
         __syncthreads();
     }
 
-    float rs_u[2];
+    float rs_raw[2];
     #pragma unroll
     for (int in = 0; in < 2; ++in) {
         const int gn = block_n + warp_n * 32 + in * 16 + lane_row;
-        rs_u[in] = (gn < N) ? (row_scales[gn] * spec.unit) : 0.0f;
+        rs_raw[in] = (gn < N) ? row_scales[gn] : 0.0f;
     }
 
     if (out_fwht_seed == 0u || block_n + 128 > N) {
@@ -1534,8 +1534,9 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
                     for (int i = 0; i < 8; ++i) {
                         const int gm = gm_base + lane_half * 8 + i;
                         if (gm < M) {
-                            float val = (static_cast<float>(acc[im][in][i]) - spec.centre * x_sum[gm]) *
-                                        (rs_u[in] * x_scale[gm]);
+                            const float uxs = spec.unit * x_scale[gm];
+                            float val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[im][in][i])) *
+                                        (rs_raw[in] * uxs);
                             val = ft_apply_epilogue(val, silu_scale);
                             float* dst = y + static_cast<size_t>(gm) * y_stride + gn;
                             if (accumulate) *dst += val;
@@ -1565,8 +1566,9 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
                     const int gm = chunk_m0 + lm;
                     float val = 0.0f;
                     if (gm < M) {
-                        val = (static_cast<float>(acc[target_im][in][i]) - spec.centre * x_sum[gm]) *
-                              (rs_u[in] * x_scale[gm]);
+                        const float uxs = spec.unit * x_scale[gm];
+                        val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[target_im][in][i])) *
+                              (rs_raw[in] * uxs);
                     }
                     smem.sOut[lm][ln] = val;
                 }
@@ -1681,7 +1683,7 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
     }
 
     const int gn = block_n + wid * 16 + lane_row;
-    const float rs_u = (gn < N) ? (row_scales[gn] * spec.unit) : 0.0f;
+    const float rs_raw = (gn < N) ? row_scales[gn] : 0.0f;
 
     if (out_fwht_seed == 0u || block_n + 128 > N) {
         if (gn < N) {
@@ -1689,7 +1691,8 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
             for (int i = 0; i < 8; ++i) {
                 const int gm = lane_half * 8 + i;
                 if (gm < M) {
-                    float val = (static_cast<float>(acc[i]) - spec.centre * x_sum[gm]) * (rs_u * x_scale[gm]);
+                    const float uxs = spec.unit * x_scale[gm];
+                    float val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[i])) * (rs_raw * uxs);
                     val = ft_apply_epilogue(val, silu_scale);
                     float* dst = y + static_cast<size_t>(gm) * y_stride + gn;
                     if (accumulate) *dst += val;
@@ -1706,7 +1709,8 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
         const int gm = lane_half * 8 + i;
         float val = 0.0f;
         if (gm < M) {
-            val = (static_cast<float>(acc[i]) - spec.centre * x_sum[gm]) * (rs_u * x_scale[gm]);
+            const float uxs = spec.unit * x_scale[gm];
+            val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[i])) * (rs_raw * uxs);
         }
         sOut[gm][ln] = val;
     }
@@ -1835,8 +1839,8 @@ void roq_ft_gemm_wmma_m16_splitk_s2_kernel(const int32_t* __restrict__ split_i32
     const int lane = threadIdx.x; // 0..31
     const int lb   = lane << 2;
     const int gn   = block_n + lb;
-    const float xs = x_scale[m];
-    const float xm = centre * x_sum[m];
+    const float uxs = unit * x_scale[m];
+    const float xsm = x_sum[m];
     const size_t row_step = static_cast<size_t>(M) * N;
 
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1848,17 +1852,17 @@ void roq_ft_gemm_wmma_m16_splitk_s2_kernel(const int32_t* __restrict__ split_i32
             s0 += p.x; s1 += p.y; s2 += p.z; s3 += p.w;
         }
         const float4 rs = *reinterpret_cast<const float4*>(row_scales + gn);
-        v[0] = (static_cast<float>(s0) - xm) * (rs.x * unit * xs);
-        v[1] = (static_cast<float>(s1) - xm) * (rs.y * unit * xs);
-        v[2] = (static_cast<float>(s2) - xm) * (rs.z * unit * xs);
-        v[3] = (static_cast<float>(s3) - xm) * (rs.w * unit * xs);
+        v[0] = fmaf(-centre, xsm, static_cast<float>(s0)) * (rs.x * uxs);
+        v[1] = fmaf(-centre, xsm, static_cast<float>(s1)) * (rs.y * uxs);
+        v[2] = fmaf(-centre, xsm, static_cast<float>(s2)) * (rs.z * uxs);
+        v[3] = fmaf(-centre, xsm, static_cast<float>(s3)) * (rs.w * uxs);
     } else {
         for (int i = 0; i < 4; ++i) {
             if (gn + i < N) {
                 int32_t s = 0;
                 const size_t base = static_cast<size_t>(m) * N + gn + i;
                 for (int ks = 0; ks < kblocks; ++ks) s += split_i32[static_cast<size_t>(ks) * row_step + base];
-                v[i] = (static_cast<float>(s) - xm) * (row_scales[gn + i] * unit * xs);
+                v[i] = fmaf(-centre, xsm, static_cast<float>(s)) * (row_scales[gn + i] * uxs);
             }
         }
     }

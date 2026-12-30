@@ -1525,6 +1525,121 @@ int main() {
         (void)hipFree(d_tids); (void)hipFree(d_tw); (void)hipFree(d_y); (void)hipFree(d_act);
     }
 
+    // 8. Test Batched Speculative GDP (`launch_m5_gdp_forward_spec_batch`, B=3, V=4) + per-step snapshots vs B=1!
+    {
+        const int B = 3, V = 4, Hn = 4, DK = 128, DV = 64, NH = 3;
+        const int HEAD_CH = DK + NH * DK + NH * DV; // 704
+        const int stride = Hn * (HEAD_CH + DV + 1 + NH);
+        const size_t s_elems = static_cast<size_t>(Hn) * DV * DK;
+        const size_t c_elems = static_cast<size_t>(Hn) * 3 * HEAD_CH;
+
+        std::vector<float> qkvg(static_cast<size_t>(B * V) * stride);
+        std::vector<float> cq(Hn * DK * 4), ck(Hn * NH * DK * 4), cv(Hn * NH * DV * 4);
+        std::vector<float> alog(Hn, -1.2f), dtb(Hn, 0.15f), onorm(Hn * DV, 1.0f);
+        for (auto& v : qkvg) v = host_round_bf16(0.25f * dist(rng));
+        for (auto& v : cq) v = 0.2f * dist(rng);
+        for (auto& v : ck) v = 0.2f * dist(rng);
+        for (auto& v : cv) v = 0.2f * dist(rng);
+        for (auto& v : onorm) v = 1.0f + 0.1f * dist(rng);
+
+        std::vector<std::vector<float>> init_S(B), init_C(B);
+        for (int b = 0; b < B; ++b) {
+            init_S[b].resize(s_elems); init_C[b].resize(c_elems);
+            for (auto& v : init_S[b]) v = 0.05f * dist(rng);
+            for (auto& v : init_C[b]) v = 0.1f * dist(rng);
+        }
+
+        float *d_qkvg, *d_cq, *d_ck, *d_cv, *d_al, *d_dt, *d_on, *d_y_bat;
+        ROQ_HIP_CHECK(hipMalloc(&d_qkvg, qkvg.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_cq, cq.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_ck, ck.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_cv, cv.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_al, alog.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_dt, dtb.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_on, onorm.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_y_bat, static_cast<size_t>(B * V) * Hn * DV * 4));
+        ROQ_HIP_CHECK(hipMemcpy(d_qkvg, qkvg.data(), qkvg.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_cq, cq.data(), cq.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_ck, ck.data(), ck.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_cv, cv.data(), cv.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_al, alog.data(), alog.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_dt, dtb.data(), dtb.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_on, onorm.data(), onorm.size() * 4, hipMemcpyHostToDevice));
+
+        // Reference: step-by-step single-sequence GDP recording snapshots at each step 0..V-1
+        std::vector<float> ref_y(static_cast<size_t>(B * V) * Hn * DV);
+        std::vector<std::vector<float>> ref_S_snap(B), ref_C_snap(B);
+        for (int b = 0; b < B; ++b) {
+            ref_S_snap[b].resize(static_cast<size_t>(V) * s_elems);
+            ref_C_snap[b].resize(static_cast<size_t>(V) * c_elems);
+            float *dSr, *dCr, *dyr;
+            ROQ_HIP_CHECK(hipMalloc(&dSr, s_elems * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dCr, c_elems * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dyr, Hn * DV * 4));
+            ROQ_HIP_CHECK(hipMemcpy(dSr, init_S[b].data(), s_elems * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(dCr, init_C[b].data(), c_elems * 4, hipMemcpyHostToDevice));
+            for (int t = 0; t < V; ++t) {
+                launch_m5_gdp_forward(d_qkvg + static_cast<size_t>(b * V + t) * stride,
+                                      d_cq, d_ck, d_cv, d_al, d_dt, d_on, dSr, dCr, dyr,
+                                      1, Hn, 1e-5f, -1e9f, true, stream);
+                ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+                ROQ_HIP_CHECK(hipMemcpy(ref_y.data() + static_cast<size_t>(b * V + t) * Hn * DV,
+                                        dyr, Hn * DV * 4, hipMemcpyDeviceToHost));
+                ROQ_HIP_CHECK(hipMemcpy(ref_S_snap[b].data() + static_cast<size_t>(t) * s_elems,
+                                        dSr, s_elems * 4, hipMemcpyDeviceToHost));
+                ROQ_HIP_CHECK(hipMemcpy(ref_C_snap[b].data() + static_cast<size_t>(t) * c_elems,
+                                        dCr, c_elems * 4, hipMemcpyDeviceToHost));
+            }
+            (void)hipFree(dSr); (void)hipFree(dCr); (void)hipFree(dyr);
+        }
+
+        // Batched speculative GDP kernel (ONE launch across all B=3, V=4 + snapshots!)
+        float *dS_b[3], *dC_b[3], *dSs_b[3], *dCs_b[3];
+        for (int b = 0; b < B; ++b) {
+            ROQ_HIP_CHECK(hipMalloc(&dS_b[b], s_elems * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dC_b[b], c_elems * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dSs_b[b], static_cast<size_t>(V) * s_elems * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dCs_b[b], static_cast<size_t>(V) * c_elems * 4));
+            ROQ_HIP_CHECK(hipMemcpy(dS_b[b], init_S[b].data(), s_elems * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(dC_b[b], init_C[b].data(), c_elems * 4, hipMemcpyHostToDevice));
+        }
+        float **ddS, **ddC, **ddSs, **ddCs;
+        ROQ_HIP_CHECK(hipMalloc(&ddS,  B * sizeof(float*)));
+        ROQ_HIP_CHECK(hipMalloc(&ddC,  B * sizeof(float*)));
+        ROQ_HIP_CHECK(hipMalloc(&ddSs, B * sizeof(float*)));
+        ROQ_HIP_CHECK(hipMalloc(&ddCs, B * sizeof(float*)));
+        ROQ_HIP_CHECK(hipMemcpy(ddS,  dS_b,  B * sizeof(float*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(ddC,  dC_b,  B * sizeof(float*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(ddSs, dSs_b, B * sizeof(float*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(ddCs, dCs_b, B * sizeof(float*), hipMemcpyHostToDevice));
+
+        launch_m5_gdp_forward_spec_batch(d_qkvg, d_cq, d_ck, d_cv, d_al, d_dt, d_on,
+                                         ddS, ddC, ddSs, ddCs, d_y_bat, B, V, Hn, 1e-5f, -1e9f, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+
+        std::vector<float> got_y(ref_y.size());
+        ROQ_HIP_CHECK(hipMemcpy(got_y.data(), d_y_bat, got_y.size() * 4, hipMemcpyDeviceToHost));
+        float err_y = 0.0f, err_s = 0.0f, err_c = 0.0f;
+        for (size_t i = 0; i < got_y.size(); ++i) err_y = std::max(err_y, std::fabs(got_y[i] - ref_y[i]));
+        for (int b = 0; b < B; ++b) {
+            std::vector<float> gs(static_cast<size_t>(V) * s_elems), gc(static_cast<size_t>(V) * c_elems);
+            ROQ_HIP_CHECK(hipMemcpy(gs.data(), dSs_b[b], gs.size() * 4, hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(gc.data(), dCs_b[b], gc.size() * 4, hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < gs.size(); ++i) err_s = std::max(err_s, std::fabs(gs[i] - ref_S_snap[b][i]));
+            for (size_t i = 0; i < gc.size(); ++i) err_c = std::max(err_c, std::fabs(gc[i] - ref_C_snap[b][i]));
+        }
+        check(err_y < 1e-5f && err_s < 1e-5f && err_c < 1e-5f,
+              "Batched Speculative GDP (B=3, V=4) + per-step S/conv snapshots exact vs B=1",
+              std::max({err_y, err_s, err_c}));
+
+        for (int b = 0; b < B; ++b) {
+            (void)hipFree(dS_b[b]); (void)hipFree(dC_b[b]); (void)hipFree(dSs_b[b]); (void)hipFree(dCs_b[b]);
+        }
+        (void)hipFree(ddS); (void)hipFree(ddC); (void)hipFree(ddSs); (void)hipFree(ddCs);
+        (void)hipFree(d_qkvg); (void)hipFree(d_cq); (void)hipFree(d_ck); (void)hipFree(d_cv);
+        (void)hipFree(d_al); (void)hipFree(d_dt); (void)hipFree(d_on); (void)hipFree(d_y_bat);
+    }
+
     ROQ_HIP_CHECK(hipStreamDestroy(stream));
     printf("\nAll Mistral-5 gfx1201 HIP kernel tests PASSED!\n");
     return 0;

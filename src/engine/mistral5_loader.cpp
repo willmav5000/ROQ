@@ -849,27 +849,33 @@ void M5ScratchGPU::allocate(const Mistral5Config& cfg, int tp_size, int max_tok,
 
     logits_rows_max = std::min(max_tok, 64);
     ROQ_HIP_CHECK(hipMalloc(&d_logits, static_cast<size_t>(logits_rows_max) * V_local * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_lm_blk_vals, 16 * 2048 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_lm_blk_idx, 16 * 2048 * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_lm_blk_vals, static_cast<size_t>(kMaxBatch) * 2048 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_lm_blk_idx, static_cast<size_t>(kMaxBatch) * 2048 * sizeof(int32_t)));
     ROQ_HIP_CHECK(hipMalloc(&d_argmax_val, kMaxBatch * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_argmax_idx, kMaxBatch * sizeof(int32_t)));
-    ROQ_HIP_CHECK(hipMalloc(&d_inv_temp, sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_tk_blk_max, 8 * 64 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_tk_blk_sum, 8 * 64 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_vals, 8 * 64 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_idx, 8 * 64 * sizeof(int32_t)));
-    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_max, 8 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_sum, 8 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_inv_temp, kMaxBatch * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_tk_blk_max, static_cast<size_t>(kMaxBatch) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_tk_blk_sum, static_cast<size_t>(kMaxBatch) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_vals, static_cast<size_t>(kMaxBatch) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_idx, static_cast<size_t>(kMaxBatch) * 64 * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_max, kMaxBatch * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_tk_out_sum, kMaxBatch * sizeof(float)));
     prealloc_m5_moe_scratch(dev);
 
     int n_gdp = std::max(1, cfg.num_gdp_layers);
     int n_dsa = std::max(1, cfg.num_dsa_layers);
     ROQ_HIP_CHECK(hipMalloc(&d_batch_gdp_S, static_cast<size_t>(n_gdp) * kMaxBatch * sizeof(float*)));
     ROQ_HIP_CHECK(hipMalloc(&d_batch_gdp_conv, static_cast<size_t>(n_gdp) * kMaxBatch * sizeof(float*)));
+    ROQ_HIP_CHECK(hipMalloc(&d_batch_gdp_S_snap, static_cast<size_t>(n_gdp) * kMaxBatch * sizeof(float*)));
+    ROQ_HIP_CHECK(hipMalloc(&d_batch_gdp_conv_snap, static_cast<size_t>(n_gdp) * kMaxBatch * sizeof(float*)));
     ROQ_HIP_CHECK(hipMalloc(&d_batch_kv_data, static_cast<size_t>(n_dsa) * kMaxBatch * sizeof(uint8_t*)));
     ROQ_HIP_CHECK(hipMalloc(&d_batch_kv_scales, static_cast<size_t>(n_dsa) * kMaxBatch * sizeof(__half*)));
     ROQ_HIP_CHECK(hipMalloc(&d_batch_ix_k, static_cast<size_t>(n_dsa) * kMaxBatch * sizeof(uint16_t*)));
     ROQ_HIP_CHECK(hipMalloc(&d_batch_pos, kMaxBatch * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_mtp_h_in, static_cast<size_t>(kMaxBatch) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_mtp_kv_data, kMaxBatch * sizeof(uint8_t*)));
+    ROQ_HIP_CHECK(hipMalloc(&d_mtp_kv_scales, kMaxBatch * sizeof(__half*)));
+    ROQ_HIP_CHECK(hipMalloc(&d_mtp_ix_k, kMaxBatch * sizeof(uint16_t*)));
 }
 
 void M5ScratchGPU::ensure_ix_scores(int rows, int needed_len, int dev) {
@@ -950,10 +956,16 @@ void M5ScratchGPU::free_all(int dev) {
     free_typed_on(dev, d_tk_out_sum);
     free_typed_on(dev, d_batch_gdp_S);
     free_typed_on(dev, d_batch_gdp_conv);
+    free_typed_on(dev, d_batch_gdp_S_snap);
+    free_typed_on(dev, d_batch_gdp_conv_snap);
     free_typed_on(dev, d_batch_kv_data);
     free_typed_on(dev, d_batch_kv_scales);
     free_typed_on(dev, d_batch_ix_k);
     free_typed_on(dev, d_batch_pos);
+    free_typed_on(dev, d_mtp_h_in);
+    free_typed_on(dev, d_mtp_kv_data);
+    free_typed_on(dev, d_mtp_kv_scales);
+    free_typed_on(dev, d_mtp_ix_k);
     max_tokens = 0;
     ix_scores_rows = 0;
     ix_scores_stride = 0;
@@ -1063,19 +1075,26 @@ void Mistral5SequenceState::allocate(const Mistral5Config& cfg, int tp, int max_
         pr.d_gdp_conv.resize(num_gdp, nullptr);
         pr.gdp_S_gtt.assign(num_gdp, false);
         pr.gdp_conv_gtt.assign(num_gdp, false);
+        constexpr size_t kVramHeadroom = 512ULL << 20;
         size_t s_bytes = static_cast<size_t>(gdp_local_heads) * 64 * 128 * sizeof(float);
         size_t c_bytes = static_cast<size_t>(gdp_local_heads) * 3 * 704 * sizeof(float);
+        auto alloc_with_headroom = [&](float*& ptr, size_t bytes, bool& is_gtt) {
+            size_t free_b = 0, tot_b = 0;
+            (void)hipMemGetInfo(&free_b, &tot_b);
+            if (free_b > bytes + kVramHeadroom && hipMalloc(&ptr, bytes) == hipSuccess) {
+                is_gtt = false;
+                return;
+            }
+            (void)hipGetLastError();
+            ROQ_HIP_CHECK(hipHostMalloc(&ptr, bytes, hipHostMallocMapped));
+            is_gtt = true;
+        };
         for (int g = 0; g < num_gdp; ++g) {
-            if (hipMalloc(&pr.d_gdp_S[g], s_bytes) != hipSuccess) {
-                (void)hipGetLastError();
-                ROQ_HIP_CHECK(hipHostMalloc(&pr.d_gdp_S[g], s_bytes, hipHostMallocMapped));
-                pr.gdp_S_gtt[g] = true;
-            }
-            if (hipMalloc(&pr.d_gdp_conv[g], c_bytes) != hipSuccess) {
-                (void)hipGetLastError();
-                ROQ_HIP_CHECK(hipHostMalloc(&pr.d_gdp_conv[g], c_bytes, hipHostMallocMapped));
-                pr.gdp_conv_gtt[g] = true;
-            }
+            bool sg = false, cg = false;
+            alloc_with_headroom(pr.d_gdp_S[g], s_bytes, sg);
+            alloc_with_headroom(pr.d_gdp_conv[g], c_bytes, cg);
+            pr.gdp_S_gtt[g] = sg;
+            pr.gdp_conv_gtt[g] = cg;
             ROQ_HIP_CHECK(hipMemset(pr.d_gdp_S[g], 0, s_bytes));
             ROQ_HIP_CHECK(hipMemset(pr.d_gdp_conv[g], 0, c_bytes));
         }
@@ -1091,15 +1110,34 @@ void Mistral5SequenceState::allocate(const Mistral5Config& cfg, int tp, int max_
 }
 
 void Mistral5SequenceState::ensure_mtp_backup() {
+    constexpr size_t kVramHeadroom = 512ULL << 20;
+    const size_t s_snap_bytes = static_cast<size_t>(5) * gdp_local_heads * 64 * 128 * sizeof(float);
+    const size_t c_snap_bytes = static_cast<size_t>(5) * gdp_local_heads * 3 * 704 * sizeof(float);
     for (int r = 0; r < tp_size; ++r) {
         auto& pr = ranks[r];
         if (!pr.d_gdp_S_snap.empty()) continue;
         ROQ_HIP_CHECK(hipSetDevice(r));
         pr.d_gdp_S_snap.resize(num_gdp, nullptr);
         pr.d_gdp_conv_snap.resize(num_gdp, nullptr);
+        pr.gdp_S_snap_gtt.assign(num_gdp, false);
+        pr.gdp_conv_snap_gtt.assign(num_gdp, false);
+        auto alloc_with_headroom = [&](float*& ptr, size_t bytes, bool& is_gtt) {
+            size_t free_b = 0, tot_b = 0;
+            (void)hipMemGetInfo(&free_b, &tot_b);
+            if (free_b > bytes + kVramHeadroom && hipMalloc(&ptr, bytes) == hipSuccess) {
+                is_gtt = false;
+                return;
+            }
+            (void)hipGetLastError();
+            ROQ_HIP_CHECK(hipHostMalloc(&ptr, bytes, hipHostMallocMapped));
+            is_gtt = true;
+        };
         for (int g = 0; g < num_gdp; ++g) {
-            ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_snap[g], static_cast<size_t>(5) * gdp_local_heads * 64 * 128 * sizeof(float)));
-            ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_conv_snap[g], static_cast<size_t>(5) * gdp_local_heads * 3 * 704 * sizeof(float)));
+            bool sg = false, cg = false;
+            alloc_with_headroom(pr.d_gdp_S_snap[g], s_snap_bytes, sg);
+            alloc_with_headroom(pr.d_gdp_conv_snap[g], c_snap_bytes, cg);
+            pr.gdp_S_snap_gtt[g] = sg;
+            pr.gdp_conv_snap_gtt[g] = cg;
         }
         ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_ptr_arr, num_gdp * sizeof(float*)));
         ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_snap_ptr_arr, num_gdp * sizeof(float*)));
@@ -1249,8 +1287,26 @@ void Mistral5SequenceState::free_all() {
         }
         pr.gdp_S_gtt.clear();
         pr.gdp_conv_gtt.clear();
-        for (auto*& p : pr.d_gdp_S_snap) free_typed_on(r, p);
-        for (auto*& p : pr.d_gdp_conv_snap) free_typed_on(r, p);
+        for (size_t g = 0; g < pr.d_gdp_S_snap.size(); ++g) {
+            if (!pr.d_gdp_S_snap[g]) continue;
+            if (g < pr.gdp_S_snap_gtt.size() && pr.gdp_S_snap_gtt[g]) {
+                (void)hipHostFree(pr.d_gdp_S_snap[g]);
+                pr.d_gdp_S_snap[g] = nullptr;
+            } else {
+                free_typed_on(r, pr.d_gdp_S_snap[g]);
+            }
+        }
+        for (size_t g = 0; g < pr.d_gdp_conv_snap.size(); ++g) {
+            if (!pr.d_gdp_conv_snap[g]) continue;
+            if (g < pr.gdp_conv_snap_gtt.size() && pr.gdp_conv_snap_gtt[g]) {
+                (void)hipHostFree(pr.d_gdp_conv_snap[g]);
+                pr.d_gdp_conv_snap[g] = nullptr;
+            } else {
+                free_typed_on(r, pr.d_gdp_conv_snap[g]);
+            }
+        }
+        pr.gdp_S_snap_gtt.clear();
+        pr.gdp_conv_snap_gtt.clear();
         free_typed_on(r, pr.d_gdp_S_ptr_arr);
         free_typed_on(r, pr.d_gdp_S_snap_ptr_arr);
         free_typed_on(r, pr.d_gdp_conv_ptr_arr);

@@ -6549,6 +6549,7 @@ __device__ __forceinline__ void online_softmax_merge(float& m_a, float& s_a, flo
 __global__ __launch_bounds__(256)
 void roq_logits_topk_stage1_kernel(const float* __restrict__ logits, int M, int V_local,
                                    float inv_temp_val, const float* __restrict__ d_inv_temp,
+                                   int per_row_inv_temp,
                                    float* __restrict__ blk_vals, int32_t* __restrict__ blk_idx,
                                    float* __restrict__ blk_max, float* __restrict__ blk_sum) {
     __shared__ float   s_m[8];
@@ -6564,7 +6565,7 @@ void roq_logits_topk_stage1_kernel(const float* __restrict__ logits, int M, int 
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const float inv_t = d_inv_temp ? *d_inv_temp : inv_temp_val;
+    const float inv_t = d_inv_temp ? d_inv_temp[per_row_inv_temp ? m : 0] : inv_temp_val;
 
     const float* row = logits + static_cast<size_t>(m) * V_local;
     float tm = -FLT_MAX, ts = 0.0f;
@@ -6659,6 +6660,7 @@ void roq_logits_topk_stage2_kernel(const float* __restrict__ blk_vals,
                                    const float* __restrict__ blk_max,
                                    const float* __restrict__ blk_sum,
                                    int M, float inv_temp_val, const float* __restrict__ d_inv_temp,
+                                   int per_row_inv_temp,
                                    float* __restrict__ out_vals, int32_t* __restrict__ out_idx,
                                    float* __restrict__ out_max, float* __restrict__ out_sumexp) {
     __shared__ float   s_m[2];
@@ -6673,7 +6675,7 @@ void roq_logits_topk_stage2_kernel(const float* __restrict__ blk_vals,
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const float inv_t = d_inv_temp ? *d_inv_temp : inv_temp_val;
+    const float inv_t = d_inv_temp ? d_inv_temp[per_row_inv_temp ? m : 0] : inv_temp_val;
 
     // 1. Reduce 64 block (max, sumexp) into exact shard (out_max[m], out_sumexp[m])
     if (tid < 64) {
@@ -6798,14 +6800,16 @@ void launch_roq_logits_topk_sumexp(const float* d_logits, int M, int V_local,
                                    float* d_blk_max, float* d_blk_sum,
                                    float* d_out_vals, int32_t* d_out_idx,
                                    float* d_out_max, float* d_out_sumexp,
-                                   hipStream_t stream) {
+                                   hipStream_t stream,
+                                   bool per_row_inv_temp) {
     if (M <= 0 || V_local <= 0) return;
+    int pr = per_row_inv_temp ? 1 : 0;
     hipLaunchKernelGGL(roq_logits_topk_stage1_kernel, dim3(64, M), dim3(256), 0, stream,
-                       d_logits, M, V_local, inv_temp_val, d_inv_temp,
+                       d_logits, M, V_local, inv_temp_val, d_inv_temp, pr,
                        d_blk_vals, d_blk_idx, d_blk_max, d_blk_sum);
     hipLaunchKernelGGL(roq_logits_topk_stage2_kernel, dim3(M), dim3(256), 0, stream,
                        d_blk_vals, d_blk_idx, d_blk_max, d_blk_sum, M,
-                       inv_temp_val, d_inv_temp, d_out_vals, d_out_idx, d_out_max, d_out_sumexp);
+                       inv_temp_val, d_inv_temp, pr, d_out_vals, d_out_idx, d_out_max, d_out_sumexp);
 }
 
 } // namespace roq

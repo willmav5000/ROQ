@@ -224,13 +224,13 @@ void MgScratchGPU::allocate(const MuseGlimmerConfig& cfg, int tp, int max_tok, i
     ROQ_HIP_CHECK(hipMalloc(&d_mlp_gu,     static_cast<size_t>(max_tok) * 2 * I_local * 4));
     ROQ_HIP_CHECK(hipMalloc(&d_mlp_act,    static_cast<size_t>(max_tok) * I_local * 4));
 
-    logits_rows_max = std::min(max_tok, 64);
+    logits_rows_max = std::min(max_tok, 128);
     ROQ_HIP_CHECK(hipMalloc(&d_logits,      static_cast<size_t>(logits_rows_max) * V_local * 4));
-    const size_t lm_blk_cap = static_cast<size_t>(kMaxBatch) * std::max<size_t>(128, (V_local + 127) / 128);
+    const size_t lm_blk_cap = static_cast<size_t>(128) * std::max<size_t>(1024, (V_local + 127) / 128);
     ROQ_HIP_CHECK(hipMalloc(&d_lm_blk_vals, lm_blk_cap * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_lm_blk_idx,  lm_blk_cap * sizeof(int32_t)));
-    ROQ_HIP_CHECK(hipMalloc(&d_argmax_val,  kMaxBatch * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_argmax_idx,  kMaxBatch * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_argmax_val,  128 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_argmax_idx,  128 * sizeof(int32_t)));
     topk_sc.allocate(dev);
 
     size_t l_slots = static_cast<size_t>(cfg.num_hidden_layers) * kMaxBatch;
@@ -299,51 +299,76 @@ void MgDFlashScratchGPU::allocate(const MuseGlimmerConfig& cfg, const MuseGlimme
     const int S = df.num_spec_tokens();
     const int K = df.selector_top_k;
     const int R = df.selector_rank;
+    const int MB = kMaxSpecBatch;
+    const int BT = MB * B; // 128
+    const int ST = MB * S; // 120
     const int n_feat = df.num_target_features();
     const int full_fc_cols = n_feat * cfg.hidden_size;
     fc_cols = full_fc_cols / tp;
-    max_aux_rows = std::max(max_tok, B);
+    max_aux_rows = std::max(max_tok, BT);
 
-    ROQ_HIP_CHECK(hipMalloc(&d_df_tokens,     static_cast<size_t>(B) * sizeof(int32_t)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_pos,        sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_tokens,     static_cast<size_t>(BT) * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_pos,        static_cast<size_t>(MB) * sizeof(int32_t)));
     ROQ_HIP_CHECK(hipMalloc(&d_aux_cat,       static_cast<size_t>(max_aux_rows) * fc_cols * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_aux_compact,   static_cast<size_t>(BT) * fc_cols * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_ctx_h,         static_cast<size_t>(kMaxCtxChunk) * H * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_ctx_norm,      static_cast<size_t>(kMaxCtxChunk) * H * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_ctx_kv,        static_cast<size_t>(kMaxCtxChunk) * df.num_hidden_layers * 2 * local_kv * 128 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_res,        static_cast<size_t>(B) * H * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_norm,       static_cast<size_t>(B) * H * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_conv_in,    static_cast<size_t>(B) * H * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_conv_coeff, static_cast<size_t>(B) * 4 * df.conv_num_groups() * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_qkv,        static_cast<size_t>(B) * (local_q + 2 * local_kv) * 128 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_attn_out,   static_cast<size_t>(B) * local_q * 128 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_sub,        static_cast<size_t>(B) * H * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_sub_conv,   static_cast<size_t>(B) * H * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_mlp_gu,     static_cast<size_t>(B) * 2 * I_local * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_mlp_act,    static_cast<size_t>(B) * I_local * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_blk_v, static_cast<size_t>(S) * 32 * K * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_blk_i, static_cast<size_t>(S) * 32 * K * sizeof(int32_t)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_v,     static_cast<size_t>(S) * K * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_i,     static_cast<size_t>(S) * K * sizeof(int32_t)));
-    if (is_rank0) {
-        ROQ_HIP_CHECK(hipMalloc(&d_sel_h_proj,     static_cast<size_t>(S) * R * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&d_sel_cand_ids,   static_cast<size_t>(S) * K * sizeof(int32_t)));
-        ROQ_HIP_CHECK(hipMalloc(&d_sel_unary,      static_cast<size_t>(S) * K * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&d_sel_draft_toks, static_cast<size_t>(S) * sizeof(int32_t)));
-        ROQ_HIP_CHECK(hipMalloc(&d_sel_scores,     static_cast<size_t>(S) * K * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_res,        static_cast<size_t>(BT) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_norm,       static_cast<size_t>(BT) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_conv_in,    static_cast<size_t>(BT) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_conv_coeff, static_cast<size_t>(BT) * 4 * df.conv_num_groups() * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_qkv,        static_cast<size_t>(BT) * (local_q + 2 * local_kv) * 128 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_attn_out,   static_cast<size_t>(BT) * local_q * 128 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_sub,        static_cast<size_t>(BT) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_sub_conv,   static_cast<size_t>(BT) * H * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_mlp_gu,     static_cast<size_t>(BT) * 2 * I_local * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_mlp_act,    static_cast<size_t>(BT) * I_local * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_blk_v, static_cast<size_t>(ST) * 32 * K * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_blk_i, static_cast<size_t>(ST) * 32 * K * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_v,     static_cast<size_t>(ST) * K * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_topk_i,     static_cast<size_t>(ST) * K * sizeof(int32_t)));
+
+    ROQ_HIP_CHECK(hipMalloc(&d_df_k_ring_ptrs,  static_cast<size_t>(MB) * sizeof(uint16_t*)));
+    ROQ_HIP_CHECK(hipMalloc(&d_df_v_ring_ptrs,  static_cast<size_t>(MB) * sizeof(uint16_t*)));
+    ROQ_HIP_CHECK(hipMalloc(&d_mask_gather_idx, static_cast<size_t>(ST) * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_commit_src_idx,  static_cast<size_t>(BT) * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_commit_seq_idx,  static_cast<size_t>(BT) * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_commit_pos_arr,  static_cast<size_t>(BT) * sizeof(int32_t)));
+    // Pre-populate static mask gather indices [b * 16 + 1 .. b * 16 + 15] ONCE!
+    {
+        std::vector<int32_t> h_mg(ST);
+        for (int b = 0; b < MB; ++b) {
+            for (int s = 0; s < S; ++s) h_mg[b * S + s] = b * B + 1 + s;
+        }
+        ROQ_HIP_CHECK(hipMemcpy(d_mask_gather_idx, h_mg.data(), h_mg.size() * sizeof(int32_t), hipMemcpyHostToDevice));
     }
-    ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_max,  static_cast<size_t>(B) * 64 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_sum,  static_cast<size_t>(B) * 64 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_vals, static_cast<size_t>(B) * 64 * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_idx,  static_cast<size_t>(B) * 64 * sizeof(int32_t)));
-    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_max,  static_cast<size_t>(B) * sizeof(float)));
-    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_sum,  static_cast<size_t>(B) * sizeof(float)));
+
+    if (is_rank0) {
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_h_proj,     static_cast<size_t>(ST) * R * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_cand_ids,   static_cast<size_t>(ST) * K * sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_unary,      static_cast<size_t>(ST) * K * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_draft_toks, static_cast<size_t>(ST) * sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_scores,     static_cast<size_t>(ST) * K * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_anchors,    static_cast<size_t>(MB) * sizeof(int32_t)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_temps,      static_cast<size_t>(MB) * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sel_seeds,      static_cast<size_t>(MB) * sizeof(uint64_t)));
+    }
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_max,  static_cast<size_t>(BT) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_sum,  static_cast<size_t>(BT) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_vals, static_cast<size_t>(BT) * 64 * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_idx,  static_cast<size_t>(BT) * 64 * sizeof(int32_t)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_max,  static_cast<size_t>(BT) * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_out_sum,  static_cast<size_t>(BT) * sizeof(float)));
+    ROQ_HIP_CHECK(hipMalloc(&d_v16_inv_temp, static_cast<size_t>(BT) * sizeof(float)));
     allocated = true;
 }
 
 void MgDFlashScratchGPU::free_all(int dev) {
     if (!allocated) return;
     free_ptr_on(dev, d_df_tokens);     free_ptr_on(dev, d_df_pos);
-    free_ptr_on(dev, d_aux_cat);       free_ptr_on(dev, d_ctx_h);
+    free_ptr_on(dev, d_aux_cat);       free_ptr_on(dev, d_aux_compact);
+    free_ptr_on(dev, d_ctx_h);
     free_ptr_on(dev, d_ctx_norm);      free_ptr_on(dev, d_ctx_kv);
     free_ptr_on(dev, d_df_res);        free_ptr_on(dev, d_df_norm);
     free_ptr_on(dev, d_df_conv_in);    free_ptr_on(dev, d_df_conv_coeff);
@@ -352,12 +377,17 @@ void MgDFlashScratchGPU::free_all(int dev) {
     free_ptr_on(dev, d_df_mlp_gu);     free_ptr_on(dev, d_df_mlp_act);
     free_ptr_on(dev, d_df_topk_blk_v); free_ptr_on(dev, d_df_topk_blk_i);
     free_ptr_on(dev, d_df_topk_v);     free_ptr_on(dev, d_df_topk_i);
+    free_ptr_on(dev, d_df_k_ring_ptrs); free_ptr_on(dev, d_df_v_ring_ptrs);
+    free_ptr_on(dev, d_mask_gather_idx);
+    free_ptr_on(dev, d_commit_src_idx); free_ptr_on(dev, d_commit_seq_idx); free_ptr_on(dev, d_commit_pos_arr);
     free_ptr_on(dev, d_sel_h_proj);    free_ptr_on(dev, d_sel_cand_ids);
     free_ptr_on(dev, d_sel_unary);     free_ptr_on(dev, d_sel_draft_toks);
-    free_ptr_on(dev, d_sel_scores);
+    free_ptr_on(dev, d_sel_scores);    free_ptr_on(dev, d_sel_anchors);
+    free_ptr_on(dev, d_sel_temps);     free_ptr_on(dev, d_sel_seeds);
     free_ptr_on(dev, d_v16_blk_max);   free_ptr_on(dev, d_v16_blk_sum);
     free_ptr_on(dev, d_v16_out_vals);  free_ptr_on(dev, d_v16_out_idx);
     free_ptr_on(dev, d_v16_out_max);   free_ptr_on(dev, d_v16_out_sum);
+    free_ptr_on(dev, d_v16_inv_temp);
     allocated = false;
 }
 
@@ -2634,6 +2664,601 @@ void MuseGlimmerEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
         int best_r = (tp_size_ == 2 && h_val[1][b] > h_val[0][b]) ? 1 : 0;
         out_next_tokens[b] = ranks_[best_r].vocab_start + h_idx[best_r][b];
         msts[b]->cur_pos += 1;
+    }
+}
+
+void MuseGlimmerEngine::prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
+                                         ISequenceState& state,
+                                         std::vector<float>& out_logits,
+                                         int /*checkpoint_rel_pos*/) {
+    auto& mst = dynamic_cast<MuseGlimmerSequenceState&>(state);
+    if (has_dflash_) mst.ensure_dflash_kv(cfg_.dflash);
+    struct CapGuard {
+        bool& flag;
+        bool prev;
+        ~CapGuard() { flag = prev; }
+    } cap_g{capture_dflash_on_prefill_, capture_dflash_on_prefill_};
+    capture_dflash_on_prefill_ = has_dflash_;
+    forward(suffix_tokens, state, out_logits, false);
+}
+
+void MuseGlimmerEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& inputs,
+                                          int mtp_steps,
+                                          std::vector<SpecBatchSeqResult>& out_results) {
+    const int B = static_cast<int>(inputs.size());
+    out_results.clear();
+    out_results.resize(B);
+    if (B == 0) return;
+    if (!has_dflash_ || mtp_steps <= 0) {
+        throw std::runtime_error("MuseGlimmerEngine::decode_batch_spec called without DFlash-2 loaded");
+    }
+    if (B > MgDFlashScratchGPU::kMaxSpecBatch) {
+        throw std::runtime_error("MuseGlimmerEngine::decode_batch_spec supports B <= 8");
+    }
+
+    const auto& dfc = cfg_.dflash;
+    const int V = dfc.block_size;        // 16
+    const int S = dfc.num_spec_tokens(); // 15
+    const int K = dfc.selector_top_k;    // 16
+    const int max_spec = std::min(mtp_steps, S);
+
+    // Fast B == 1 path: delegates straight to existing Static-HIP-Graph DFlash-2 draft + verify (zero overhead!)
+    if (B == 1) {
+        const auto& in = inputs[0];
+        auto& mst = *dynamic_cast<MuseGlimmerSequenceState*>(in.state);
+        mst.ensure_dflash_kv(dfc);
+        const int k_draft = std::min(max_spec, std::max(1, in.max_emit));
+        int32_t drafts[15]{};
+        int32_t verify_ids[16]{};
+        int32_t cand_ids[15][16]{};
+        float   realized_scores[15][16]{};
+        run_dflash_draft_step(in.last_tok, mst, in.temperature, in.rng_seed, drafts, cand_ids, realized_scores);
+        verify_ids[0] = in.last_tok;
+        for (int i = 0; i < S; ++i) verify_ids[i + 1] = drafts[i];
+
+        const int verify_pos = mst.cur_pos;
+        std::mt19937 rng(static_cast<uint32_t>(in.rng_seed ^ (in.rng_seed >> 32)));
+        int n_acc = 0;
+        int32_t bonus_next = 0;
+        run_dflash_verify_step(verify_ids, k_draft, mst, in.temperature, in.top_p, rng,
+                               cand_ids, realized_scores, n_acc, bonus_next);
+
+        auto& res = out_results[0];
+        res.drafted = k_draft;
+        res.accepted = n_acc;
+        res.fed_tokens.push_back(in.last_tok);
+        int n_commit = 1;
+        bool stopped = false;
+        for (int i = 0; i < n_acc; ++i) {
+            const int32_t dt = drafts[i];
+            res.tokens.push_back(dt);
+            if (dt == cfg_.eos_token_id || dt == cfg_.eot_token_id ||
+                (in.eos_id >= 0 && dt == in.eos_id) ||
+                static_cast<int>(res.tokens.size()) >= in.max_emit) {
+                stopped = true;
+                break;
+            }
+            res.fed_tokens.push_back(dt);
+            n_commit = 2 + i;
+        }
+        if (!stopped) {
+            res.tokens.push_back(bonus_next);
+        }
+        mst.cur_pos = verify_pos + n_commit;
+        commit_dflash_ctx_kv(mst, verify_pos, n_commit, /*sync=*/true);
+        return;
+    }
+
+    // =========================================================================
+    // Native Batched Speculative DFlash-2 (B = 2..8):
+    //   Adaptive block width V_eff for dense 30B compute efficiency:
+    //     B=1 uses full Block-16 (T=16, Static HIP Graph);
+    //     B>=2 defaults to Block-8 (k=7 -> T=16 at B=2 hits Split-K M=16 WMMA,
+    //     T=32 at B=4, T=64 at B=8 -> 2x fewer dense FLOPs while capturing ~95%
+    //     of accepted draft length!). Override via ROQ_DFLASH_BATCH_V=2..16.
+    //   1. ONE batched 5-layer DFlash draft pass (T = B * V_eff) + 1 parallel selector launch
+    //   2. ONE batched 52-layer Target verify pass (T = B * V_eff) w/ WMMA FA2
+    //   3. Per-sequence exact greedy / speculative rejection sampling + O(1) KV rollback
+    //   4. ONE compacted batched DFlash context KV commit pass (only accepted rows!)
+    // =========================================================================
+    static const int env_batch_v = []() {
+        const char* env = std::getenv("ROQ_DFLASH_BATCH_V");
+        return env ? std::atoi(env) : 8;
+    }();
+    const int V_eff = std::max(2, std::min({V, max_spec + 1, (env_batch_v > 0 ? env_batch_v : V)}));
+    const int S_eff = V_eff - 1;
+    const int T_tot = B * V_eff; // 16 at B=2, 32 at B=4, 64 at B=8
+    const int M_tot = B * S_eff; // 14 at B=2, 28 at B=4, 56 at B=8
+    const int H = cfg_.hidden_size;
+    const int local_q = cfg_.num_attention_heads / tp_size_;
+    const int local_kv = cfg_.num_key_value_heads / tp_size_;
+    const int I_local = cfg_.intermediate_size / tp_size_;
+    const int df_L = dfc.num_hidden_layers;
+    const int df_local_q = dfc.num_attention_heads / tp_size_;
+    const int df_local_kv = dfc.num_key_value_heads / tp_size_;
+    const int df_I_local = dfc.intermediate_size / tp_size_;
+
+    std::vector<MuseGlimmerSequenceState*> msts(B);
+    std::vector<int32_t> h_pos(B);
+    std::vector<int32_t> h_query(T_tot);
+    std::vector<int32_t> h_mask_gather(M_tot);
+    std::vector<int32_t> h_anchors(B);
+    std::vector<float>   h_temps(B);
+    std::vector<uint64_t> h_seeds(B);
+    bool any_stochastic = false;
+
+    for (int b = 0; b < B; ++b) {
+        msts[b] = dynamic_cast<MuseGlimmerSequenceState*>(inputs[b].state);
+        msts[b]->ensure_dflash_kv(dfc);
+        if (msts[b]->ensure_capacity(msts[b]->cur_pos + V_eff)) destroy_decode_graphs();
+        h_pos[b]     = msts[b]->cur_pos;
+        h_anchors[b] = inputs[b].last_tok;
+        h_temps[b]   = inputs[b].temperature;
+        h_seeds[b]   = inputs[b].rng_seed;
+        if (inputs[b].temperature > 1e-5f) any_stochastic = true;
+        h_query[b * V_eff + 0] = inputs[b].last_tok;
+        for (int j = 1; j < V_eff; ++j) h_query[b * V_eff + j] = dfc.mask_token_id;
+        for (int s = 0; s < S_eff; ++s) h_mask_gather[b * S_eff + s] = b * V_eff + 1 + s;
+    }
+    const int df_ring_cap = msts[0]->df_ring_cap;
+    const size_t df_ring_layer_elems = static_cast<size_t>(df_ring_cap) * df_local_kv * 128;
+    const KVCodec kvc = msts[0]->kv_codec;
+
+    static const bool norm_embed = []() {
+        const char* env = std::getenv("ROQ_DFLASH_NORM_EMBED");
+        return (env && env[0] == '1');
+    }();
+    static const bool force_softcap = []() {
+        const char* env = std::getenv("ROQ_DFLASH_SOFTCAP");
+        return (env && env[0] == '1');
+    }();
+
+    // --- STAGE 1: Batched 5-Layer DFlash-2 Draft (T = B * V_eff in ONE pass!) ---
+    std::vector<float>     h_df_v[2];
+    std::vector<int32_t>   h_df_i[2];
+    std::vector<uint16_t*> h_kr[2], h_vr[2];
+    for (int r = 0; r < tp_size_; ++r) {
+        h_kr[r].resize(B);
+        h_vr[r].resize(B);
+        for (int b = 0; b < B; ++b) {
+            h_kr[r][b] = msts[b]->ranks[r].d_df_k_ring;
+            h_vr[r][b] = msts[b]->ranks[r].d_df_v_ring;
+        }
+        if (tp_size_ == 2) {
+            h_df_v[r].resize(static_cast<size_t>(M_tot) * K);
+            h_df_i[r].resize(static_cast<size_t>(M_tot) * K);
+        }
+    }
+
+    auto run_draft_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& sc = rs.scratch;
+        const auto& df = rs.dflash;
+        auto& df_sc = rs.df_scratch;
+        hipStream_t stream = rs.stream;
+
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_tokens, h_query.data(), T_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_pos, h_pos.data(), B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_k_ring_ptrs, h_kr[r].data(), B * sizeof(uint16_t*), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_v_ring_ptrs, h_vr[r].data(), B * sizeof(uint16_t*), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_mask_gather_idx, h_mask_gather.data(), M_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+
+        if (norm_embed) {
+            launch_mg_embed_norm(df_sc.d_df_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, cfg_.vocab_size,
+                                 df_sc.d_df_res, T_tot, H, cfg_.rms_norm_eps, stream, rs.tok_emb.hadamard_seed);
+        } else {
+            launch_mg_embed_raw(df_sc.d_df_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, cfg_.vocab_size,
+                                df_sc.d_df_res, T_tot, H, dfc.input_embedding_scale, stream, rs.tok_emb.hadamard_seed);
+        }
+        launch_mg_std_rmsnorm(df_sc.d_df_res, df.layers[0].d_in_norm, df_sc.d_df_norm, T_tot, H, dfc.rms_norm_eps, stream);
+
+        for (int l = 0; l < df_L; ++l) {
+            const auto& dl = df.layers[l];
+            run_linear(r, df_sc.d_df_norm, dl.attn_conv_proj, df_sc.d_df_conv_coeff, T_tot, false);
+            launch_mg_dflash_grouped_conv(df_sc.d_df_norm, df_sc.d_df_conv_coeff, dl.d_attn_conv_base,
+                                          df_sc.d_df_conv_in, 0, T_tot, H, dfc.conv_group_size, V_eff, stream);
+            run_linear(r, df_sc.d_df_conv_in, dl.qkv, df_sc.d_df_qkv, T_tot, false);
+            launch_mg_dflash_qkv_norm_rope_batch(df_sc.d_df_qkv, dl.d_q_norm, dl.d_k_norm,
+                                                 B, V_eff, df_sc.d_df_pos, df_local_q, df_local_kv,
+                                                 dfc.rms_norm_eps, dfc.rope_theta, stream);
+            launch_mg_dflash_attn_wmma_batch(df_sc.d_df_qkv,
+                                             df_sc.d_df_k_ring_ptrs, df_sc.d_df_v_ring_ptrs,
+                                             static_cast<size_t>(l) * df_ring_layer_elems,
+                                             df_sc.d_df_attn_out, df_ring_cap, dfc.sliding_window,
+                                             B, V_eff, df_sc.d_df_pos, df_local_q, df_local_kv, stream);
+            run_linear(r, df_sc.d_df_attn_out, dl.wo, df_sc.d_df_sub, T_tot, false);
+            if (tp_size_ == 2) comm_.allreduce_sum(r, df_sc.d_df_sub, T_tot * H, stream);
+            launch_mg_dflash_grouped_conv(df_sc.d_df_sub, df_sc.d_df_conv_coeff, dl.d_attn_conv_base,
+                                          df_sc.d_df_sub_conv, 1, T_tot, H, dfc.conv_group_size, V_eff, stream);
+            launch_mg_dflash_res_add_std_rmsnorm(df_sc.d_df_res, df_sc.d_df_sub_conv,
+                                                 dl.d_post_attn_norm, df_sc.d_df_norm, T_tot, H, dfc.rms_norm_eps, stream);
+
+            run_linear(r, df_sc.d_df_norm, dl.mlp_conv_proj, df_sc.d_df_conv_coeff, T_tot, false);
+            launch_mg_dflash_grouped_conv(df_sc.d_df_norm, df_sc.d_df_conv_coeff, dl.d_mlp_conv_base,
+                                          df_sc.d_df_conv_in, 0, T_tot, H, dfc.conv_group_size, V_eff, stream);
+            run_linear(r, df_sc.d_df_conv_in, dl.mlp_gate_up, df_sc.d_df_mlp_gu, T_tot, false);
+            launch_mg_swiglu(df_sc.d_df_mlp_gu, df_sc.d_df_mlp_act, T_tot, df_I_local, stream);
+            run_linear(r, df_sc.d_df_mlp_act, dl.mlp_down, df_sc.d_df_sub, T_tot, false);
+            if (tp_size_ == 2) comm_.allreduce_sum(r, df_sc.d_df_sub, T_tot * H, stream);
+            launch_mg_dflash_grouped_conv(df_sc.d_df_sub, df_sc.d_df_conv_coeff, dl.d_mlp_conv_base,
+                                          df_sc.d_df_sub_conv, 1, T_tot, H, dfc.conv_group_size, V_eff, stream);
+            const float* next_w = (l + 1 < df_L) ? df.layers[l + 1].d_in_norm : df.d_final_norm;
+            launch_mg_dflash_res_add_std_rmsnorm(df_sc.d_df_res, df_sc.d_df_sub_conv,
+                                                 next_w, df_sc.d_df_norm, T_tot, H, dfc.rms_norm_eps, stream);
+        }
+
+        // Gather all B * S_eff mask slots cleanly into df_sc.d_df_sub -> 1 lm_head GEMM + Top-16 + sel_hidden_proj!
+        launch_mg_gather_rows_f32(df_sc.d_df_norm, df_sc.d_df_sub, df_sc.d_mask_gather_idx, M_tot, H, stream);
+        run_linear(r, df_sc.d_df_sub, rs.lm_head, sc.d_logits, M_tot, false);
+        if (dfc.final_logit_softcapping > 0.0f) {
+            launch_mg_logit_softcap(sc.d_logits, M_tot, rs.vocab_count, dfc.output_multiplier, dfc.final_logit_softcapping, stream);
+        } else if (force_softcap) {
+            launch_mg_logit_softcap(sc.d_logits, M_tot, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
+        }
+        launch_mg_logits_topk16(sc.d_logits, M_tot, rs.vocab_count,
+                                df_sc.d_df_topk_blk_v, df_sc.d_df_topk_blk_i,
+                                df_sc.d_df_topk_v, df_sc.d_df_topk_i, stream);
+        if (r == 0) {
+            run_linear(0, df_sc.d_df_sub, df.sel_hidden_proj, df_sc.d_sel_h_proj, M_tot, false);
+        }
+        if (tp_size_ == 2) {
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_df_v[r].data(), df_sc.d_df_topk_v, static_cast<size_t>(M_tot) * K * sizeof(float), hipMemcpyDeviceToHost, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_df_i[r].data(), df_sc.d_df_topk_i, static_cast<size_t>(M_tot) * K * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        }
+    };
+
+    if (tp_size_ == 2) runner_.run_both(run_draft_rank);
+    else run_draft_rank(0);
+
+    // Parallel S_eff-step Candidate Selector Walk on GPU 0 (1 launch for all B sequences!)
+    std::vector<int32_t> h_drafts(M_tot);
+    std::vector<int32_t> h_cand_ids(static_cast<size_t>(M_tot) * K);
+    std::vector<float>   h_realized_scores(any_stochastic ? (static_cast<size_t>(M_tot) * K) : 0);
+
+    {
+        ROQ_HIP_CHECK(hipSetDevice(0));
+        auto& df0 = ranks_[0].dflash;
+        auto& sc0 = ranks_[0].df_scratch;
+        hipStream_t s0 = ranks_[0].stream;
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_anchors, h_anchors.data(), B * sizeof(int32_t), hipMemcpyHostToDevice, s0));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_temps,   h_temps.data(),   B * sizeof(float),   hipMemcpyHostToDevice, s0));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_seeds,   h_seeds.data(),   B * sizeof(uint64_t), hipMemcpyHostToDevice, s0));
+
+        const int32_t* d_cids = sc0.d_df_topk_i;
+        const float*   d_un   = sc0.d_df_topk_v;
+        if (tp_size_ == 2) {
+            std::vector<float> merged_v(static_cast<size_t>(M_tot) * K);
+            const int vs0 = ranks_[0].vocab_start;
+            const int vs1 = ranks_[1].vocab_start;
+            for (int m = 0; m < M_tot; ++m) {
+                int a = 0, c = 0;
+                const float*   v0 = h_df_v[0].data() + static_cast<size_t>(m) * K;
+                const float*   v1 = h_df_v[1].data() + static_cast<size_t>(m) * K;
+                const int32_t* i0 = h_df_i[0].data() + static_cast<size_t>(m) * K;
+                const int32_t* i1 = h_df_i[1].data() + static_cast<size_t>(m) * K;
+                float*   mv = merged_v.data()   + static_cast<size_t>(m) * K;
+                int32_t* mi = h_cand_ids.data() + static_cast<size_t>(m) * K;
+                for (int k = 0; k < K; ++k) {
+                    if (c >= K || (a < K && v0[a] >= v1[c])) {
+                        mv[k] = v0[a]; mi[k] = vs0 + i0[a]; ++a;
+                    } else {
+                        mv[k] = v1[c]; mi[k] = vs1 + i1[c]; ++c;
+                    }
+                }
+            }
+            ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_cand_ids, h_cand_ids.data(), h_cand_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice, s0));
+            ROQ_HIP_CHECK(hipMemcpyAsync(sc0.d_sel_unary,    merged_v.data(),   merged_v.size()   * sizeof(float),   hipMemcpyHostToDevice, s0));
+            d_cids = sc0.d_sel_cand_ids;
+            d_un   = sc0.d_sel_unary;
+        }
+
+        launch_mg_dflash2_selector_walk_batch(d_cids, d_un, sc0.d_sel_h_proj,
+                                              df0.d_pred_cb, df0.d_succ_cb,
+                                              sc0.d_sel_anchors, sc0.d_sel_temps, sc0.d_sel_seeds,
+                                              B, S_eff, K, dfc.selector_rank, cfg_.vocab_size,
+                                              sc0.d_sel_draft_toks,
+                                              any_stochastic ? sc0.d_sel_scores : nullptr, s0);
+        ROQ_HIP_CHECK(hipMemcpyAsync(h_drafts.data(), sc0.d_sel_draft_toks, M_tot * sizeof(int32_t), hipMemcpyDeviceToHost, s0));
+        if (any_stochastic) {
+            if (tp_size_ == 1) {
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_cand_ids.data(), sc0.d_df_topk_i, h_cand_ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost, s0));
+            }
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_realized_scores.data(), sc0.d_sel_scores, h_realized_scores.size() * sizeof(float), hipMemcpyDeviceToHost, s0));
+        }
+        ROQ_HIP_CHECK(hipStreamSynchronize(s0));
+    }
+
+    // --- STAGE 2: Batched 52-Layer Target Verify (T = B * V_eff in ONE shared weight pass!) ---
+    std::vector<int32_t> h_verify_ids(T_tot);
+    std::vector<float>   h_row_inv_temp(any_stochastic ? T_tot : 0);
+    for (int b = 0; b < B; ++b) {
+        h_verify_ids[b * V_eff + 0] = inputs[b].last_tok;
+        for (int s = 0; s < S_eff; ++s) h_verify_ids[b * V_eff + 1 + s] = h_drafts[b * S_eff + s];
+        if (any_stochastic) {
+            float it = (inputs[b].temperature > 1e-5f) ? (1.0f / inputs[b].temperature) : 1.0f;
+            for (int j = 0; j < V_eff; ++j) h_row_inv_temp[b * V_eff + j] = it;
+        }
+    }
+
+    std::vector<float>   h_val[2], h_tk_vals[2], h_tk_max[2], h_tk_sum[2];
+    std::vector<int32_t> h_idx[2], h_tk_idx[2];
+    for (int r = 0; r < tp_size_; ++r) {
+        if (!any_stochastic) {
+            h_val[r].resize(T_tot);
+            h_idx[r].resize(T_tot);
+        } else {
+            h_tk_vals[r].resize(static_cast<size_t>(T_tot) * 64);
+            h_tk_idx[r].resize(static_cast<size_t>(T_tot) * 64);
+            h_tk_max[r].resize(T_tot);
+            h_tk_sum[r].resize(T_tot);
+        }
+    }
+
+    const int L = cfg_.num_hidden_layers;
+    auto run_verify_rank = [&](int r) {
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        auto& rs = ranks_[r];
+        auto& sc = rs.scratch;
+        auto& df_sc = rs.df_scratch;
+        hipStream_t stream = rs.stream;
+
+        std::vector<uint8_t*> bk(L * B), bv(L * B);
+        std::vector<__half*> bks(L * B), bvs(L * B);
+        std::vector<int32_t> bcap(L * B);
+        for (int l = 0; l < L; ++l) {
+            for (int b = 0; b < B; ++b) {
+                const auto& kv = msts[b]->ranks[r].kv[l];
+                bk[l * B + b] = kv.d_k_data;
+                bv[l * B + b] = kv.d_v_data;
+                bks[l * B + b] = kv.d_k_scale;
+                bvs[l * B + b] = kv.d_v_scale;
+                bcap[l * B + b] = kv.capacity;
+            }
+        }
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, h_verify_ids.data(), T_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_b_pos, h_pos.data(), B * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_b_k,   bk.data(),   bk.size() * sizeof(uint8_t*), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_b_v,   bv.data(),   bv.size() * sizeof(uint8_t*), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_b_ks,  bks.data(),  bks.size() * sizeof(__half*), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_b_vs,  bvs.data(),  bvs.size() * sizeof(__half*), hipMemcpyHostToDevice, stream));
+        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_b_cap, bcap.data(), bcap.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        if (any_stochastic) {
+            ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_v16_inv_temp, h_row_inv_temp.data(), T_tot * sizeof(float), hipMemcpyHostToDevice, stream));
+        }
+
+        launch_mg_embed_norm(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, cfg_.vocab_size,
+                             sc.d_res, T_tot, H, cfg_.rms_norm_eps, stream, rs.tok_emb.hadamard_seed);
+        launch_mg_centered_rmsnorm(sc.d_res, rs.layers[0].d_in_norm, sc.d_norm, T_tot, H, cfg_.rms_norm_eps, stream);
+
+        for (int l = 0; l < L; ++l) {
+            const auto& ly = rs.layers[l];
+            run_qkvg(r, sc.d_norm, ly, sc.d_qkvg, T_tot);
+            launch_mg_qkv_prep_kv_write_spec_batch(sc.d_qkvg,
+                                                   sc.d_b_k + l * B, sc.d_b_v + l * B,
+                                                   sc.d_b_ks + l * B, sc.d_b_vs + l * B,
+                                                   sc.d_b_pos, sc.d_b_cap + l * B,
+                                                   kvc, ly.is_local, B, V_eff, local_q, local_kv,
+                                                   cfg_.rms_norm_eps, cfg_.qk_scale_factor, ly.rope_theta, stream);
+            launch_mg_gqa_attn_gate_spec_batch(sc.d_qkvg,
+                                               sc.d_b_k + l * B, sc.d_b_v + l * B,
+                                               sc.d_b_ks + l * B, sc.d_b_vs + l * B,
+                                               sc.d_b_pos, sc.d_b_cap + l * B,
+                                               kvc, ly.is_local, ly.is_local ? cfg_.sliding_window : 0,
+                                               sc.d_attn_out, B, V_eff, local_q, local_kv, stream);
+            run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, T_tot, false);
+            if (tp_size_ == 2) {
+                comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                        ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                        ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                        sc.d_norm, H, stream, T_tot);
+            } else {
+                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                               ly.d_post_attn_n, cfg_.post_norm_eps,
+                                               ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                               sc.d_norm, T_tot, H, stream);
+            }
+
+            run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, T_tot);
+            launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, T_tot, I_local, stream);
+            run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, T_tot, false);
+            bool has_next = (l + 1 < L);
+            if (tp_size_ == 2) {
+                comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                        ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                        has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                        has_next ? sc.d_norm : nullptr, H, stream, T_tot);
+            } else {
+                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                               ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                               has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                               has_next ? sc.d_norm : nullptr, T_tot, H, stream);
+            }
+            capture_aux_hidden_rank(r, l, sc.d_res, T_tot);
+        }
+
+        launch_mg_std_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, T_tot, H, cfg_.rms_norm_eps, stream);
+        run_linear(r, sc.d_norm, rs.lm_head, sc.d_logits, T_tot, false);
+        if (!any_stochastic) {
+            launch_mg_argmax(sc.d_logits, T_tot, rs.vocab_count, sc.d_argmax_val, sc.d_argmax_idx, stream);
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_val[r].data(), sc.d_argmax_val, T_tot * sizeof(float), hipMemcpyDeviceToHost, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_idx[r].data(), sc.d_argmax_idx, T_tot * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        } else {
+            launch_mg_logit_softcap(sc.d_logits, T_tot, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
+            launch_roq_logits_topk_sumexp(sc.d_logits, T_tot, rs.vocab_count, 1.0f, df_sc.d_v16_inv_temp,
+                                          sc.d_lm_blk_vals, sc.d_lm_blk_idx,
+                                          df_sc.d_v16_blk_max, df_sc.d_v16_blk_sum,
+                                          df_sc.d_v16_out_vals, df_sc.d_v16_out_idx,
+                                          df_sc.d_v16_out_max, df_sc.d_v16_out_sum, stream,
+                                          /*per_row_inv_temp=*/true);
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_vals[r].data(), df_sc.d_v16_out_vals, h_tk_vals[r].size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_idx[r].data(),  df_sc.d_v16_out_idx,  h_tk_idx[r].size()  * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[r].data(),  df_sc.d_v16_out_max,  T_tot * sizeof(float), hipMemcpyDeviceToHost, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[r].data(),  df_sc.d_v16_out_sum,  T_tot * sizeof(float), hipMemcpyDeviceToHost, stream));
+        }
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+    };
+
+    if (tp_size_ == 2) runner_.run_both(run_verify_rank);
+    else run_verify_rank(0);
+
+    // --- STAGE 3: Exact Per-Sequence Verification (Greedy or Speculative Rejection Sampling!) ---
+    int vstarts[2] = {ranks_[0].vocab_start, (tp_size_ == 2) ? ranks_[1].vocab_start : 0};
+    std::vector<int32_t> h_commit_src, h_commit_seq, h_commit_pos;
+    h_commit_src.reserve(T_tot);
+    h_commit_seq.reserve(T_tot);
+    h_commit_pos.reserve(T_tot);
+
+    for (int b = 0; b < B; ++b) {
+        const auto& in = inputs[b];
+        auto& res = out_results[b];
+        const int k_draft = std::min(S_eff, std::max(1, in.max_emit));
+        const int row0 = b * V_eff;
+        const bool seq_greedy = (in.temperature <= 1e-5f);
+
+        int n_acc = 0;
+        int32_t bonus_next = 0;
+        if (seq_greedy) {
+            int32_t pred[16]{};
+            for (int k = 0; k < V_eff; ++k) {
+                int r_idx = row0 + k;
+                if (!any_stochastic) {
+                    int br = (tp_size_ == 2 && h_val[1][r_idx] > h_val[0][r_idx]) ? 1 : 0;
+                    pred[k] = vstarts[br] + h_idx[br][r_idx];
+                } else {
+                    int br = (tp_size_ == 2 && h_tk_vals[1][r_idx * 64] > h_tk_vals[0][r_idx * 64]) ? 1 : 0;
+                    pred[k] = vstarts[br] + h_tk_idx[br][r_idx * 64];
+                }
+            }
+            while (n_acc < k_draft && pred[n_acc] == h_verify_ids[row0 + n_acc + 1]) ++n_acc;
+            bonus_next = pred[n_acc];
+        } else {
+            std::mt19937 rng(static_cast<uint32_t>(in.rng_seed ^ (in.rng_seed >> 32)));
+            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+            const float inv_t = 1.0f / in.temperature;
+            bool rejected = false;
+            auto build_p = [&](int r_idx, TopKDist& p_dist) {
+                float smax[2] = {h_tk_max[0][r_idx], (tp_size_ == 2) ? h_tk_max[1][r_idx] : -1e30f};
+                float ssum[2] = {h_tk_sum[0][r_idx], (tp_size_ == 2) ? h_tk_sum[1][r_idx] : 0.0f};
+                float svals[2][64]{};
+                int32_t sidx[2][64]{};
+                std::memcpy(svals[0], h_tk_vals[0].data() + static_cast<size_t>(r_idx) * 64, 64 * sizeof(float));
+                std::memcpy(sidx[0],  h_tk_idx[0].data()  + static_cast<size_t>(r_idx) * 64, 64 * sizeof(int32_t));
+                if (tp_size_ == 2) {
+                    std::memcpy(svals[1], h_tk_vals[1].data() + static_cast<size_t>(r_idx) * 64, 64 * sizeof(float));
+                    std::memcpy(sidx[1],  h_tk_idx[1].data()  + static_cast<size_t>(r_idx) * 64, 64 * sizeof(int32_t));
+                }
+                build_topk_dist_from_shards(tp_size_, vstarts, smax, ssum, svals, sidx,
+                                            in.temperature, in.top_p, p_dist, 64);
+            };
+            for (int k = 0; k < k_draft; ++k) {
+                TopKDist p_dist;
+                build_p(row0 + k, p_dist);
+                const size_t q_off = static_cast<size_t>(b * S_eff + k) * K;
+                TopKDist q_dist;
+                q_dist.count = K;
+                float q_mx = h_realized_scores[q_off];
+                for (int c = 1; c < K; ++c) q_mx = std::max(q_mx, h_realized_scores[q_off + c]);
+                double q_sum = 0.0;
+                for (int c = 0; c < K; ++c) {
+                    q_dist.ids[c] = h_cand_ids[q_off + c];
+                    float e = std::exp((h_realized_scores[q_off + c] - q_mx) * inv_t);
+                    q_dist.probs[c] = e;
+                    q_sum += e;
+                }
+                float inv_qs = (q_sum > 0.0) ? static_cast<float>(1.0 / q_sum) : (1.0f / K);
+                for (int c = 0; c < K; ++c) q_dist.probs[c] *= inv_qs;
+
+                const int32_t draft_tok = h_verify_ids[row0 + k + 1];
+                const float p_tok = topk_dist_prob(p_dist, draft_tok);
+                const float q_tok = topk_dist_prob(q_dist, draft_tok);
+                const float accept_prob = (q_tok > 1e-12f) ? std::min(1.0f, p_tok / q_tok) : ((p_tok > 0.0f) ? 1.0f : 0.0f);
+                if (u01(rng) <= accept_prob) {
+                    ++n_acc;
+                } else {
+                    bonus_next = sample_residual_topk_dist(p_dist, q_dist, rng);
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                TopKDist p_dist;
+                build_p(row0 + k_draft, p_dist);
+                bonus_next = sample_from_topk_dist(p_dist, rng);
+            }
+        }
+
+        res.drafted = k_draft;
+        res.accepted = n_acc;
+        res.fed_tokens.push_back(in.last_tok);
+        int n_commit = 1;
+        bool stopped = false;
+        for (int i = 0; i < n_acc; ++i) {
+            const int32_t dt = h_verify_ids[row0 + 1 + i];
+            res.tokens.push_back(dt);
+            if (dt == cfg_.eos_token_id || dt == cfg_.eot_token_id ||
+                (in.eos_id >= 0 && dt == in.eos_id) ||
+                static_cast<int>(res.tokens.size()) >= in.max_emit) {
+                stopped = true;
+                break;
+            }
+            res.fed_tokens.push_back(dt);
+            n_commit = 2 + i;
+        }
+        if (!stopped) {
+            res.tokens.push_back(bonus_next);
+        }
+        // O(1) Target KV Rollback + schedule compacted DFlash ctx KV commit!
+        const int vpos = h_pos[b];
+        msts[b]->cur_pos = vpos + n_commit;
+        msts[b]->dflash_synced_pos = vpos + n_commit;
+        for (int j = 0; j < n_commit; ++j) {
+            h_commit_src.push_back(row0 + j);
+            h_commit_seq.push_back(b);
+            h_commit_pos.push_back(vpos + j);
+        }
+    }
+
+    // --- STAGE 4: Compacted Batched DFlash Context KV Commit (1 pass for all accepted rows!) ---
+    const int tot_commit = static_cast<int>(h_commit_src.size());
+    if (tot_commit > 0) {
+        auto run_commit_rank = [&](int r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            auto& rs = ranks_[r];
+            const auto& df = rs.dflash;
+            auto& df_sc = rs.df_scratch;
+            hipStream_t stream = rs.stream;
+
+            ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_commit_src_idx, h_commit_src.data(), tot_commit * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_commit_seq_idx, h_commit_seq.data(), tot_commit * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+            ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_commit_pos_arr, h_commit_pos.data(), tot_commit * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+
+            launch_mg_gather_rows_f32(df_sc.d_aux_cat, df_sc.d_aux_compact, df_sc.d_commit_src_idx, tot_commit, df.fc_col_count, stream);
+            run_linear(r, df_sc.d_aux_compact, df.fc, df_sc.d_ctx_h, tot_commit, false);
+            if (tp_size_ == 2) {
+                if (tot_commit <= 16) {
+                    comm_.allreduce_sum_bf16_rmsnorm(r, df_sc.d_ctx_h, df.d_hidden_norm,
+                                                     df_sc.d_ctx_norm, tot_commit, H, dfc.rms_norm_eps, stream);
+                } else {
+                    comm_.allreduce_sum(r, df_sc.d_ctx_h, tot_commit * H, stream);
+                    launch_mg_std_rmsnorm(df_sc.d_ctx_h, df.d_hidden_norm, df_sc.d_ctx_norm,
+                                          tot_commit, H, dfc.rms_norm_eps, stream);
+                }
+            } else {
+                launch_mg_std_rmsnorm(df_sc.d_ctx_h, df.d_hidden_norm, df_sc.d_ctx_norm,
+                                      tot_commit, H, dfc.rms_norm_eps, stream);
+            }
+            run_linear(r, df_sc.d_ctx_norm, df.all_ctx_kv, df_sc.d_ctx_kv, tot_commit, false);
+            launch_mg_dflash_ctx_kv_store_batch(df_sc.d_ctx_kv, df.d_k_norms_packed,
+                                                df_sc.d_df_k_ring_ptrs, df_sc.d_df_v_ring_ptrs,
+                                                df_sc.d_commit_seq_idx, df_sc.d_commit_pos_arr,
+                                                df_L, df_ring_cap, tot_commit, df_local_kv,
+                                                dfc.rms_norm_eps, dfc.rope_theta, stream);
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        };
+        if (tp_size_ == 2) runner_.run_both(run_commit_rank);
+        else run_commit_rank(0);
     }
 }
 

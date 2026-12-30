@@ -619,6 +619,160 @@ int main() {
         (void)hipFree(d_scb); (void)hipFree(d_drafts); (void)hipFree(d_sc);
     }
 
+    // 10. Batched DFlash-2 (B=3 heterogeneous positions!) vs Single-Sequence Kernels Bit-for-Bit Parity
+    {
+        const int B = 3, T_blk = 16, local_q = 16, local_kv = 1, sw = 64, cap = 192;
+        const int stride = (local_q * 2 + local_kv * 2) * 128;
+        const int pos0[3] = {17, 73, 129};
+
+        // 10a. Target GQA WMMA spec-batch vs single-sequence target verify
+        MuseGlimmerLayerKVCache kv_ref[3], kv_bat[3];
+        std::vector<std::vector<float>> qkv_hist(B), qkv_ver(B);
+        std::vector<float> qkv_ver_cat(static_cast<size_t>(B) * T_blk * stride);
+        for (int b = 0; b < B; ++b) {
+            kv_ref[b].allocate(cap, cap, local_kv, true, KVCodec::FP8, 0);
+            kv_bat[b].allocate(cap, cap, local_kv, true, KVCodec::FP8, 0);
+            qkv_hist[b].resize(static_cast<size_t>(pos0[b]) * stride);
+            qkv_ver[b].resize(static_cast<size_t>(T_blk) * stride);
+            for (auto& v : qkv_hist[b]) v = rbf16(0.25f * dist(rng));
+            for (auto& v : qkv_ver[b])  v = rbf16(0.25f * dist(rng));
+            std::memcpy(qkv_ver_cat.data() + static_cast<size_t>(b) * T_blk * stride,
+                        qkv_ver[b].data(), qkv_ver[b].size() * 4);
+            float* dh = nullptr;
+            ROQ_HIP_CHECK(hipMalloc(&dh, qkv_hist[b].size() * 4));
+            ROQ_HIP_CHECK(hipMemcpy(dh, qkv_hist[b].data(), qkv_hist[b].size() * 4, hipMemcpyHostToDevice));
+            launch_mg_qkv_prep_and_kv_write(dh, kv_ref[b], pos0[b], 0, nullptr, local_q, local_kv, 1e-5f, 3.87f, 500000.0f, stream);
+            ROQ_HIP_CHECK(hipMemcpy(dh, qkv_hist[b].data(), qkv_hist[b].size() * 4, hipMemcpyHostToDevice));
+            launch_mg_qkv_prep_and_kv_write(dh, kv_bat[b], pos0[b], 0, nullptr, local_q, local_kv, 1e-5f, 3.87f, 500000.0f, stream);
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            (void)hipFree(dh);
+        }
+
+        // Single-sequence references
+        std::vector<float> ref_out(static_cast<size_t>(B) * T_blk * local_q * 128);
+        for (int b = 0; b < B; ++b) {
+            float *dv = nullptr, *do_r = nullptr;
+            ROQ_HIP_CHECK(hipMalloc(&dv, qkv_ver[b].size() * 4));
+            ROQ_HIP_CHECK(hipMalloc(&do_r, static_cast<size_t>(T_blk) * local_q * 128 * 4));
+            ROQ_HIP_CHECK(hipMemcpy(dv, qkv_ver[b].data(), qkv_ver[b].size() * 4, hipMemcpyHostToDevice));
+            launch_mg_qkv_prep_and_kv_write(dv, kv_ref[b], T_blk, pos0[b], nullptr, local_q, local_kv, 1e-5f, 3.87f, 500000.0f, stream);
+            launch_mg_gqa_attn_gate(dv, kv_ref[b], do_r, nullptr, T_blk, pos0[b], nullptr, local_q, local_kv, sw, stream);
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            ROQ_HIP_CHECK(hipMemcpy(ref_out.data() + static_cast<size_t>(b) * T_blk * local_q * 128,
+                                    do_r, static_cast<size_t>(T_blk) * local_q * 128 * 4, hipMemcpyDeviceToHost));
+            (void)hipFree(dv); (void)hipFree(do_r);
+        }
+
+        // Batched spec-verify kernel
+        float *dv_cat = nullptr, *do_bat = nullptr;
+        int32_t *d_pos = nullptr, *d_cap = nullptr;
+        uint8_t **d_kp = nullptr, **d_vp = nullptr;
+        __half **d_ks = nullptr, **d_vs = nullptr;
+        uint8_t *hkp[3], *hvp[3];
+        __half *hks[3], *hvs[3];
+        int32_t hcap[3] = {cap, cap, cap};
+        for (int b = 0; b < B; ++b) {
+            hkp[b] = kv_bat[b].d_k_data; hks[b] = kv_bat[b].d_k_scale;
+            hvp[b] = kv_bat[b].d_v_data; hvs[b] = kv_bat[b].d_v_scale;
+        }
+        ROQ_HIP_CHECK(hipMalloc(&dv_cat, qkv_ver_cat.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&do_bat, ref_out.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_pos, B * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_cap, B * 4));
+        ROQ_HIP_CHECK(hipMalloc(&d_kp, B * sizeof(uint8_t*)));
+        ROQ_HIP_CHECK(hipMalloc(&d_vp, B * sizeof(uint8_t*)));
+        ROQ_HIP_CHECK(hipMalloc(&d_ks, B * sizeof(__half*)));
+        ROQ_HIP_CHECK(hipMalloc(&d_vs, B * sizeof(__half*)));
+        ROQ_HIP_CHECK(hipMemcpy(dv_cat, qkv_ver_cat.data(), qkv_ver_cat.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_pos, pos0, B * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_cap, hcap, B * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_kp, hkp, B * sizeof(uint8_t*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_vp, hvp, B * sizeof(uint8_t*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_ks, hks, B * sizeof(__half*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(d_vs, hvs, B * sizeof(__half*), hipMemcpyHostToDevice));
+
+        launch_mg_qkv_prep_kv_write_spec_batch(dv_cat, d_kp, d_vp, d_ks, d_vs,
+                                               d_pos, d_cap, KVCodec::FP8, true,
+                                               B, T_blk, local_q, local_kv,
+                                               1e-5f, 3.87f, 500000.0f, stream);
+        launch_mg_gqa_attn_gate_spec_batch(dv_cat, d_kp, d_vp, d_ks, d_vs,
+                                           d_pos, d_cap, KVCodec::FP8, true, sw,
+                                           do_bat, B, T_blk, local_q, local_kv, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> got_bat(ref_out.size());
+        ROQ_HIP_CHECK(hipMemcpy(got_bat.data(), do_bat, got_bat.size() * 4, hipMemcpyDeviceToHost));
+        float gqa_err = 0.0f;
+        for (size_t i = 0; i < got_bat.size(); ++i) gqa_err = std::max(gqa_err, std::fabs(got_bat[i] - ref_out[i]));
+        check(gqa_err < 1e-6f, "Batched DFlash-2 Target QKV Prep + WMMA FA2 (B=3, T=16) bit-exact vs B=1", gqa_err);
+
+        // 10b. Batched DFlash-2 Selector Walk (B=3) vs single-sequence selector walk
+        const int M = 15, K = 16, R = 256, V_sel = 1024;
+        std::vector<int32_t> cids(B * M * K);
+        std::vector<float> unary(B * M * K), hproj(B * M * R);
+        std::vector<uint16_t> pred_cb(V_sel * R), succ_cb(V_sel * R);
+        auto to_bf16 = [](float x) {
+            uint32_t b; std::memcpy(&b, &x, 4);
+            return static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
+        };
+        for (int i = 0; i < B * M * K; ++i) { cids[i] = static_cast<int32_t>(rng() % V_sel); unary[i] = rbf16(dist(rng)); }
+        for (auto& v : hproj) v = rbf16(0.5f * dist(rng));
+        for (auto& v : pred_cb) v = to_bf16(0.25f * dist(rng));
+        for (auto& v : succ_cb) v = to_bf16(0.25f * dist(rng));
+        int32_t anchors[3] = {19, 412, 887};
+        float temps[3] = {0.0f, 0.7f, 0.0f};
+        uint64_t seeds[3] = {42ULL, 1337ULL, 9999ULL};
+
+        int32_t *dcids, *danc, *dd_ref, *dd_bat;
+        float *dun, *dhp, *dtemp, *dsc_ref, *dsc_bat;
+        uint64_t *dseed;
+        uint16_t *dpcb, *dscb;
+        ROQ_HIP_CHECK(hipMalloc(&dcids, cids.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dun, unary.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dhp, hproj.size() * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dpcb, pred_cb.size() * 2));
+        ROQ_HIP_CHECK(hipMalloc(&dscb, succ_cb.size() * 2));
+        ROQ_HIP_CHECK(hipMalloc(&danc, B * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dtemp, B * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dseed, B * 8));
+        ROQ_HIP_CHECK(hipMalloc(&dd_ref, B * M * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dd_bat, B * M * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dsc_ref, B * M * K * 4));
+        ROQ_HIP_CHECK(hipMalloc(&dsc_bat, B * M * K * 4));
+        ROQ_HIP_CHECK(hipMemcpy(dcids, cids.data(), cids.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dun, unary.data(), unary.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dhp, hproj.data(), hproj.size() * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dpcb, pred_cb.data(), pred_cb.size() * 2, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dscb, succ_cb.data(), succ_cb.size() * 2, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(danc, anchors, B * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dtemp, temps, B * 4, hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMemcpy(dseed, seeds, B * 8, hipMemcpyHostToDevice));
+
+        for (int b = 0; b < B; ++b) {
+            launch_mg_dflash2_selector_walk(dcids + b * M * K, dun + b * M * K, dhp + b * M * R,
+                                            dpcb, dscb, anchors[b], nullptr, M, K, R, V_sel,
+                                            temps[b], seeds[b], dd_ref + b * M, dsc_ref + b * M * K, stream);
+        }
+        launch_mg_dflash2_selector_walk_batch(dcids, dun, dhp, dpcb, dscb, danc, dtemp, dseed,
+                                              B, M, K, R, V_sel, dd_bat, dsc_bat, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<int32_t> dr1(B * M), dr2(B * M);
+        std::vector<float> sc1(B * M * K), sc2(B * M * K);
+        ROQ_HIP_CHECK(hipMemcpy(dr1.data(), dd_ref, dr1.size() * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(dr2.data(), dd_bat, dr2.size() * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(sc1.data(), dsc_ref, sc1.size() * 4, hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(sc2.data(), dsc_bat, sc2.size() * 4, hipMemcpyDeviceToHost));
+        float sb_err = (dr1 == dr2) ? 0.0f : 1e6f;
+        for (size_t i = 0; i < sc1.size(); ++i) sb_err = std::max(sb_err, std::fabs(sc1[i] - sc2[i]));
+        check(sb_err < 1e-6f, "Batched DFlash-2 Selector Walk (B=3, mixed greedy+stoch) bit-exact vs B=1", sb_err);
+
+        for (int b = 0; b < B; ++b) { kv_ref[b].free_all(0); kv_bat[b].free_all(0); }
+        (void)hipFree(dv_cat); (void)hipFree(do_bat); (void)hipFree(d_pos); (void)hipFree(d_cap);
+        (void)hipFree(d_kp); (void)hipFree(d_vp); (void)hipFree(d_ks); (void)hipFree(d_vs);
+        (void)hipFree(dcids); (void)hipFree(dun); (void)hipFree(dhp); (void)hipFree(dpcb); (void)hipFree(dscb);
+        (void)hipFree(danc); (void)hipFree(dtemp); (void)hipFree(dseed);
+        (void)hipFree(dd_ref); (void)hipFree(dd_bat); (void)hipFree(dsc_ref); (void)hipFree(dsc_bat);
+    }
+
     ROQ_HIP_CHECK(hipStreamDestroy(stream));
     printf("\nAll Muse-Glimmer gfx1201 HIP kernel tests PASSED!\n");
     return 0;

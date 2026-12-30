@@ -321,4 +321,115 @@ void launch_hy4_dfly_conf_score(const float* d_h_slot, const float* d_low, float
                                 const float* d_conf_w, const float* d_conf_b,
                                 float* d_out_prob, int H, int rank, hipStream_t stream);
 
+// ============================================================================
+// 21. Batched Decode & Batched DFly2.1 Speculative Kernels (B = 1..16, T = B*V <= 64)
+//     100% AMD RDNA 4 (gfx1201) Native Wave32 / WMMA (SCR=0B, SPILL=0)
+// ============================================================================
+
+void launch_hy4_split_q_mrope_batch(const float* d_q_full, float* d_q_nope, float* d_q_rot,
+                                    int B, int V, int local_h, int nope_dim, int rope_dim,
+                                    float rope_theta, const int32_t* d_seq_rope_pos,
+                                    hipStream_t stream);
+
+void launch_hy4_mrope_interleaved_batch(float* d_x, int B, int V, int n_heads,
+                                        int head_dim, int rope_dim, float rope_theta,
+                                        const int32_t* d_seq_rope_pos, hipStream_t stream);
+
+void launch_hy4_kv_norm_mrope_write_batch(const float* d_kv_raw, const float* d_kv_a_norm,
+                                          uint8_t* const* d_ckv_fp8_ptrs,
+                                          uint8_t* const* d_ckv_sc_ptrs,
+                                          uint16_t* const* d_ckv_bf16_ptrs,
+                                          uint16_t* const* d_krot_ptrs,
+                                          const int32_t* d_seq_kv_cap,
+                                          const int32_t* d_seq_kv_pos,
+                                          const int32_t* d_seq_rope_pos,
+                                          int B, int V, bool is_ring, bool use_fp8,
+                                          int kv_lora_rank, int rope_dim,
+                                          float rope_theta, float rms_eps,
+                                          hipStream_t stream);
+
+void launch_hy4_indexer_pool_and_store_batch(const float* d_tok_keys,
+                                             const float* d_w_val,
+                                             const float* d_w_gate,
+                                             const float* d_pos_bias,
+                                             const float* d_key_norm,
+                                             uint16_t* const* d_k_groups_ptrs,
+                                             float* const* d_tail_keys_ptrs,
+                                             int32_t* const* d_tail_pos3_ptrs,
+                                             float* const* d_recent_keys_ptrs,
+                                             int32_t* const* d_recent_pos3_ptrs,
+                                             const int32_t* d_cap_groups,
+                                             const int32_t* d_seq_kv_pos,
+                                             const int32_t* d_seq_rope_pos,
+                                             int B, int V,
+                                             float rope_theta, float rms_eps,
+                                             hipStream_t stream);
+
+void launch_hy4_indexer_restore_tail_batch(float* const* d_recent_keys_ptrs,
+                                           int32_t* const* d_recent_pos3_ptrs,
+                                           float* const* d_tail_keys_ptrs,
+                                           int32_t* const* d_tail_pos3_ptrs,
+                                           const int32_t* d_new_pos,
+                                           int B, int num_dsa, hipStream_t stream);
+
+void launch_hy4_indexer_score_and_select_batch(const float* d_q_ix,
+                                               const float* d_head_w,
+                                               const uint16_t* const* d_k_groups_ptrs,
+                                               float* d_scores_scratch,
+                                               int32_t* d_topk_tokens,
+                                               const int32_t* d_seq_kv_pos,
+                                               int B, int V, int max_groups_to_score,
+                                               int n_heads, int head_dim, int index_topk,
+                                               int max_groups_stride, hipStream_t stream);
+
+void launch_hy4_mla_absorbed_attn_batch(const float* d_q_abs,
+                                        const float* d_q_rot,
+                                        const float* d_sinks,
+                                        const uint8_t* const* d_ckv_fp8_ptrs,
+                                        const uint8_t* const* d_ckv_sc_ptrs,
+                                        const uint16_t* const* d_ckv_bf16_ptrs,
+                                        const uint16_t* const* d_krot_ptrs,
+                                        const int32_t* d_seq_kv_cap,
+                                        const int32_t* d_seq_kv_pos,
+                                        const int32_t* d_topk_tokens,
+                                        int index_topk,
+                                        float* d_o_lat,
+                                        float* d_split_scratch,
+                                        int B, int V, bool is_ring, bool use_fp8,
+                                        int local_h, int kv_lora_rank, int rope_dim,
+                                        int sliding_window, float softmax_scale,
+                                        int max_q_pos, hipStream_t stream,
+                                        bool explicit_topk = false);
+
+void launch_hy4_dfly_fuse012_cat_batch(const float* d_dfly_hidden,
+                                       const float* const* d_target_h_ptrs,
+                                       const float* d_enorm_w, const float* d_hnorm_w,
+                                       float* d_cat6144, int B, int query_width,
+                                       int H, float rms_eps, hipStream_t stream);
+
+void launch_hy4_dfly_fuse012_add_batch(float* d_dfly_hidden, const float* d_fused,
+                                       const float* d_gate, const float* d_gate1, const float* d_gate2,
+                                       int B, int query_width, int H, hipStream_t stream);
+
+void launch_hy4_dfly_build_topk_batch(const int32_t* const* d_state_topk_ptrs,
+                                      int32_t* d_out_topk_all,
+                                      const int32_t* d_seq_kv_pos,
+                                      int B, int num_layers, int query_width,
+                                      int target_topk, int draft_topk_stride,
+                                      hipStream_t stream);
+
+void launch_hy4_dfly_lc_cat_batch(const float* d_dfly_hidden, const float* d_prev_emb,
+                                  const float* d_hidden_norm_w, const float* d_embed_norm_w,
+                                  float* d_cat6144, int B, int query_width, int step,
+                                  int H, float rms_eps, hipStream_t stream);
+
+void launch_hy4_dfly_lc_add_argmax_batch(const float* d_base_logits,
+                                         const void* d_out_proj, Codec out_codec,
+                                         const float* d_low, float slot_scale,
+                                         int B, int query_width, int step,
+                                         int V_local, int rank,
+                                         float* d_blk_vals, int32_t* d_blk_idx,
+                                         float* d_out_val, int32_t* d_out_idx,
+                                         hipStream_t stream);
+
 } // namespace roq

@@ -213,6 +213,8 @@ void SequenceState::ensure_mtp_snapshots(const Qwen4Config& cfg) {
         ROQ_HIP_CHECK(hipMemcpy(rank[r].d_gdn_conv_snap_ptrs, rank[r].d_gdn_conv_snaps.data(), num_gdn * sizeof(float*), hipMemcpyHostToDevice));
         ROQ_HIP_CHECK(hipMemcpy(rank[r].d_gdn_ssm_ptrs,       rank[r].d_gdn_ssm.data(),        num_gdn * sizeof(float*), hipMemcpyHostToDevice));
         ROQ_HIP_CHECK(hipMemcpy(rank[r].d_gdn_ssm_snap_ptrs,  rank[r].d_gdn_ssm_snaps.data(),  num_gdn * sizeof(float*), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&rank[r].d_mtp_last_hidden,   static_cast<size_t>(cfg.hc_hidden_size()) * sizeof(float)));
+        ROQ_HIP_CHECK(hipMemset(rank[r].d_mtp_last_hidden, 0, static_cast<size_t>(cfg.hc_hidden_size()) * sizeof(float)));
         rank[r].mtp_snaps_allocated = true;
     }
 }
@@ -260,6 +262,7 @@ void SequenceState::free_all() {
         if (rank[r].d_gdn_conv_snap_ptrs) { (void)hipFree(rank[r].d_gdn_conv_snap_ptrs); rank[r].d_gdn_conv_snap_ptrs = nullptr; }
         if (rank[r].d_gdn_ssm_ptrs)       { (void)hipFree(rank[r].d_gdn_ssm_ptrs);       rank[r].d_gdn_ssm_ptrs = nullptr; }
         if (rank[r].d_gdn_ssm_snap_ptrs)  { (void)hipFree(rank[r].d_gdn_ssm_snap_ptrs);  rank[r].d_gdn_ssm_snap_ptrs = nullptr; }
+        if (rank[r].d_mtp_last_hidden)    { (void)hipFree(rank[r].d_mtp_last_hidden);    rank[r].d_mtp_last_hidden = nullptr; }
         rank[r].mtp_snaps_allocated = false;
         for (auto& kv : rank[r].qsa_kv) kv.free();
         rank[r].qsa_kv.clear();
@@ -320,8 +323,8 @@ void RankWorkspace::allocate(int max_t, int local_vocab, int dev) {
 
     alloc_i(d_decode_tok, 64);
     alloc_i(d_decode_pos, 64);
-    alloc_f(d_argmax_vals, 16 * 2048);
-    alloc_i(d_argmax_idx, 16 * 2048);
+    alloc_f(d_argmax_vals, 48 * 2048);
+    alloc_i(d_argmax_idx, 48 * 2048);
     alloc_f(d_rlogits, 2048);
     alloc_i(d_dedup, 1024);
     ROQ_HIP_CHECK(hipMalloc(&d_grid_bar, 4 * sizeof(uint32_t)));
@@ -335,6 +338,14 @@ void RankWorkspace::allocate(int max_t, int local_vocab, int dev) {
     ROQ_HIP_CHECK(hipMalloc(&d_batch_gdn_ptrs, 60 * 64 * sizeof(float*)));
     ROQ_HIP_CHECK(hipHostMalloc(&h_batch_gdn_ptrs, 60 * 64 * sizeof(float*), hipHostMallocDefault));
     topk_sc.allocate(dev);
+    alloc_f(d_mtp_h_batch,   static_cast<size_t>(8) * 8192);
+    alloc_f(d_spec_inv_temp, 48);
+    alloc_f(d_spec_blk_max,  48 * 64);
+    alloc_f(d_spec_blk_sum,  48 * 64);
+    alloc_f(d_spec_out_vals, 48 * 64);
+    alloc_i(d_spec_out_idx,  48 * 64);
+    alloc_f(d_spec_out_max,  48);
+    alloc_f(d_spec_out_sum,  48);
 }
 
 void RankWorkspace::free_on(int dev) {
@@ -355,6 +366,8 @@ void RankWorkspace::free_on(int dev) {
     f(d_batch_gdn_ptrs);
     if (h_batch_gdn_ptrs) { (void)hipHostFree(h_batch_gdn_ptrs); h_batch_gdn_ptrs = nullptr; }
     topk_sc.free_all(dev);
+    f(d_mtp_h_batch); f(d_spec_inv_temp); f(d_spec_blk_max); f(d_spec_blk_sum);
+    f(d_spec_out_vals); f(d_spec_out_idx); f(d_spec_out_max); f(d_spec_out_sum);
     max_tokens = 0;
 }
 

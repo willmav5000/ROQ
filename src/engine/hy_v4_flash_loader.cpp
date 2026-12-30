@@ -518,11 +518,13 @@ void Hy4ScratchGPU::allocate(const HyV4FlashConfig& cfg, int tp, int max_tok,
     alloc(d_engram_keys,  static_cast<size_t>(max_tok) * hc * H);
     alloc(d_engram_val,   static_cast<size_t>(max_tok) * H);
     alloc(d_ple_mask,     static_cast<size_t>(max_tok));
-    alloc(d_engram_t1_all, static_cast<size_t>(4) * 8 * engram_dim);
-    for (int s = 0; s < 4; ++s) d_engram_t1_slots[s] = d_engram_t1_all + static_cast<size_t>(s) * 8 * engram_dim;
-    ROQ_HIP_CHECK(hipHostMalloc(&h_engram_pin, static_cast<size_t>(4) * max_tok * engram_dim * sizeof(float)));
+    alloc(d_engram_t1_all, static_cast<size_t>(4) * 64 * engram_dim);
+    for (int s = 0; s < 4; ++s) d_engram_t1_slots[s] = d_engram_t1_all + static_cast<size_t>(s) * 64 * engram_dim;
+    ROQ_HIP_CHECK(hipHostMalloc(&h_engram_pin, static_cast<size_t>(4) * std::max(max_tok, 64) * engram_dim * sizeof(float)));
     ROQ_HIP_CHECK(hipHostMalloc(&h_io_pin, sizeof(Hy4DecodeIoPin)));
     std::memset(h_io_pin, 0, sizeof(Hy4DecodeIoPin));
+    ROQ_HIP_CHECK(hipHostMalloc(&h_batch_pin, sizeof(Hy4BatchIoPin)));
+    std::memset(h_batch_pin, 0, sizeof(Hy4BatchIoPin));
 
     alloc(d_q_resid,     static_cast<size_t>(max_tok) * cfg.q_lora_rank);
     alloc(d_q_full,      static_cast<size_t>(max_tok) * max_loc_h * cfg.qk_head_dim());
@@ -563,39 +565,59 @@ void Hy4ScratchGPU::allocate(const HyV4FlashConfig& cfg, int tp, int max_tok,
         ROQ_HIP_CHECK(hipHostMalloc(&h_st_pin, h_st_pin_cap));
     }
 
-    logits_rows_max = std::min(max_tok, 16);
+    logits_rows_max = std::min(max_tok, 64);
     alloc(d_logits,      static_cast<size_t>(logits_rows_max) * v_loc);
-    alloc(d_lm_blk_vals, 16 * 2048);
-    alloc(d_lm_blk_idx,  16 * 2048);
+    alloc(d_lm_blk_vals, static_cast<size_t>(64) * 2048);
+    alloc(d_lm_blk_idx,  static_cast<size_t>(64) * 2048);
     alloc(d_argmax_val,  64);
     alloc(d_argmax_idx,  64);
     topk_sc.allocate(dev);
-    alloc(d_v_topk_blk_max,  8 * 64);
-    alloc(d_v_topk_blk_sum,  8 * 64);
-    alloc(d_v_topk_out_vals, 8 * 64);
-    alloc(d_v_topk_out_idx,  8 * 64);
-    alloc(d_v_topk_out_max,  8);
-    alloc(d_v_topk_out_sum,  8);
+    alloc(d_v_inv_temp,      64);
+    alloc(d_v_topk_blk_max,  static_cast<size_t>(64) * 64);
+    alloc(d_v_topk_blk_sum,  static_cast<size_t>(64) * 64);
+    alloc(d_v_topk_out_vals, static_cast<size_t>(64) * 64);
+    alloc(d_v_topk_out_idx,  static_cast<size_t>(64) * 64);
+    alloc(d_v_topk_out_max,  64);
+    alloc(d_v_topk_out_sum,  64);
 
-    // DFly2.1 Speculative Block-Drafting & Verify Capture scratch (< 1 MB/GPU!)
+    // DFly2.1 Speculative Block-Drafting & Batched Verify Capture scratch (B = 1..8, T <= 64)
     const int n_prod = std::max(1, std::min(5, cfg.dfly_num_hidden_layers));
     const int qw     = std::max(1, cfg.dfly_query_width());
     const int dst_k  = cfg.dfly_draft_topk_stride();
-    alloc(d_dfly_hidden,          static_cast<size_t>(8) * H);
-    alloc(d_dfly_cat6144,         static_cast<size_t>(2) * H);
-    alloc(d_dfly_fused,           static_cast<size_t>(H));
-    alloc(d_dfly_lc_g,            static_cast<size_t>(std::max(1, cfg.dfly_logit_correction_intermediate_size)));
-    alloc(d_dfly_lc_u,            static_cast<size_t>(std::max(1, cfg.dfly_logit_correction_intermediate_size)));
-    alloc(d_dfly_lc_low,          static_cast<size_t>(std::max(256, cfg.dfly_logit_correction_rank)));
-    alloc(d_dfly_prev_emb,        static_cast<size_t>(H));
-    alloc(d_dfly_target_h_all,    static_cast<size_t>(8) * H);
-    alloc(d_dfly_conf_prob,       1);
-    alloc(d_dfly_verify_topk_all, static_cast<size_t>(n_prod) * 8 * cfg.index_topk);
-    alloc(d_dfly_draft_topk_all,  static_cast<size_t>(n_prod) * qw * dst_k);
+    alloc(d_dfly_hidden,          static_cast<size_t>(64) * H);
+    alloc(d_dfly_cat6144,         static_cast<size_t>(8) * 2 * H);
+    alloc(d_dfly_fused,           static_cast<size_t>(8) * H);
+    alloc(d_dfly_lc_g,            static_cast<size_t>(8) * std::max(1, cfg.dfly_logit_correction_intermediate_size));
+    alloc(d_dfly_lc_u,            static_cast<size_t>(8) * std::max(1, cfg.dfly_logit_correction_intermediate_size));
+    alloc(d_dfly_lc_low,          static_cast<size_t>(8) * std::max(256, cfg.dfly_logit_correction_rank));
+    alloc(d_dfly_prev_emb,        static_cast<size_t>(8) * H);
+    alloc(d_dfly_target_h_all,    static_cast<size_t>(64) * H);
+    alloc(d_dfly_conf_prob,       8);
+    alloc(d_dfly_verify_topk_all, static_cast<size_t>(n_prod) * 64 * cfg.index_topk);
+    alloc(d_dfly_draft_topk_all,  static_cast<size_t>(n_prod) * 8 * qw * dst_k);
     for (int i = 0; i < 5; ++i) {
-        d_dfly_verify_topk[i] = (i < n_prod) ? (d_dfly_verify_topk_all + static_cast<size_t>(i) * 8 * cfg.index_topk) : nullptr;
-        d_dfly_draft_topk[i]  = (i < n_prod) ? (d_dfly_draft_topk_all  + static_cast<size_t>(i) * qw * dst_k) : nullptr;
+        d_dfly_verify_topk[i] = (i < n_prod) ? (d_dfly_verify_topk_all + static_cast<size_t>(i) * 64 * cfg.index_topk) : nullptr;
+        d_dfly_draft_topk[i]  = (i < n_prod) ? (d_dfly_draft_topk_all  + static_cast<size_t>(i) * 8 * qw * dst_k) : nullptr;
     }
+
+    // Batched decode / batched DFly2.1 pointer tables & per-sequence metadata
+    alloc(d_b_seq_kv_pos,           Hy4BatchIoPin::kMaxB);
+    alloc(d_b_seq_rope_pos,         Hy4BatchIoPin::kMaxB);
+    alloc(d_b_seq_kv_cap,           Hy4BatchIoPin::kMaxB);
+    alloc(d_b_seq_swa_cap,          Hy4BatchIoPin::kMaxB);
+    alloc(d_b_seq_ix_cap,           Hy4BatchIoPin::kMaxB);
+    alloc(d_b_new_pos,              Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ckv_fp8_ptrs,         Hy4BatchIoPin::kMaxLayers * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ckv_sc_ptrs,          Hy4BatchIoPin::kMaxLayers * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ckv_bf16_ptrs,        Hy4BatchIoPin::kMaxLayers * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_krot_ptrs,            Hy4BatchIoPin::kMaxLayers * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ix_kg_ptrs,           Hy4BatchIoPin::kMaxDsa * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ix_tk_ptrs,           Hy4BatchIoPin::kMaxDsa * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ix_tp_ptrs,           Hy4BatchIoPin::kMaxDsa * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ix_rk_ptrs,           Hy4BatchIoPin::kMaxDsa * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_ix_rp_ptrs,           Hy4BatchIoPin::kMaxDsa * Hy4BatchIoPin::kMaxB);
+    alloc(d_b_dfly_target_h_ptrs,   Hy4BatchIoPin::kMaxSpecB);
+    alloc(d_b_dfly_state_topk_ptrs, Hy4BatchIoPin::kMaxProd * Hy4BatchIoPin::kMaxSpecB);
 }
 
 void Hy4ScratchGPU::ensure_ix_scores(int rows, int max_groups, int dev) {
@@ -618,6 +640,7 @@ void Hy4ScratchGPU::free_all(int dev) {
     for (int s = 0; s < 4; ++s) d_engram_t1_slots[s] = nullptr;
     if (h_engram_pin) { (void)hipHostFree(h_engram_pin); h_engram_pin = nullptr; }
     if (h_io_pin)     { (void)hipHostFree(h_io_pin);     h_io_pin     = nullptr; }
+    if (h_batch_pin)  { (void)hipHostFree(h_batch_pin);  h_batch_pin  = nullptr; }
     ff(d_q_resid); ff(d_q_full); ff(d_q_nope); ff(d_q_rot); ff(d_q_abs);
     ff(d_kv_raw); ff(d_ckv); ff(d_krot); ff(d_gate); ff(d_o_lat); ff(d_attn_out); ff(d_mla_split);
     ff(d_ix_q); ff(d_ix_k); ff(d_ix_w); ff(d_ix_scores); ff(d_topk_tokens);
@@ -627,6 +650,7 @@ void Hy4ScratchGPU::free_all(int dev) {
     if (h_st_pin) { (void)hipHostFree(h_st_pin); h_st_pin = nullptr; h_st_pin_cap = 0; }
     ff(d_logits); ff(d_lm_blk_vals); ff(d_lm_blk_idx); ff(d_argmax_val); ff(d_argmax_idx);
     topk_sc.free_all(dev);
+    ff(d_v_inv_temp);
     ff(d_v_topk_blk_max); ff(d_v_topk_blk_sum); ff(d_v_topk_out_vals); ff(d_v_topk_out_idx);
     ff(d_v_topk_out_max); ff(d_v_topk_out_sum);
     ff(d_dfly_hidden); ff(d_dfly_cat6144); ff(d_dfly_fused);
@@ -634,6 +658,10 @@ void Hy4ScratchGPU::free_all(int dev) {
     ff(d_dfly_target_h_all); ff(d_dfly_conf_prob);
     ff(d_dfly_verify_topk_all); ff(d_dfly_draft_topk_all);
     for (int i = 0; i < 5; ++i) { d_dfly_verify_topk[i] = nullptr; d_dfly_draft_topk[i] = nullptr; }
+    ff(d_b_seq_kv_pos); ff(d_b_seq_rope_pos); ff(d_b_seq_kv_cap); ff(d_b_seq_swa_cap); ff(d_b_seq_ix_cap); ff(d_b_new_pos);
+    ff(d_b_ckv_fp8_ptrs); ff(d_b_ckv_sc_ptrs); ff(d_b_ckv_bf16_ptrs); ff(d_b_krot_ptrs);
+    ff(d_b_ix_kg_ptrs); ff(d_b_ix_tk_ptrs); ff(d_b_ix_tp_ptrs); ff(d_b_ix_rk_ptrs); ff(d_b_ix_rp_ptrs);
+    ff(d_b_dfly_target_h_ptrs); ff(d_b_dfly_state_topk_ptrs);
     max_tokens = ix_scores_rows = ix_scores_cap = logits_rows_max = 0;
 }
 

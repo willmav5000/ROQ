@@ -104,6 +104,22 @@ void launch_m5_gdp_forward_batch(const float* d_qkvg,         // [B, local_h*772
                                  int B, int local_heads, float eps, float decay_lb,
                                  hipStream_t stream);
 
+// Speculative-batched V-step GDP forward across B independent sequences with per-step O(1) snapshots!
+void launch_m5_gdp_forward_spec_batch(const float* d_qkvg,          // [B * V, local_h*772]
+                                      const float* d_conv_q,
+                                      const float* d_conv_k,
+                                      const float* d_conv_v,
+                                      const float* d_A_log,
+                                      const float* d_dt_bias,
+                                      const float* d_o_norm,
+                                      float* const* d_S_ptrs,       // [B] per-seq S state ptrs
+                                      float* const* d_conv_ptrs,    // [B] per-seq conv state ptrs
+                                      float* const* d_S_snap_ptrs,  // [B] per-seq S snapshot ptrs ([V, local_h, 64, 128])
+                                      float* const* d_conv_snap_ptrs,// [B] per-seq conv snapshot ptrs ([V, local_h, 3, 704])
+                                      float* d_y_out,               // [B * V, local_h*64]
+                                      int B, int V, int local_heads, float eps, float decay_lb,
+                                      hipStream_t stream);
+
 // ============================================================================
 // 3. NoPE DeepSeek Sparse Attention (DSA MQA: 16Q/1KV, head_dim=256) + Indexer
 // ============================================================================

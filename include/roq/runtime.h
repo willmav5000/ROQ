@@ -195,6 +195,7 @@ struct SequenceState : public ISequenceState {
         float** d_gdn_conv_snap_ptrs = nullptr;
         float** d_gdn_ssm_ptrs = nullptr;
         float** d_gdn_ssm_snap_ptrs = nullptr;
+        float*  d_mtp_last_hidden = nullptr; // [8192] GPU-resident pre-mixer hidden for batched MTP!
     };
     RankState rank[2];
     int32_t ple_prev_tokens[2] = {248044, 248044}; // eos_token_id
@@ -277,6 +278,14 @@ struct RankWorkspace {
     float**  d_batch_gdn_ptrs = nullptr; // [60 * 64] batched conv+ssm ptr table (30 KB)
     float**  h_batch_gdn_ptrs = nullptr; // pinned [60 * 64]
     TopKScratchGPU topk_sc;
+    float*   d_mtp_h_batch    = nullptr; // [8 * 8192] batched MTP hidden state
+    float*   d_spec_inv_temp  = nullptr; // [48] per-row inv_temp for batched MTP stochastic verify
+    float*   d_spec_blk_max   = nullptr; // [48 * 64]
+    float*   d_spec_blk_sum   = nullptr; // [48 * 64]
+    float*   d_spec_out_vals  = nullptr; // [48 * 64]
+    int32_t* d_spec_out_idx   = nullptr; // [48 * 64]
+    float*   d_spec_out_max   = nullptr; // [48]
+    float*   d_spec_out_sum   = nullptr; // [48]
 
     void allocate(int max_t, int local_vocab, int dev);
     void free_on(int dev);
@@ -380,6 +389,14 @@ public:
     void decode_batch_greedy(const std::vector<int32_t>& tokens,
                              std::vector<ISequenceState*>& states,
                              std::vector<int32_t>& out_next_tokens) override;
+    int max_spec_batch_size() const override { return has_mtp() ? 8 : 0; }
+    void prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
+                          ISequenceState& state,
+                          std::vector<float>& out_logits,
+                          int checkpoint_rel_pos = -1) override;
+    void decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
+                           int mtp_steps,
+                           std::vector<SpecBatchSeqResult>& out_results) override;
     void destroy_decode_graphs() override;
     double estimate_kv_vram_gb(int target_ctx, KVCodec kvc) const override;
 

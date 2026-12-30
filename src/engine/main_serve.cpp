@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Will Mather
 // SPDX-License-Identifier: Apache-2.0
 
+#include "roq/engine_common.h"
 #include "roq/json.h"
 #include "roq/lfm_multimodal.h"
 #include "roq/model_registry.h"
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -599,8 +601,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     ::listen(server_fd, 128);
+    const int max_spec_b = (use_mtp && engine->has_mtp()) ? engine->max_spec_batch_size() : 0;
+    const bool use_spec_batch = (max_spec_b >= 2);
     std::string mtp_banner = (use_mtp && engine->has_mtp())
-                                 ? ("ON(k=" + std::to_string(mtp_steps) + ")")
+                                 ? (use_spec_batch
+                                        ? ("ON(k=" + std::to_string(mtp_steps) + ", B=1.." + std::to_string(max_spec_b) + ")")
+                                        : ("ON(k=" + std::to_string(mtp_steps) + ")"))
                                  : "OFF";
     std::string cache_banner = (prefix_cache_slots > 0)
                                    ? ("ON(" + std::to_string(prefix_cache_slots) + " slots)")
@@ -635,6 +641,7 @@ int main(int argc, char** argv) {
         int max_tokens = 256;
         float temp = 0.0f;
         float top_p = 0.95f;
+        uint64_t rng_seed = 42ULL;
         bool stream = false;
         bool thinking_on = false;
 
@@ -1395,10 +1402,10 @@ int main(int argc, char** argv) {
                     bool solo_mtp = (use_mtp && engine->has_mtp() && active.empty() && pending_q.empty());
                     lk.unlock();
 
-                    // Multimodal (image/video/audio I/O), stochastic temperature, or solo MTP requests
+                    // Multimodal (image/video/audio I/O), or stochastic/solo-MTP when batched spec is unavailable
                     const bool has_media = (!req->images.empty() || !req->videos.empty() ||
                                             !req->audio_clips.empty() || req->want_audio_out);
-                    if (has_media || req->temp > 1e-4f || solo_mtp) {
+                    if (has_media || (!use_spec_batch && (req->temp > 1e-4f || solo_mtp))) {
                         GenMetrics gm{};
                         if (req->stream) ensure_sse_headers(*req);
                         auto cb = [&](int32_t id) { emit_token(*req, id); ++req->generated; };
@@ -1434,15 +1441,22 @@ int main(int argc, char** argv) {
                         release_state(std::move(req->state), std::move(req->fed_tokens));
                     } else {
                         // Prefill (with prefix KV cache reuse!) & admit into continuous-batching active pool
+                        // Supports BOTH plain greedy continuous batching AND batched speculative decoding (greedy + stochastic)!
                         int cached_len = 0;
-                        req->state = acquire_state(req->prompt_ids, false, cached_len);
+                        req->state = acquire_state(req->prompt_ids, use_spec_batch, cached_len);
                         int P = static_cast<int>(req->prompt_ids.size());
                         int pf_toks = std::max(1, P - cached_len);
                         int cp = (req->checkpoint_pos > cached_len && req->checkpoint_pos < P) ? req->checkpoint_pos : P;
 
                         auto tp0 = std::chrono::steady_clock::now();
                         bool deferred_cp = false;
-                        if (cp < P) {
+                        if (use_spec_batch) {
+                            std::vector<int32_t> suffix(req->prompt_ids.begin() + cached_len, req->prompt_ids.end());
+                            int cp_rel = (cp < P) ? (cp - cached_len) : -1;
+                            engine->prefill_for_spec(suffix, *req->state, logits, cp_rel);
+                            deferred_cp = (cp_rel < 0);
+                            req->mtp_used = true;
+                        } else if (cp < P) {
                             std::vector<int32_t> p1(req->prompt_ids.begin() + cached_len, req->prompt_ids.begin() + cp);
                             engine->forward(p1, *req->state, logits, false);
                             req->state->save_checkpoint();
@@ -1454,9 +1468,15 @@ int main(int argc, char** argv) {
                             deferred_cp = true;
                         }
                         int32_t tok0 = 0;
-                        float bv = logits[0];
-                        for (int v = 1; v < meta.vocab_size; ++v) {
-                            if (logits[v] > bv) { bv = logits[v]; tok0 = v; }
+                        if (req->temp <= 1e-4f) {
+                            float bv = logits[0];
+                            for (int v = 1; v < meta.vocab_size; ++v) {
+                                if (logits[v] > bv) { bv = logits[v]; tok0 = v; }
+                            }
+                        } else {
+                            std::mt19937 rng0(static_cast<uint32_t>(req->rng_seed));
+                            req->rng_seed = req->rng_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                            tok0 = sample_token_logits(logits, req->temp, req->top_p, rng0);
                         }
                         auto tp1 = std::chrono::steady_clock::now();
                         req->cached_tokens = cached_len;
@@ -1487,35 +1507,97 @@ int main(int argc, char** argv) {
             if (active.empty()) continue;
 
             // 2. Step ALL active requests simultaneously via ONE shared weight pass!
-            const int cur_batch = static_cast<int>(active.size());
-            std::vector<int32_t> step_toks(active.size());
-            std::vector<ISequenceState*> step_states(active.size());
-            std::vector<int32_t> next_toks;
-            for (size_t i = 0; i < active.size(); ++i) {
-                if (cur_batch > active[i]->peak_batch) active[i]->peak_batch = cur_batch;
-                step_toks[i] = active[i]->last_tok;
-                step_states[i] = active[i]->state.get();
-                active[i]->fed_tokens.push_back(active[i]->last_tok);
-            }
-            engine->decode_batch_greedy(step_toks, step_states, next_toks);
+            if (use_spec_batch) {
+                std::vector<std::unique_ptr<ServeRequest>> keep;
+                keep.reserve(active.size());
+                for (size_t off = 0; off < active.size(); off += static_cast<size_t>(max_spec_b)) {
+                    const size_t slen = std::min<size_t>(static_cast<size_t>(max_spec_b), active.size() - off);
+                    std::vector<SpecBatchSeqInput> spec_in(slen);
+                    for (size_t i = 0; i < slen; ++i) {
+                        auto& r = *active[off + i];
+                        if (static_cast<int>(slen) > r.peak_batch) r.peak_batch = static_cast<int>(slen);
+                        spec_in[i].state       = r.state.get();
+                        spec_in[i].last_tok    = r.last_tok;
+                        spec_in[i].max_emit    = std::max(1, r.max_tokens - r.generated);
+                        spec_in[i].temperature = r.temp;
+                        spec_in[i].top_p       = r.top_p;
+                        spec_in[i].rng_seed    = r.rng_seed;
+                        spec_in[i].eos_id      = -1;
+                    }
+                    std::vector<SpecBatchSeqResult> spec_out;
+                    engine->decode_batch_spec(spec_in, mtp_steps, spec_out);
 
-            // 3. Stream deltas & retire completed requests immediately!
-            std::vector<std::unique_ptr<ServeRequest>> keep;
-            keep.reserve(active.size());
-            for (size_t i = 0; i < active.size(); ++i) {
-                auto& r = *active[i];
-                int32_t nt = next_toks[i];
-                r.last_tok = nt;
-                ++r.generated;
-                emit_token(r, nt);
-                if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
-                    finish_request(r);
-                    release_state(std::move(r.state), std::move(r.fed_tokens));
-                } else {
-                    keep.push_back(std::move(active[i]));
+                    for (size_t i = 0; i < slen; ++i) {
+                        auto& r = *active[off + i];
+                        const auto& res = spec_out[i];
+                        r.mtp_used = true;
+                        r.mtp_drafted += res.drafted;
+                        r.mtp_accepted += res.accepted;
+                        if (res.drafted > 0) r.mtp_verify_steps += 1;
+                        r.mtp_accept_rate = (r.mtp_drafted > 0)
+                                                ? (static_cast<double>(r.mtp_accepted) / r.mtp_drafted)
+                                                : 0.0;
+                        r.rng_seed = r.rng_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+
+                        const size_t fed_before = r.fed_tokens.size();
+                        r.fed_tokens.insert(r.fed_tokens.end(), res.fed_tokens.begin(), res.fed_tokens.end());
+
+                        for (size_t j = 0; j < res.tokens.size(); ++j) {
+                            const int32_t nt = res.tokens[j];
+                            r.last_tok = nt;
+                            ++r.generated;
+                            emit_token(r, nt);
+                            if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
+                                if (j + 1 < res.tokens.size()) {
+                                    const int trunc_pos = static_cast<int>(fed_before + j + 1);
+                                    if (r.state->truncate_to(trunc_pos)) {
+                                        r.fed_tokens.resize(static_cast<size_t>(trunc_pos));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+
+                        if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
+                            finish_request(r);
+                            release_state(std::move(r.state), std::move(r.fed_tokens));
+                        } else {
+                            keep.push_back(std::move(active[off + i]));
+                        }
+                    }
                 }
+                active = std::move(keep);
+            } else {
+                const int cur_batch = static_cast<int>(active.size());
+                std::vector<int32_t> step_toks(active.size());
+                std::vector<ISequenceState*> step_states(active.size());
+                std::vector<int32_t> next_toks;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (cur_batch > active[i]->peak_batch) active[i]->peak_batch = cur_batch;
+                    step_toks[i] = active[i]->last_tok;
+                    step_states[i] = active[i]->state.get();
+                    active[i]->fed_tokens.push_back(active[i]->last_tok);
+                }
+                engine->decode_batch_greedy(step_toks, step_states, next_toks);
+
+                // 3. Stream deltas & retire completed requests immediately!
+                std::vector<std::unique_ptr<ServeRequest>> keep;
+                keep.reserve(active.size());
+                for (size_t i = 0; i < active.size(); ++i) {
+                    auto& r = *active[i];
+                    int32_t nt = next_toks[i];
+                    r.last_tok = nt;
+                    ++r.generated;
+                    emit_token(r, nt);
+                    if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
+                        finish_request(r);
+                        release_state(std::move(r.state), std::move(r.fed_tokens));
+                    } else {
+                        keep.push_back(std::move(active[i]));
+                    }
+                }
+                active = std::move(keep);
             }
-            active = std::move(keep);
             active_batch_size.store(static_cast<int>(active.size()));
         }
         // Close any in-flight / queued client sockets and release all KV caches before engine teardown
@@ -1688,6 +1770,12 @@ int main(int argc, char** argv) {
                 sr->top_p = req_json.contains("top_p") && req_json.get("top_p").is_number()
                                 ? static_cast<float>(req_json.get("top_p").as_double(0.95))
                                 : 0.95f;
+                if (req_json.contains("seed") && req_json.get("seed").is_number()) {
+                    sr->rng_seed = static_cast<uint64_t>(req_json.get("seed").as_int(42));
+                } else if (sr->temp > 1e-4f) {
+                    sr->rng_seed = static_cast<uint64_t>(std::random_device{}()) ^
+                                   (sr->req_id * 0x9E3779B97F4A7C15ULL);
+                }
                 sr->stream = req_json.get("stream").as_bool(false);
 
                 if (sr->is_chat) {

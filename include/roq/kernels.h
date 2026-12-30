@@ -595,14 +595,15 @@ void launch_roq_lm_head_argmax_batched(const float* x, const void* w_payload, Co
                                        float* d_out_val, int32_t* d_out_idx, hipStream_t stream);
 
 // Ultra-fast 2-pass GPU Top-64 + Exact Online Softmax (shard_max, shard_sumexp) over d_logits [M, V_local]!
-// Graph-capture safe: reads inv_temp from *d_inv_temp if non-null, else inv_temp_val.
+// Graph-capture safe: reads inv_temp from *d_inv_temp (or d_inv_temp[m] if per_row_inv_temp) if non-null, else inv_temp_val.
 void launch_roq_logits_topk_sumexp(const float* d_logits, int M, int V_local,
                                    float inv_temp_val, const float* d_inv_temp,
                                    float* d_blk_vals, int32_t* d_blk_idx,
                                    float* d_blk_max, float* d_blk_sum,
                                    float* d_out_vals, int32_t* d_out_idx,
                                    float* d_out_max, float* d_out_sumexp,
-                                   hipStream_t stream);
+                                   hipStream_t stream,
+                                   bool per_row_inv_temp = false);
 
 // Phase 3: 1-Launch GPU MTP Snapshot Rollback (replaces 61 hipMemcpyAsync calls!)
 void launch_restore_mtp_snapshot_all(float* const* d_gdn_conv_ptrs,

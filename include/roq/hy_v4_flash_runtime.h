@@ -205,6 +205,45 @@ struct Hy4DecodeIoPin {
     int32_t topk_idx[8 * 64];
 };
 
+struct Hy4BatchIoPin {
+    static constexpr int kMaxB = 16;
+    static constexpr int kMaxSpecB = 8;
+    static constexpr int kMaxRows = 64;
+    static constexpr int kMaxLayers = 42;
+    static constexpr int kMaxDsa = 12;
+    static constexpr int kMaxProd = 5;
+
+    int32_t tokens[kMaxRows];
+    uint8_t ple_mask[kMaxRows];
+    float   inv_temp[kMaxRows];
+    int32_t seq_kv_pos[kMaxB];
+    int32_t seq_rope_pos[kMaxB];
+    int32_t seq_kv_cap[kMaxB];
+    int32_t seq_swa_cap[kMaxB];
+    int32_t seq_ix_cap[kMaxB];
+    int32_t new_pos[kMaxB];
+
+    float   argmax_val[kMaxRows];
+    int32_t argmax_idx[kMaxRows];
+    float   topk_max[kMaxRows];
+    float   topk_sum[kMaxRows];
+    float   topk_vals[kMaxRows * 64];
+    int32_t topk_idx[kMaxRows * 64];
+
+    // Pre-staged per-layer KV / Indexer / DFly pointer tables (1 H2D memcpy per step!)
+    uint8_t*  ckv_fp8_ptrs[kMaxLayers * kMaxB];
+    uint8_t*  ckv_sc_ptrs[kMaxLayers * kMaxB];
+    uint16_t* ckv_bf16_ptrs[kMaxLayers * kMaxB];
+    uint16_t* krot_ptrs[kMaxLayers * kMaxB];
+    uint16_t* ix_kg_ptrs[kMaxDsa * kMaxB];
+    float*    ix_tk_ptrs[kMaxDsa * kMaxB];
+    int32_t*  ix_tp_ptrs[kMaxDsa * kMaxB];
+    float*    ix_rk_ptrs[kMaxDsa * kMaxB];
+    int32_t*  ix_rp_ptrs[kMaxDsa * kMaxB];
+    const float*   dfly_target_h_ptrs[kMaxSpecB];
+    const int32_t* dfly_state_topk_ptrs[kMaxProd * kMaxSpecB];
+};
+
 struct Hy4ScratchGPU {
     int max_tokens = 0;
     int32_t* d_tokens      = nullptr; // [T]
@@ -222,11 +261,12 @@ struct Hy4ScratchGPU {
     float*   d_engram_keys = nullptr; // [T, 12288]
     float*   d_engram_val  = nullptr; // [T, 3072]
     uint8_t* d_ple_mask    = nullptr; // [T]
-    // Graph-safe pre-uploaded T<=8 Engram buffers (4 contiguous slots, up to 8 tokens each)
-    float*   d_engram_t1_all      = nullptr; // [4 * 8 * 1536]
+    // Graph-safe pre-uploaded Engram buffers (4 contiguous slots, up to 64 tokens each!)
+    float*   d_engram_t1_all      = nullptr; // [4 * 64 * 1536]
     float*   d_engram_t1_slots[4] = {nullptr, nullptr, nullptr, nullptr};
     float*   h_engram_pin  = nullptr; // pinned host [4, T, 1536]
     Hy4DecodeIoPin* h_io_pin = nullptr; // pinned host decode/verify I/O (zero pageable DMA stalls!)
+    Hy4BatchIoPin*  h_batch_pin = nullptr; // pinned host batched decode / batched DFly2.1 I/O!
 
     // Attention + Indexer scratch (sized for max local_heads = 64 on TP=1, 32 on TP=2)
     float*   d_q_resid     = nullptr; // [T, 1024]
@@ -270,7 +310,7 @@ struct Hy4ScratchGPU {
     uint8_t*  h_st_pin     = nullptr; // pinned host bounce buffer
     size_t    h_st_pin_cap = 0;
 
-    // LM Head & Argmax / Top-K (sized for M=1..8 verify!)
+    // LM Head & Argmax / Top-K (sized for M=1..64 batched verify!)
     float*   d_logits      = nullptr; // [logits_rows_max, V_local]
     int      logits_rows_max = 0;
     float*   d_lm_blk_vals = nullptr;
@@ -278,27 +318,47 @@ struct Hy4ScratchGPU {
     float*   d_argmax_val  = nullptr;
     int32_t* d_argmax_idx  = nullptr;
     TopKScratchGPU topk_sc;
-    float*   d_v_topk_blk_max  = nullptr; // [8 * 64]
-    float*   d_v_topk_blk_sum  = nullptr; // [8 * 64]
-    float*   d_v_topk_out_vals = nullptr; // [8 * 64]
-    int32_t* d_v_topk_out_idx  = nullptr; // [8 * 64]
-    float*   d_v_topk_out_max  = nullptr; // [8]
-    float*   d_v_topk_out_sum  = nullptr; // [8]
+    float*   d_v_inv_temp      = nullptr; // [64] per-row inv_temp for mixed-temp batched verify!
+    float*   d_v_topk_blk_max  = nullptr; // [64 * 64]
+    float*   d_v_topk_blk_sum  = nullptr; // [64 * 64]
+    float*   d_v_topk_out_vals = nullptr; // [64 * 64]
+    int32_t* d_v_topk_out_idx  = nullptr; // [64 * 64]
+    float*   d_v_topk_out_max  = nullptr; // [64]
+    float*   d_v_topk_out_sum  = nullptr; // [64]
 
-    // DFly2.1 Speculative Block-Drafting & Verify Capture scratch (< 1 MB/GPU!)
-    float*   d_dfly_hidden          = nullptr; // [8 * H]
-    float*   d_dfly_cat6144         = nullptr; // [2 * H]
-    float*   d_dfly_fused           = nullptr; // [H]
-    float*   d_dfly_lc_g            = nullptr; // [3072]
-    float*   d_dfly_lc_u            = nullptr; // [3072]
-    float*   d_dfly_lc_low          = nullptr; // [256]
-    float*   d_dfly_prev_emb        = nullptr; // [H]
-    float*   d_dfly_target_h_all    = nullptr; // [8 * H]
-    float*   d_dfly_conf_prob       = nullptr; // [1]
-    int32_t* d_dfly_verify_topk_all = nullptr; // [5 * 8 * 2048]
+    // DFly2.1 Speculative Block-Drafting & Batched Verify Capture scratch (B = 1..8, T <= 64!)
+    float*   d_dfly_hidden          = nullptr; // [64 * H]
+    float*   d_dfly_cat6144         = nullptr; // [8 * 2 * H]
+    float*   d_dfly_fused           = nullptr; // [8 * H]
+    float*   d_dfly_lc_g            = nullptr; // [8 * lc_I]
+    float*   d_dfly_lc_u            = nullptr; // [8 * lc_I]
+    float*   d_dfly_lc_low          = nullptr; // [8 * max(256, rank)]
+    float*   d_dfly_prev_emb        = nullptr; // [8 * H]
+    float*   d_dfly_target_h_all    = nullptr; // [64 * H]
+    float*   d_dfly_conf_prob       = nullptr; // [8]
+    int32_t* d_dfly_verify_topk_all = nullptr; // [5 * 64 * 2048]
     int32_t* d_dfly_verify_topk[5]  = {nullptr, nullptr, nullptr, nullptr, nullptr};
-    int32_t* d_dfly_draft_topk_all  = nullptr; // [5 * 7 * 2112]
+    int32_t* d_dfly_draft_topk_all  = nullptr; // [5 * 8 * 7 * 2112]
     int32_t* d_dfly_draft_topk[5]   = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+    // Device pointer tables & per-sequence metadata for batched decode / batched DFly2.1
+    int32_t*  d_b_seq_kv_pos    = nullptr; // [16]
+    int32_t*  d_b_seq_rope_pos  = nullptr; // [16]
+    int32_t*  d_b_seq_kv_cap    = nullptr; // [16]
+    int32_t*  d_b_seq_swa_cap   = nullptr; // [16]
+    int32_t*  d_b_seq_ix_cap    = nullptr; // [16]
+    int32_t*  d_b_new_pos       = nullptr; // [16]
+    uint8_t**  d_b_ckv_fp8_ptrs = nullptr; // [42 * 16]
+    uint8_t**  d_b_ckv_sc_ptrs  = nullptr; // [42 * 16]
+    uint16_t** d_b_ckv_bf16_ptrs= nullptr; // [42 * 16]
+    uint16_t** d_b_krot_ptrs    = nullptr; // [42 * 16]
+    uint16_t** d_b_ix_kg_ptrs   = nullptr; // [12 * 16]
+    float**    d_b_ix_tk_ptrs   = nullptr; // [12 * 16]
+    int32_t**  d_b_ix_tp_ptrs   = nullptr; // [12 * 16]
+    float**    d_b_ix_rk_ptrs   = nullptr; // [12 * 16]
+    int32_t**  d_b_ix_rp_ptrs   = nullptr; // [12 * 16]
+    const float**   d_b_dfly_target_h_ptrs   = nullptr; // [8]
+    const int32_t** d_b_dfly_state_topk_ptrs = nullptr; // [5 * 8]
 
     void allocate(const HyV4FlashConfig& cfg, int tp, int max_tok, bool need_bf16_staging, int dev);
     void ensure_ix_scores(int rows, int max_groups, int dev);
@@ -483,6 +543,14 @@ public:
     void decode_batch_greedy(const std::vector<int32_t>& tokens,
                              std::vector<ISequenceState*>& states,
                              std::vector<int32_t>& out_next_tokens) override;
+    int max_spec_batch_size() const override { return (has_mtp_ && !bf16_ref_mode_) ? 8 : 0; }
+    void prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
+                          ISequenceState& state,
+                          std::vector<float>& out_logits,
+                          int checkpoint_rel_pos = -1) override;
+    void decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
+                           int mtp_steps,
+                           std::vector<SpecBatchSeqResult>& out_results) override;
     void destroy_decode_graphs() override;
 
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids,
