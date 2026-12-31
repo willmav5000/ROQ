@@ -1640,6 +1640,99 @@ int main() {
         (void)hipFree(d_al); (void)hipFree(d_dt); (void)hipFree(d_on); (void)hipFree(d_y_bat);
     }
 
+    // =========================================================================
+    // 10. Q-Pinned BF16 WMMA DSA Indexer + 2-Pass Radix Top-K (ix_heads=4 & 8 + all-zero tie fallback)
+    // =========================================================================
+    {
+        constexpr int T_ix = 64, pos0 = 4096, topk = 2048, stride = 4352;
+        std::mt19937 rng_ix(2026);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<uint16_t> h_k(static_cast<size_t>(stride) * 128);
+        for (auto& x : h_k) {
+            float v = nd(rng_ix);
+            uint32_t u; std::memcpy(&u, &v, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            x = static_cast<uint16_t>(u >> 16);
+        }
+        uint16_t* d_k = nullptr;
+        float *d_q = nullptr, *d_w = nullptr, *d_sc_wmma = nullptr, *d_sc_ref = nullptr;
+        uint32_t* d_tk = nullptr;
+        ROQ_HIP_CHECK(hipMalloc(&d_k, h_k.size() * sizeof(uint16_t)));
+        ROQ_HIP_CHECK(hipMemcpy(d_k, h_k.data(), h_k.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&d_q, static_cast<size_t>(T_ix) * 8 * 128 * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_w, static_cast<size_t>(T_ix) * 8 * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sc_wmma, static_cast<size_t>(T_ix) * stride * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_sc_ref,  static_cast<size_t>(T_ix) * stride * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_tk, static_cast<size_t>(T_ix) * topk * sizeof(uint32_t)));
+
+        for (int ix_h : {4, 8}) {
+            std::vector<float> h_q(static_cast<size_t>(T_ix) * ix_h * 128);
+            std::vector<float> h_w(static_cast<size_t>(T_ix) * ix_h);
+            for (auto& x : h_q) x = nd(rng_ix);
+            for (auto& x : h_w) x = std::fabs(nd(rng_ix)) + 0.1f;
+            ROQ_HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemset(d_sc_wmma, 0, static_cast<size_t>(T_ix) * stride * sizeof(float)));
+            ROQ_HIP_CHECK(hipMemset(d_sc_ref,  0, static_cast<size_t>(T_ix) * stride * sizeof(float)));
+
+            // WMMA path (T=64 >= 8)
+            launch_m5_dsa_indexer_topk(d_q, d_w, d_k, d_sc_wmma, d_tk,
+                                       T_ix, pos0, ix_h, topk, stride, stream);
+            // Scalar reference path (T=1 per row for rows 0..3)
+            for (int r = 0; r < 4; ++r) {
+                launch_m5_dsa_indexer_topk(d_q + static_cast<size_t>(r) * ix_h * 128,
+                                           d_w + static_cast<size_t>(r) * ix_h,
+                                           d_k, d_sc_ref + static_cast<size_t>(r) * stride,
+                                           d_tk + static_cast<size_t>(T_ix - 1) * topk,
+                                           1, pos0 + r, ix_h, topk, stride, stream);
+            }
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+
+            std::vector<float> g_w(stride), g_r(stride);
+            std::vector<uint32_t> g_tk(topk);
+            float max_err = 0.0f;
+            bool all_tk_ok = true;
+            for (int r = 0; r < 4; ++r) {
+                int c_end = pos0 + r + 1;
+                ROQ_HIP_CHECK(hipMemcpy(g_w.data(), d_sc_wmma + static_cast<size_t>(r) * stride, c_end * 4, hipMemcpyDeviceToHost));
+                ROQ_HIP_CHECK(hipMemcpy(g_r.data(), d_sc_ref  + static_cast<size_t>(r) * stride, c_end * 4, hipMemcpyDeviceToHost));
+                ROQ_HIP_CHECK(hipMemcpy(g_tk.data(), d_tk + static_cast<size_t>(r) * topk, topk * 4, hipMemcpyDeviceToHost));
+                for (int j = 0; j < c_end; ++j) max_err = std::max(max_err, std::fabs(g_w[j] - g_r[j]));
+                std::vector<uint8_t> seen(c_end, 0);
+                float min_sel = 1e30f, max_unsel = -1e30f;
+                for (uint32_t idx : g_tk) {
+                    if (idx >= static_cast<uint32_t>(c_end) || seen[idx]) { all_tk_ok = false; break; }
+                    seen[idx] = 1;
+                    min_sel = std::min(min_sel, g_w[idx]);
+                }
+                for (int j = 0; j < c_end; ++j) if (!seen[j]) max_unsel = std::max(max_unsel, g_w[j]);
+                if (!(min_sel + 1e-6f >= max_unsel)) all_tk_ok = false;
+            }
+            check(max_err < 1e-5f && all_tk_ok,
+                  (ix_h == 4) ? "Q-Pinned WMMA DSA Indexer + 2-Pass Radix Top-K (ix_heads=4, T=64)"
+                              : "Q-Pinned WMMA DSA Indexer + 2-Pass Radix Top-K (ix_heads=8, T=64)",
+                  max_err);
+        }
+
+        // Degenerate all-zero tie fallback test (forces Pass 3 fallback when hist[p1] > CAND_CAP!)
+        ROQ_HIP_CHECK(hipMemset(d_w, 0, static_cast<size_t>(T_ix) * 4 * sizeof(float)));
+        launch_m5_dsa_indexer_topk(d_q, d_w, d_k, d_sc_wmma, d_tk,
+                                   T_ix, pos0, 4, topk, stride, stream);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<uint32_t> z_tk(topk);
+        ROQ_HIP_CHECK(hipMemcpy(z_tk.data(), d_tk, topk * 4, hipMemcpyDeviceToHost));
+        std::vector<uint8_t> z_seen(pos0 + 1, 0);
+        bool z_ok = true;
+        for (uint32_t idx : z_tk) {
+            if (idx >= static_cast<uint32_t>(pos0 + 1) || z_seen[idx]) { z_ok = false; break; }
+            z_seen[idx] = 1;
+        }
+        check(z_ok, "2-Pass Radix Top-K degenerate all-zero tie fallback (2048 unique valid indices)", 0.0f);
+
+        (void)hipFree(d_k); (void)hipFree(d_q); (void)hipFree(d_w);
+        (void)hipFree(d_sc_wmma); (void)hipFree(d_sc_ref); (void)hipFree(d_tk);
+    }
+
     ROQ_HIP_CHECK(hipStreamDestroy(stream));
     printf("\nAll Mistral-5 gfx1201 HIP kernel tests PASSED!\n");
     return 0;

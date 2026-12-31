@@ -2277,6 +2277,7 @@ void RoqEngine::forward(const std::vector<int32_t>& tokens, SequenceState& state
 
     const int step_max = return_all_logits ? std::min(max_chunk_, 512) : max_chunk_;
     for (int off = 0; off < N; off += step_max) {
+        if (is_cancelled()) { out_logits.clear(); return; }
         int cur = std::min(step_max, N - off);
         bool is_last = (off + cur == N);
         float* dst = nullptr;
@@ -2333,6 +2334,7 @@ std::vector<int32_t> RoqEngine::generate_with_state(const std::vector<int32_t>& 
     }
     std::vector<int32_t> suffix(prompt_ids.begin() + cached, prompt_ids.end());
     forward(suffix, state, logits, false);
+    if (is_cancelled() || logits.empty()) return {};
     auto t_pf1 = std::chrono::steady_clock::now();
 
     std::vector<int32_t> fed_tokens(prompt_ids.begin(), prompt_ids.end());

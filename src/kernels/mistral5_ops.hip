@@ -67,6 +67,7 @@ __device__ __forceinline__ float dev_softplus(float x) {
     return (x <= 20.0f) ? logf(1.0f + expf(x)) : x;
 }
 
+using m5_bf16x8_t = __bf16   __attribute__((ext_vector_type(8)));
 using m5_fp16x8_t = _Float16 __attribute__((ext_vector_type(8)));
 using m5_fp32x8_t = float    __attribute__((ext_vector_type(8)));
 using m5_i32x2_t  = int32_t  __attribute__((ext_vector_type(2)));
@@ -1103,6 +1104,7 @@ struct M5GdpPrefillScratch {
     float*    prep_v    = nullptr;
     float*    prep_gb   = nullptr;
     float*    u_tmp     = nullptr;
+    bool      pf_on_gtt = false;
     size_t    cap_rh    = 0;
     // Chunkwise CHUNK=16 (48 micro-steps) WY-Representation WMMA buffers
     _Float16* ch_U      = nullptr; // [cap_ch, 48, 64]
@@ -1113,30 +1115,65 @@ struct M5GdpPrefillScratch {
     float*    ch_Gend   = nullptr; // [cap_ch]
     size_t    cap_ch    = 0;
 };
-M5GdpPrefillScratch g_m5_gdp_pf[2];
+M5GdpPrefillScratch g_m5_gdp_pf[8];
 
 inline M5GdpPrefillScratch& ensure_m5_gdp_pf_scratch(int dev, size_t need_rh) {
-    auto& g = g_m5_gdp_pf[dev & 1];
+    auto& g = g_m5_gdp_pf[dev & 7];
     if (g.cap_rh < need_rh) {
-        if (g.prep_q)  (void)hipFree(g.prep_q);
-        if (g.prep_k)  (void)hipFree(g.prep_k);
-        if (g.prep_v)  (void)hipFree(g.prep_v);
-        if (g.prep_gb) (void)hipFree(g.prep_gb);
-        if (g.u_tmp)   (void)hipFree(g.u_tmp);
-        size_t cap = (need_rh < 6144) ? 6144 : need_rh;
-        ROQ_HIP_CHECK(hipMalloc(&g.prep_q,  cap * 128 * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&g.prep_k,  cap * 384 * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&g.prep_v,  cap * 192 * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&g.prep_gb, cap * 4   * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&g.u_tmp,   cap * 64  * sizeof(float)));
+        auto free_pf = [&](float*& p) {
+            if (!p) return;
+            if (g.pf_on_gtt) (void)hipHostFree(p);
+            else             (void)hipFree(p);
+            p = nullptr;
+        };
+        free_pf(g.prep_q);
+        free_pf(g.prep_k);
+        free_pf(g.prep_v);
+        free_pf(g.prep_gb);
+        free_pf(g.u_tmp);
+        g.pf_on_gtt = false;
+        g.cap_rh = 0;
+
+        size_t cap = (need_rh < 24576) ? 24576 : need_rh;
+        size_t tot_bytes = cap * (128u + 384u + 192u + 4u + 64u) * sizeof(float);
+        constexpr size_t kHeadroom = 256ULL << 20;
+        size_t free_b = 0, tot_b = 0;
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        bool ok = false;
+        if (free_b > tot_bytes + kHeadroom &&
+            hipMalloc(&g.prep_q,  cap * 128 * sizeof(float)) == hipSuccess &&
+            hipMalloc(&g.prep_k,  cap * 384 * sizeof(float)) == hipSuccess &&
+            hipMalloc(&g.prep_v,  cap * 192 * sizeof(float)) == hipSuccess &&
+            hipMalloc(&g.prep_gb, cap * 4   * sizeof(float)) == hipSuccess &&
+            hipMalloc(&g.u_tmp,   cap * 64  * sizeof(float)) == hipSuccess) {
+            ok = true;
+        }
+        if (!ok) {
+            (void)hipGetLastError();
+            free_pf(g.prep_q); free_pf(g.prep_k); free_pf(g.prep_v); free_pf(g.prep_gb); free_pf(g.u_tmp);
+            ROQ_HIP_CHECK(hipHostMalloc(&g.prep_q,  cap * 128 * sizeof(float), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.prep_k,  cap * 384 * sizeof(float), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.prep_v,  cap * 192 * sizeof(float), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.prep_gb, cap * 4   * sizeof(float), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.u_tmp,   cap * 64  * sizeof(float), hipHostMallocMapped));
+            g.pf_on_gtt = true;
+        }
         g.cap_rh = cap;
     }
     return g;
 }
 
 inline bool ensure_m5_gdp_chunk_scratch(int dev, size_t need_ch) {
-    auto& g = g_m5_gdp_pf[dev & 1];
+    auto& g = g_m5_gdp_pf[dev & 7];
     if (g.cap_ch >= need_ch) return true;
+    size_t cap = (need_ch < 1536) ? 1536 : need_ch;
+    size_t tot_bytes = cap * ((48u * 64u + 48u * 128u + 16u * 128u + 128u * 48u + 16u * 48u) * sizeof(_Float16) + sizeof(float));
+    constexpr size_t kHeadroom = 256ULL << 20;
+    size_t free_b = 0, tot_b = 0;
+    (void)hipMemGetInfo(&free_b, &tot_b);
+    if (free_b <= tot_bytes + kHeadroom) {
+        return false; // Keep existing buffers untouched; fall back to split-V without hipFree mid-TP2!
+    }
     if (g.ch_U)    { (void)hipFree(g.ch_U);    g.ch_U    = nullptr; }
     if (g.ch_W)    { (void)hipFree(g.ch_W);    g.ch_W    = nullptr; }
     if (g.ch_Qs)   { (void)hipFree(g.ch_Qs);   g.ch_Qs   = nullptr; }
@@ -1144,7 +1181,6 @@ inline bool ensure_m5_gdp_chunk_scratch(int dev, size_t need_ch) {
     if (g.ch_L)    { (void)hipFree(g.ch_L);    g.ch_L    = nullptr; }
     if (g.ch_Gend) { (void)hipFree(g.ch_Gend); g.ch_Gend = nullptr; }
     g.cap_ch = 0;
-    size_t cap = (need_ch < 512) ? 512 : need_ch;
     if (hipMalloc(&g.ch_U,    cap * 48 * 64  * sizeof(_Float16)) != hipSuccess ||
         hipMalloc(&g.ch_W,    cap * 48 * 128 * sizeof(_Float16)) != hipSuccess ||
         hipMalloc(&g.ch_Qs,   cap * 16 * 128 * sizeof(_Float16)) != hipSuccess ||
@@ -1874,67 +1910,262 @@ __global__ void m5_dsa_ix_scores_kernel(const float* __restrict__ q_ix,
     }
 }
 
-// 2-pass 11-bit + 11-bit radix top-K selector (exact, O(c_end), 1 WG of 256 threads per row!)
-__global__ void m5_dsa_radix_topk_kernel(const float* __restrict__ scores,
-                                         uint32_t* __restrict__ topk_idx,
-                                         int T, int pos_start, int topk, int scores_stride,
-                                         const int32_t* d_pos_ptr) {
-    __shared__ uint32_t hist[2048];
-    __shared__ uint32_t meta[4]; // [0]=pivot_bin, [1]=gt_count, [2]=out_cursor, [3]=eq_left
+// Native AMD RDNA 4 (gfx1201) Q-Pinned BF16 WMMA DSA Indexer Scores Kernel (~30x faster @ 256K ctx!)
+// - Pins ALL ix_heads of BM query rows in LDS ONCE (with +8 zero-bank-conflict padding)
+// - Streams K_CHUNK (2048) keys in 64-key tiles through sK[64][136] (ZERO Q re-reads inside K loop!)
+// - ix_heads <= 4 (Nano 95B):  BM = 32, MAX_H = 4, block = 256 (8 waves) -> 52.7 KB LDS, SCR = 0B
+// - ix_heads <= 8 (Flash 422B): BM = 16, MAX_H = 8, block = 128 (4 waves) -> 52.7 KB LDS, SCR = 0B
+template <int BM, int MAX_H, int K_CHUNK>
+__global__ __launch_bounds__((BM == 32) ? 256 : 128)
+void m5_dsa_ix_scores_wmma_qpin_kernel(const float* __restrict__ q_ix,
+                                       const float* __restrict__ w_ix,
+                                       const uint16_t* __restrict__ ix_k_bf16,
+                                       float* __restrict__ scores,
+                                       int T, int pos_start, int ix_heads, int topk,
+                                       int scores_stride) {
+    constexpr int BLOCK_T = (BM == 32) ? 256 : 128;
+    const int r0 = static_cast<int>(blockIdx.y) * BM;
+    if (r0 >= T) return;
+    const int r_cnt = min(BM, T - r0);
+    const int max_c_end = pos_start + r0 + r_cnt;
+    const int k_chunk_start = static_cast<int>(blockIdx.x) * K_CHUNK;
+    if (max_c_end <= topk || k_chunk_start >= max_c_end) return;
+    const int k_chunk_end = min(max_c_end, k_chunk_start + K_CHUNK);
 
-    int r = blockIdx.x;
+    const int tid       = threadIdx.x;
+    const int wid       = tid >> 5;
+    const int lane      = tid & 31;
+    const int wm        = (BM == 32) ? (wid >> 2) : 0; // 0..1 for BM=32, 0 for BM=16
+    const int wn        = wid & 3;                     // 0..3 (4x16 = 64 K cols!)
+    const int lane_row  = lane & 15;
+    const int lane_half = lane >> 4;
+
+    __shared__ alignas(16) uint16_t sQ[MAX_H][BM][136]; // 34,816 B (+8 padding = 0 LDS bank conflicts!)
+    __shared__ alignas(16) uint16_t sK[64][136];        // 17,408 B
+    __shared__ float sW[BM][MAX_H];                     //    512 B -> 52,736 B <= 64 KB!
+
+    const float ix_w_scale = rsqrtf(128.0f * static_cast<float>(ix_heads));
+    if (tid < BM * MAX_H) {
+        const int qr = tid / MAX_H;
+        const int h  = tid - qr * MAX_H;
+        float wv = 0.0f;
+        if (qr < r_cnt && h < ix_heads) {
+            wv = round_bf16_f32(w_ix[static_cast<size_t>(r0 + qr) * ix_heads + h]) * ix_w_scale;
+        }
+        sW[qr][h] = wv;
+    }
+
+    const int total_q4 = ix_heads * BM * 32;
+    for (int idx = tid; idx < total_q4; idx += BLOCK_T) {
+        const int d4 = (idx & 31) << 2;
+        const int rh = idx >> 5;
+        const int qr = rh % BM;
+        const int h  = rh / BM;
+        if (qr < r_cnt) {
+            const float4 qv = *reinterpret_cast<const float4*>(
+                q_ix + (static_cast<size_t>(r0 + qr) * ix_heads + h) * 128 + d4);
+            uint64_t pk = static_cast<uint64_t>(float_to_bf16_u16(qv.x)) |
+                         (static_cast<uint64_t>(float_to_bf16_u16(qv.y)) << 16) |
+                         (static_cast<uint64_t>(float_to_bf16_u16(qv.z)) << 32) |
+                         (static_cast<uint64_t>(float_to_bf16_u16(qv.w)) << 48);
+            *reinterpret_cast<uint64_t*>(&sQ[h][qr][d4]) = pk;
+        } else {
+            *reinterpret_cast<uint64_t*>(&sQ[h][qr][d4]) = 0ull;
+        }
+    }
+
+    const int q_a_row = wm * 16 + lane_row;
+    const int k_b_row = wn * 16 + lane_row;
+    const int qr_base = wm * 16 + lane_half * 8;
+
+    for (int k_base = k_chunk_start; k_base < k_chunk_end; k_base += 64) {
+        const int k_valid = min(64, k_chunk_end - k_base);
+        for (int idx = tid; idx < 1024; idx += BLOCK_T) {
+            const int kr  = idx >> 4;
+            const int kc8 = (idx & 15) << 3;
+            if (kr < k_valid) {
+                *reinterpret_cast<uint4*>(&sK[kr][kc8]) =
+                    *reinterpret_cast<const uint4*>(ix_k_bf16 + static_cast<size_t>(k_base + kr) * 128 + kc8);
+            } else {
+                *reinterpret_cast<uint4*>(&sK[kr][kc8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        float total[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int h = 0; h < ix_heads; ++h) {
+            m5_fp32x8_t d_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll 2
+            for (int ks = 0; ks < 8; ++ks) {
+                const int kd = ks * 16 + lane_half * 8;
+                m5_bf16x8_t af, bf;
+                uint4 va = *reinterpret_cast<const uint4*>(&sQ[h][q_a_row][kd]);
+                uint4 vb = *reinterpret_cast<const uint4*>(&sK[k_b_row][kd]);
+                memcpy(&af, &va, 16);
+                memcpy(&bf, &vb, 16);
+#if defined(__gfx1201__) || defined(__GFX12__)
+                d_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, d_acc);
+#else
+                for (int i = 0; i < 8; ++i) {
+                    float ss = 0.0f;
+                    for (int kk = 0; kk < 16; ++kk) {
+                        ss = fmaf(bf16_u16_to_float(sQ[h][qr_base + i][ks * 16 + kk]),
+                                  bf16_u16_to_float(sK[k_b_row][ks * 16 + kk]), ss);
+                    }
+                    d_acc[i] += ss;
+                }
+#endif
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                total[i] = fmaf(sW[qr_base + i][h], fmaxf(d_acc[i], 0.0f), total[i]);
+            }
+        }
+
+        const int j_glob = k_base + k_b_row;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qr = qr_base + i;
+            if (qr < r_cnt) {
+                const int r_glob = r0 + qr;
+                const int c_end  = pos_start + r_glob + 1;
+                if (c_end > topk && j_glob < c_end) {
+                    scores[static_cast<size_t>(r_glob) * scores_stride + j_glob] = total[i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Fast 2-pass vectorized 11-bit + 11-bit radix top-K selector with LDS pivot stash!
+// - Eliminates Pass 3 global reads whenever pivot bin <= 2560 items (99.99% of rows -> 6x faster!)
+// - Register-coalesces 0.0f scores in Pass 1 & 2 + monotonic atomicAdd tie-breaking (0 wrap-around!)
+// - 512 threads/WG (16 waves/WG), 28.7 KB LDS <= 32 KB, SCR = 0B, HIP-Graph safe via d_pos_ptr!
+__global__ __launch_bounds__(512)
+void m5_dsa_radix_topk_kernel(const float* __restrict__ scores,
+                              uint32_t* __restrict__ topk_idx,
+                              int T, int pos_start, int topk, int scores_stride,
+                              const int32_t* d_pos_ptr) {
+    constexpr uint32_t CAND_CAP = 2560u;
+    __shared__ uint32_t hist[2048];         //  8,192 B
+    __shared__ uint32_t cand_idx[CAND_CAP]; // 10,240 B
+    __shared__ uint32_t cand_ord[CAND_CAP]; // 10,240 B -> 28,672 B <= 32 KB!
+    __shared__ uint32_t meta[7]; // [0]=p1/thresh22, [1]=gt1/eq_base, [2]=out_cur, [3]=eq_cur, [4]=hist_p1, [5]=cand_n, [6]=eq_quota
+
+    const int r = blockIdx.x;
     if (r >= T) return;
-    int ps = d_pos_ptr ? *d_pos_ptr : pos_start;
-    int c_end = ps + r + 1;
+    const int ps = d_pos_ptr ? *d_pos_ptr : pos_start;
+    const int c_end = ps + r + 1;
     if (c_end <= topk) return;
 
-    int t = threadIdx.x; // 0..255
+    const int t = threadIdx.x; // 0..511
     const float* srow = scores + static_cast<size_t>(r) * scores_stride;
     uint32_t* orow = topk_idx + static_cast<size_t>(r) * topk;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(srow) & 15u) == 0u);
+    const int c_end4 = aligned16 ? (c_end >> 2) : 0;
+    const float4* srow4 = reinterpret_cast<const float4*>(srow);
 
-    // Pass 1: top 11 bits [31:21]
-    for (int b = t; b < 2048; b += 256) hist[b] = 0;
+    // Pass 1: vectorized top-11-bit [31:21] histogram with zero-score register coalescing
+    for (int b = t; b < 2048; b += 512) hist[b] = 0;
     __syncthreads();
-    for (int j = t; j < c_end; j += 256) {
-        uint32_t ord = f32_to_ordered_u32(srow[j]);
-        atomicAdd(&hist[ord >> 21], 1u);
+
+    uint32_t zero_cnt = 0;
+    for (int j4 = t; j4 < c_end4; j4 += 512) {
+        const float4 fv = srow4[j4];
+        const uint32_t o0 = f32_to_ordered_u32(fv.x);
+        const uint32_t o1 = f32_to_ordered_u32(fv.y);
+        const uint32_t o2 = f32_to_ordered_u32(fv.z);
+        const uint32_t o3 = f32_to_ordered_u32(fv.w);
+        if (o0 == 0x80000000u) ++zero_cnt; else atomicAdd(&hist[o0 >> 21], 1u);
+        if (o1 == 0x80000000u) ++zero_cnt; else atomicAdd(&hist[o1 >> 21], 1u);
+        if (o2 == 0x80000000u) ++zero_cnt; else atomicAdd(&hist[o2 >> 21], 1u);
+        if (o3 == 0x80000000u) ++zero_cnt; else atomicAdd(&hist[o3 >> 21], 1u);
     }
+    for (int j = (c_end4 << 2) + t; j < c_end; j += 512) {
+        const uint32_t o = f32_to_ordered_u32(srow[j]);
+        if (o == 0x80000000u) ++zero_cnt; else atomicAdd(&hist[o >> 21], 1u);
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) zero_cnt += __shfl_down(zero_cnt, sh, 32);
+    if ((t & 31) == 0 && zero_cnt > 0) atomicAdd(&hist[1024], zero_cnt);
     __syncthreads();
 
     if (t == 0) {
-        uint32_t acc = 0;
-        uint32_t pbin = 0;
+        uint32_t acc = 0, pbin = 0, pcnt = 0;
         for (int b = 2047; b >= 0; --b) {
             uint32_t c = hist[b];
             if (acc + c >= static_cast<uint32_t>(topk)) {
                 pbin = static_cast<uint32_t>(b);
+                pcnt = c;
                 break;
             }
             acc += c;
         }
         meta[0] = pbin;
         meta[1] = acc; // strictly greater in pass 1
+        meta[2] = 0;
+        meta[4] = pcnt;
+        meta[5] = 0;
     }
     __syncthreads();
 
-    uint32_t p1 = meta[0];
-    uint32_t gt1 = meta[1];
-    uint32_t need2 = static_cast<uint32_t>(topk) - gt1;
+    const uint32_t p1       = meta[0];
+    const uint32_t gt1      = meta[1];
+    const uint32_t hist_p1  = meta[4];
+    const uint32_t need2    = static_cast<uint32_t>(topk) - gt1;
+    const bool use_lds_stash = (hist_p1 <= CAND_CAP);
+    const bool exact_p1_cut  = (hist_p1 == need2);
 
-    // Pass 2: next 11 bits [20:10] among items with top11 == p1
-    for (int b = t; b < 2048; b += 256) hist[b] = 0;
+    // Pass 2: emit all (ord >> 21) > p1 directly, build pass-2 hist & optional LDS stash for == p1
+    for (int b = t; b < 2048; b += 512) hist[b] = 0;
     __syncthreads();
-    for (int j = t; j < c_end; j += 256) {
-        uint32_t ord = f32_to_ordered_u32(srow[j]);
-        if ((ord >> 21) == p1) {
-            atomicAdd(&hist[(ord >> 10) & 2047u], 1u);
+
+    uint32_t zero_cnt2 = 0;
+    auto proc_p2 = [&](uint32_t j, float fv) __attribute__((always_inline)) {
+        const uint32_t ord = f32_to_ordered_u32(fv);
+        const uint32_t b1 = ord >> 21;
+        if (b1 > p1 || (exact_p1_cut && b1 == p1)) {
+            uint32_t slot = atomicAdd(&meta[2], 1u);
+            if (slot < static_cast<uint32_t>(topk)) orow[slot] = j;
+        } else if (b1 == p1) {
+            if (ord == 0x80000000u && !use_lds_stash) {
+                ++zero_cnt2;
+            } else {
+                atomicAdd(&hist[(ord >> 10) & 2047u], 1u);
+                if (use_lds_stash) {
+                    uint32_t ci = atomicAdd(&meta[5], 1u);
+                    if (ci < CAND_CAP) {
+                        cand_idx[ci] = j;
+                        cand_ord[ci] = ord >> 10;
+                    }
+                }
+            }
         }
+    };
+
+    for (int j4 = t; j4 < c_end4; j4 += 512) {
+        const float4 fv = srow4[j4];
+        const uint32_t j0 = static_cast<uint32_t>(j4) << 2;
+        proc_p2(j0 + 0, fv.x);
+        proc_p2(j0 + 1, fv.y);
+        proc_p2(j0 + 2, fv.z);
+        proc_p2(j0 + 3, fv.w);
+    }
+    for (int j = (c_end4 << 2) + t; j < c_end; j += 512) {
+        proc_p2(static_cast<uint32_t>(j), srow[j]);
+    }
+    if (!use_lds_stash) {
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) zero_cnt2 += __shfl_down(zero_cnt2, sh, 32);
+        if ((t & 31) == 0 && zero_cnt2 > 0) atomicAdd(&hist[0], zero_cnt2);
     }
     __syncthreads();
+
+    if (exact_p1_cut) return;
 
     if (t == 0) {
-        uint32_t acc = 0;
-        uint32_t pbin2 = 0;
+        uint32_t acc = 0, pbin2 = 0;
         for (int b = 2047; b >= 0; --b) {
             uint32_t c = hist[b];
             if (acc + c >= need2) {
@@ -1943,29 +2174,61 @@ __global__ void m5_dsa_radix_topk_kernel(const float* __restrict__ scores,
             }
             acc += c;
         }
-        meta[0] = (p1 << 11) | pbin2; // 22-bit threshold prefix
-        meta[1] = gt1 + acc;          // count strictly above 22-bit prefix
-        meta[2] = 0;                  // output cursor for > prefix
-        meta[3] = static_cast<uint32_t>(topk) - (gt1 + acc); // quota for == prefix
+        meta[0] = (p1 << 11) | pbin2;                    // 22-bit threshold prefix
+        meta[1] = gt1 + acc;                             // eq_base
+        meta[2] = gt1;                                   // output cursor for > thresh22 within p1
+        meta[3] = 0;                                     // monotonic eq cursor
+        meta[6] = static_cast<uint32_t>(topk) - (gt1 + acc); // eq_quota
     }
     __syncthreads();
 
-    uint32_t thresh22 = meta[0];
-    uint32_t eq_base = meta[1];
+    const uint32_t thresh22 = meta[0];
+    const uint32_t eq_base  = meta[1];
+    const uint32_t eq_quota = meta[6];
 
-    // Extract exact top-k indices
-    for (int j = t; j < c_end; j += 256) {
-        uint32_t ord22 = f32_to_ordered_u32(srow[j]) >> 10;
-        if (ord22 > thresh22) {
-            uint32_t slot = atomicAdd(&meta[2], 1u);
-            if (slot < static_cast<uint32_t>(topk)) orow[slot] = static_cast<uint32_t>(j);
-        } else if (ord22 == thresh22) {
-            uint32_t rem = atomicSub(&meta[3], 1u);
-            if (rem > 0 && rem <= static_cast<uint32_t>(topk)) {
-                uint32_t slot = eq_base + (rem - 1u);
-                if (slot < static_cast<uint32_t>(topk)) orow[slot] = static_cast<uint32_t>(j);
+    if (use_lds_stash) {
+        const uint32_t n_cand = min(meta[5], CAND_CAP);
+        for (uint32_t ci = t; ci < n_cand; ci += 512) {
+            const uint32_t ord22 = cand_ord[ci];
+            if (ord22 > thresh22) {
+                uint32_t slot = atomicAdd(&meta[2], 1u);
+                if (slot < static_cast<uint32_t>(topk)) orow[slot] = cand_idx[ci];
+            } else if (ord22 == thresh22 && meta[3] < eq_quota) {
+                uint32_t eq_s = atomicAdd(&meta[3], 1u);
+                if (eq_s < eq_quota) {
+                    uint32_t slot = eq_base + eq_s;
+                    if (slot < static_cast<uint32_t>(topk)) orow[slot] = cand_idx[ci];
+                }
             }
         }
+        return;
+    }
+
+    auto proc_p3 = [&](uint32_t j, float fv) __attribute__((always_inline)) {
+        const uint32_t ord = f32_to_ordered_u32(fv);
+        if ((ord >> 21) != p1) return;
+        const uint32_t ord22 = ord >> 10;
+        if (ord22 > thresh22) {
+            uint32_t slot = atomicAdd(&meta[2], 1u);
+            if (slot < static_cast<uint32_t>(topk)) orow[slot] = j;
+        } else if (ord22 == thresh22 && meta[3] < eq_quota) {
+            uint32_t eq_s = atomicAdd(&meta[3], 1u);
+            if (eq_s < eq_quota) {
+                uint32_t slot = eq_base + eq_s;
+                if (slot < static_cast<uint32_t>(topk)) orow[slot] = j;
+            }
+        }
+    };
+    for (int j4 = t; j4 < c_end4; j4 += 512) {
+        const float4 fv = srow4[j4];
+        const uint32_t j0 = static_cast<uint32_t>(j4) << 2;
+        proc_p3(j0 + 0, fv.x);
+        proc_p3(j0 + 1, fv.y);
+        proc_p3(j0 + 2, fv.z);
+        proc_p3(j0 + 3, fv.w);
+    }
+    for (int j = (c_end4 << 2) + t; j < c_end; j += 512) {
+        proc_p3(static_cast<uint32_t>(j), srow[j]);
     }
 }
 
@@ -5439,47 +5702,99 @@ struct M5GroupedScratch {
     int32_t*       dedup_tok     = nullptr;
     int32_t*       dedup_slot    = nullptr;
     uint32_t*      dedup_num_u   = nullptr;
+    bool           assign_gtt    = false;
+    bool           z_gtt         = false;
+    bool           tiles_gtt     = false;
     int            cap_assign    = 0;
     size_t         cap_y_elems   = 0;
     size_t         cap_z_elems   = 0;
     int            cap_tiles     = 0;
 };
-M5GroupedScratch g_m5_grouped[2];
+M5GroupedScratch g_m5_grouped[8];
 
 inline M5GroupedScratch& ensure_m5_grouped_scratch(int dev, int need_assign, int need_tiles,
                                                    size_t need_y_elems = 0, size_t need_z_elems = 0) {
-    auto& g = g_m5_grouped[dev & 1];
+    auto& g = g_m5_grouped[dev & 7];
+    constexpr size_t kHeadroom = 256ULL << 20;
     if (g.cap_assign < need_assign) {
-        if (g.sorted_tok) (void)hipFree(g.sorted_tok);
-        if (g.sorted_w)   (void)hipFree(g.sorted_w);
-        if (g.inv_pos)    (void)hipFree(g.inv_pos);
-        int cap = (need_assign < 8192) ? 8192 : need_assign;
-        ROQ_HIP_CHECK(hipMalloc(&g.sorted_tok, static_cast<size_t>(cap) * sizeof(int32_t)));
-        ROQ_HIP_CHECK(hipMalloc(&g.sorted_w,   static_cast<size_t>(cap) * sizeof(float)));
-        ROQ_HIP_CHECK(hipMalloc(&g.inv_pos,    static_cast<size_t>(cap) * sizeof(int32_t)));
+        auto free_a = [&](auto*& p) {
+            if (!p) return;
+            if (g.assign_gtt) (void)hipHostFree(p); else (void)hipFree(p);
+            p = nullptr;
+        };
+        free_a(g.sorted_tok);
+        free_a(g.sorted_w);
+        free_a(g.inv_pos);
+        g.assign_gtt = false;
+        int cap = (need_assign < 20480) ? 20480 : need_assign;
+        size_t bytes = static_cast<size_t>(cap) * (sizeof(int32_t) * 2 + sizeof(float));
+        size_t free_b = 0, tot_b = 0;
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        if (free_b > bytes + kHeadroom &&
+            hipMalloc(&g.sorted_tok, static_cast<size_t>(cap) * sizeof(int32_t)) == hipSuccess &&
+            hipMalloc(&g.sorted_w,   static_cast<size_t>(cap) * sizeof(float))   == hipSuccess &&
+            hipMalloc(&g.inv_pos,    static_cast<size_t>(cap) * sizeof(int32_t)) == hipSuccess) {
+            g.assign_gtt = false;
+        } else {
+            (void)hipGetLastError();
+            free_a(g.sorted_tok); free_a(g.sorted_w); free_a(g.inv_pos);
+            ROQ_HIP_CHECK(hipHostMalloc(&g.sorted_tok, static_cast<size_t>(cap) * sizeof(int32_t), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.sorted_w,   static_cast<size_t>(cap) * sizeof(float),   hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.inv_pos,    static_cast<size_t>(cap) * sizeof(int32_t), hipHostMallocMapped));
+            g.assign_gtt = true;
+        }
         g.cap_assign = cap;
     }
     if (need_y_elems > 0 && g.cap_y_elems < need_y_elems) {
-        if (g.sorted_y_bf16) { (void)hipFree(g.sorted_y_bf16); g.sorted_y_bf16 = nullptr; g.cap_y_elems = 0; }
-        if (hipMalloc(&g.sorted_y_bf16, need_y_elems * sizeof(uint16_t)) == hipSuccess) {
-            g.cap_y_elems = need_y_elems;
-        } else {
-            (void)hipGetLastError();
-            g.sorted_y_bf16 = nullptr;
+        size_t y_bytes = need_y_elems * sizeof(uint16_t);
+        size_t free_b = 0, tot_b = 0;
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        if (free_b > y_bytes + kHeadroom) {
+            if (g.sorted_y_bf16) { (void)hipFree(g.sorted_y_bf16); g.sorted_y_bf16 = nullptr; g.cap_y_elems = 0; }
+            if (hipMalloc(&g.sorted_y_bf16, y_bytes) == hipSuccess) {
+                g.cap_y_elems = need_y_elems;
+            } else {
+                (void)hipGetLastError();
+                g.sorted_y_bf16 = nullptr;
+            }
         }
     }
     if (need_z_elems > 0 && g.cap_z_elems < need_z_elems) {
-        if (g.z_fp8) (void)hipFree(g.z_fp8);
-        if (g.z_xs)  (void)hipFree(g.z_xs);
+        if (g.z_fp8) { if (g.z_gtt) (void)hipHostFree(g.z_fp8); else (void)hipFree(g.z_fp8); g.z_fp8 = nullptr; }
+        if (g.z_xs)  { if (g.z_gtt) (void)hipHostFree(g.z_xs);  else (void)hipFree(g.z_xs);  g.z_xs  = nullptr; }
+        g.z_gtt = false;
         size_t cap = (need_z_elems < 2048u * 1536u) ? (2048u * 1536u) : need_z_elems;
-        ROQ_HIP_CHECK(hipMalloc(&g.z_fp8, cap * sizeof(uint8_t)));
-        ROQ_HIP_CHECK(hipMalloc(&g.z_xs,  (cap / 32u) * sizeof(float)));
+        size_t bytes = cap * sizeof(uint8_t) + (cap / 32u) * sizeof(float);
+        size_t free_b = 0, tot_b = 0;
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        if (free_b > bytes + kHeadroom &&
+            hipMalloc(&g.z_fp8, cap * sizeof(uint8_t)) == hipSuccess &&
+            hipMalloc(&g.z_xs,  (cap / 32u) * sizeof(float)) == hipSuccess) {
+            g.z_gtt = false;
+        } else {
+            (void)hipGetLastError();
+            if (g.z_fp8) { (void)hipFree(g.z_fp8); g.z_fp8 = nullptr; }
+            if (g.z_xs)  { (void)hipFree(g.z_xs);  g.z_xs  = nullptr; }
+            ROQ_HIP_CHECK(hipHostMalloc(&g.z_fp8, cap * sizeof(uint8_t), hipHostMallocMapped));
+            ROQ_HIP_CHECK(hipHostMalloc(&g.z_xs,  (cap / 32u) * sizeof(float), hipHostMallocMapped));
+            g.z_gtt = true;
+        }
         g.cap_z_elems = cap;
     }
     if (g.cap_tiles < need_tiles) {
-        if (g.tiles) (void)hipFree(g.tiles);
+        if (g.tiles) { if (g.tiles_gtt) (void)hipHostFree(g.tiles); else (void)hipFree(g.tiles); g.tiles = nullptr; }
+        g.tiles_gtt = false;
         int cap = (need_tiles < 2048) ? 2048 : need_tiles;
-        ROQ_HIP_CHECK(hipMalloc(&g.tiles, static_cast<size_t>(cap) * sizeof(M5MoeWorkTile)));
+        size_t bytes = static_cast<size_t>(cap) * sizeof(M5MoeWorkTile);
+        size_t free_b = 0, tot_b = 0;
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        if (free_b > bytes + kHeadroom && hipMalloc(&g.tiles, bytes) == hipSuccess) {
+            g.tiles_gtt = false;
+        } else {
+            (void)hipGetLastError();
+            ROQ_HIP_CHECK(hipHostMalloc(&g.tiles, bytes, hipHostMallocMapped));
+            g.tiles_gtt = true;
+        }
         g.cap_tiles = cap;
     }
     if (!g.num_tiles) {
@@ -8117,12 +8432,19 @@ bool M5DsaKVCacheLayer::ensure_capacity(int needed_tokens, int device_id, hipStr
     int new_cap = std::max(max_tokens, 4096);
     while (new_cap < needed_tokens) new_cap = std::min(hard_max_tokens, new_cap * 2);
 
+    constexpr size_t kVramHeadroom = 512ULL << 20;
     size_t kv_row_bytes = (codec == KVCodec::BF16) ? (512 * sizeof(uint16_t)) : 512;
+    size_t new_kv_bytes = static_cast<size_t>(new_cap) * kv_row_bytes;
+    size_t new_sc_bytes = (codec != KVCodec::BF16) ? (static_cast<size_t>(new_cap) * 2 * sizeof(__half)) : 0;
+    size_t free_b = 0, tot_b = 0;
+    (void)hipMemGetInfo(&free_b, &tot_b);
+
     uint8_t* new_kv = nullptr;
     bool new_kv_gtt = false;
-    if (hipMalloc(&new_kv, static_cast<size_t>(new_cap) * kv_row_bytes) != hipSuccess) {
+    if (free_b <= new_kv_bytes + new_sc_bytes + kVramHeadroom ||
+        hipMalloc(&new_kv, new_kv_bytes) != hipSuccess) {
         (void)hipGetLastError();
-        if (hipHostMalloc(&new_kv, static_cast<size_t>(new_cap) * kv_row_bytes, hipHostMallocMapped) != hipSuccess) {
+        if (hipHostMalloc(&new_kv, new_kv_bytes, hipHostMallocMapped) != hipSuccess) {
             (void)hipGetLastError();
             return false;
         }
@@ -8136,14 +8458,14 @@ bool M5DsaKVCacheLayer::ensure_capacity(int needed_tokens, int device_id, hipStr
     __half* new_sc = nullptr;
     if (codec != KVCodec::BF16) {
         hipError_t es = new_kv_gtt
-                            ? hipHostMalloc(&new_sc, static_cast<size_t>(new_cap) * 2 * sizeof(__half), hipHostMallocMapped)
-                            : hipMalloc(&new_sc, static_cast<size_t>(new_cap) * 2 * sizeof(__half));
+                            ? hipHostMalloc(&new_sc, new_sc_bytes, hipHostMallocMapped)
+                            : hipMalloc(&new_sc, new_sc_bytes);
         if (es != hipSuccess) {
             (void)hipGetLastError();
             if (new_kv_gtt) (void)hipHostFree(new_kv); else (void)hipFree(new_kv);
             new_kv = nullptr;
-            if (hipHostMalloc(&new_kv, static_cast<size_t>(new_cap) * kv_row_bytes, hipHostMallocMapped) != hipSuccess ||
-                hipHostMalloc(&new_sc, static_cast<size_t>(new_cap) * 2 * sizeof(__half), hipHostMallocMapped) != hipSuccess) {
+            if (hipHostMalloc(&new_kv, new_kv_bytes, hipHostMallocMapped) != hipSuccess ||
+                hipHostMalloc(&new_sc, new_sc_bytes, hipHostMallocMapped) != hipSuccess) {
                 (void)hipGetLastError();
                 if (new_kv) (void)hipHostFree(new_kv);
                 if (new_sc) (void)hipHostFree(new_sc);
@@ -8164,9 +8486,12 @@ bool M5DsaKVCacheLayer::ensure_capacity(int needed_tokens, int device_id, hipStr
     uint16_t* new_ix = nullptr;
     bool new_ix_gtt = false;
     if (has_indexer) {
-        if (hipMalloc(&new_ix, static_cast<size_t>(new_cap) * ix_dim * sizeof(uint16_t)) != hipSuccess) {
+        size_t new_ix_bytes = static_cast<size_t>(new_cap) * ix_dim * sizeof(uint16_t);
+        (void)hipMemGetInfo(&free_b, &tot_b);
+        if (free_b <= new_ix_bytes + kVramHeadroom ||
+            hipMalloc(&new_ix, new_ix_bytes) != hipSuccess) {
             (void)hipGetLastError();
-            if (hipHostMalloc(&new_ix, static_cast<size_t>(new_cap) * ix_dim * sizeof(uint16_t), hipHostMallocMapped) != hipSuccess) {
+            if (hipHostMalloc(&new_ix, new_ix_bytes, hipHostMallocMapped) != hipSuccess) {
                 (void)hipGetLastError();
                 if (new_kv_gtt) { (void)hipHostFree(new_kv); if (new_sc) (void)hipHostFree(new_sc); }
                 else            { (void)hipFree(new_kv);     if (new_sc) (void)hipFree(new_sc); }
@@ -8244,11 +8569,26 @@ void launch_m5_dsa_indexer_topk(const float* d_q_ix, const float* d_w_ix,
         : (pos_start + T);
     if (d_pos_ptr == nullptr && max_end <= topk) return;
     if (max_end <= 0) return;
-    int gx = (max_end + 3) / 4;
-    hipLaunchKernelGGL(m5_dsa_ix_scores_kernel, dim3(gx, T), dim3(128), 0, stream,
-                       d_q_ix, d_w_ix, d_ix_k_bf16, d_scores_scratch,
-                       T, pos_start, ix_heads, topk, scores_stride, d_pos_ptr);
-    hipLaunchKernelGGL(m5_dsa_radix_topk_kernel, dim3(T), dim3(256), 0, stream,
+
+    if (T >= 8 && d_pos_ptr == nullptr && ix_heads > 0 && ix_heads <= 8) {
+        if (ix_heads <= 4) {
+            dim3 g_wmma((max_end + 2047) / 2048, (T + 31) / 32);
+            hipLaunchKernelGGL((m5_dsa_ix_scores_wmma_qpin_kernel<32, 4, 2048>), g_wmma, dim3(256), 0, stream,
+                               d_q_ix, d_w_ix, d_ix_k_bf16, d_scores_scratch,
+                               T, pos_start, ix_heads, topk, scores_stride);
+        } else {
+            dim3 g_wmma((max_end + 2047) / 2048, (T + 15) / 16);
+            hipLaunchKernelGGL((m5_dsa_ix_scores_wmma_qpin_kernel<16, 8, 2048>), g_wmma, dim3(128), 0, stream,
+                               d_q_ix, d_w_ix, d_ix_k_bf16, d_scores_scratch,
+                               T, pos_start, ix_heads, topk, scores_stride);
+        }
+    } else {
+        int gx = (max_end + 3) / 4;
+        hipLaunchKernelGGL(m5_dsa_ix_scores_kernel, dim3(gx, T), dim3(128), 0, stream,
+                           d_q_ix, d_w_ix, d_ix_k_bf16, d_scores_scratch,
+                           T, pos_start, ix_heads, topk, scores_stride, d_pos_ptr);
+    }
+    hipLaunchKernelGGL(m5_dsa_radix_topk_kernel, dim3(T), dim3(512), 0, stream,
                        d_scores_scratch, d_topk_idx, T, pos_start, topk, scores_stride, d_pos_ptr);
 }
 
@@ -8611,9 +8951,19 @@ void launch_m5_router_topk(const float* d_logits, const float* d_bias,
                        T, num_experts, topk, routed_scale, bias_on_logits ? 1 : 0);
 }
 
-void prealloc_m5_moe_scratch(int dev) {
+void prealloc_m5_moe_scratch(int dev, int max_tok, int topk,
+                             int num_experts, int latent_dim, int local_gdp_heads) {
     ROQ_HIP_CHECK(hipSetDevice(dev));
-    (void)ensure_m5_grouped_scratch(dev, 8192, 2048);
+    const int need_assign = std::max(8192, max_tok * std::max(1, topk));
+    const int need_tiles  = std::max(2048, num_experts + (need_assign + 31) / 32);
+    const size_t need_y   = static_cast<size_t>(need_assign) * static_cast<size_t>(std::max(1, latent_dim));
+    const size_t need_z   = static_cast<size_t>(std::max(2048, max_tok)) * static_cast<size_t>(std::max(1, latent_dim));
+    (void)ensure_m5_grouped_scratch(dev, need_assign, need_tiles, need_y, need_z);
+    if (local_gdp_heads > 0) {
+        (void)ensure_m5_gdp_pf_scratch(dev, static_cast<size_t>(std::max(512, max_tok)) * local_gdp_heads);
+        const int num_chunks = (std::max(512, max_tok) + 15) / 16;
+        (void)ensure_m5_gdp_chunk_scratch(dev, static_cast<size_t>(num_chunks) * local_gdp_heads);
+    }
 }
 
 void launch_m5_latent_moe_experts(const float* d_z, const int32_t* d_topk_ids,

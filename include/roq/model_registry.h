@@ -307,6 +307,13 @@ public:
                                     int /*epochs*/ = 3, float /*lr*/ = 2.5e-3f) {
         throw std::runtime_error("distill_row_scales not implemented for " + metadata().arch_name);
     }
+
+    // Cooperative request/shutdown cancellation check (polled between prefill chunks & decode steps)
+    void set_cancel_check(std::function<bool()> fn) { cancel_check_ = std::move(fn); }
+    bool is_cancelled() const { return cancel_check_ && cancel_check_(); }
+
+protected:
+    std::function<bool()> cancel_check_;
 };
 
 // Plug-in descriptor registered in ModelRegistry
