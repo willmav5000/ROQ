@@ -674,6 +674,7 @@ void Inkling2Engine::forward(const std::vector<int32_t>& tokens, ISequenceState&
     }
 
     for (int off = 0; off < total; off += max_prefill_chunk_) {
+        if (is_cancelled()) { out_logits.clear(); return; }
         int chunk = std::min(max_prefill_chunk_, total - off);
         std::vector<int32_t> sub(tokens.begin() + off, tokens.begin() + off + chunk);
         bool is_last = (off + chunk == total);

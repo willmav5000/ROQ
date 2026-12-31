@@ -25,17 +25,21 @@ All evaluations were executed live on this machine using the **bit-exact `o200k_
 
 Every model was served live through `roq-serve` (`--tp 2 --ctx 32768 --kv fp8 --max-batch 16 --max-tokens 4096`, `temperature=0.0`) and evaluated with [`tools/eval_suite.py`](../tools/eval_suite.py) (`--workers 16`, `--reasoning-effort low`) on the **exact same 186 tasks**.
 
-### Raw Accuracy (All 186 Tasks — Unfinished Counted Wrong)
+### Raw Accuracy (Primary — All 180 Core Tasks + Separate 6-Task Tool Smoke Test)
 
-| Model / Tier | Disk Size (LLM) | HumanEval (50) | GSM8K (50) | MMLU-Pro (50) | GPQA-Diamond (20) | AIME 2025 (10) | Tool-Calling (6) | 6-Suite Mean | Live Agg. tok/s |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Official Native (`5.79 bpw · 18.85 GB`)** | `18.85 GB` (`19.53 GB` w/ ViT) | `47/50` (`94.0%`) | `47/50` (`94.0%`) | **`36/50` (`72.0%`)** | `15/20` (`75.0%`) | **`10/10` (`100.0%`)** | **`4/6` (`66.7%`)** | **`83.61%`** | `126.7 tok/s` |
-| **`ROQ-Max (5.35 bpw · 17.43 GB)`** | `17.43 GB` (`16.23 GiB`) | `45/50` (`90.0%`) | `45/50` (`90.0%`) | **`36/50` (`72.0%`)** | **`17/20` (`85.0%`)** | `9/10` (`90.0%`) | **`4/6` (`66.7%`)** | **`82.28%` (`-1.33 pt`)** | `166.8 tok/s` (`1.32×`) |
-| **`ROQ-Pro (4.40 bpw · 14.33 GB)`** | `14.33 GB` (`13.35 GiB`) | `46/50` (`92.0%`) | **`49/50` (`98.0%`)** | `32/50` (`64.0%`) | `14/20` (`70.0%`) | `9/10` (`90.0%`) | `3/6` (`50.0%`) | `77.33%` (`-6.28 pt`) | `170.3 tok/s` (`1.34×`) |
-| **`ROQ-Turbo (3.36 bpw · 10.95 GB)`** | `10.95 GB` (`10.20 GiB`) | `44/50` (`88.0%`) | `48/50` (`96.0%`) | `33/50` (`66.0%`) | `13/20` (`65.0%`) | `8/10` (`80.0%`) | `2/6` (`33.3%`) | `71.39%` (`-12.22 pt`) | `180.3 tok/s` (`1.42×`) |
-| **`ROQ-Ultra (2.72 bpw · 8.85 GB)`** | `8.85 GB` (`8.24 GiB`) | `42/50` (`84.0%`) | `47/50` (`94.0%`) | `31/50` (`62.0%`) | `13/20` (`65.0%`) | `8/10` (`80.0%`) | **`4/6` (`66.7%`)** | `75.28%` (`-8.33 pt`) | **`194.0 tok/s` (`1.53×`)** |
+| Model / Tier | Disk Size (LLM) | HumanEval (50) | GSM8K (50) | MMLU-Pro (50) | GPQA-Diamond (20) | AIME 2025 (10) | **5-Suite Raw Mean** | **Pooled (180)** | Tools (6)* | Live Agg. tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Official Native (`5.79 bpw · 18.85 GB`)** | `18.85 GB` (`19.53 GB` w/ ViT) | `47/50` (`94.0%`) | `47/50` (`94.0%`) | **`36/50` (`72.0%`)** | `15/20` (`75.0%`) | **`10/10` (`100.0%`)** | **`87.00%`** | **`86.1%`** (`155/180`) | `4/6` (`66.7%`) | `126.7 tok/s` |
+| **`ROQ-Max (5.35 bpw · 17.43 GB)`** | `17.43 GB` (`16.23 GiB`) | `45/50` (`90.0%`) | `45/50` (`90.0%`) | **`36/50` (`72.0%`)** | **`17/20` (`85.0%`)** | `9/10` (`90.0%`) | **`85.40%` (`-1.60 pt`)** | **`84.4%`** (`152/180`) | `4/6` (`66.7%`) | `166.8 tok/s` (`1.32×`) |
+| **`ROQ-Pro (4.40 bpw · 14.33 GB)`** | `14.33 GB` (`13.35 GiB`) | `46/50` (`92.0%`) | **`49/50` (`98.0%`)** | `32/50` (`64.0%`) | `14/20` (`70.0%`) | `9/10` (`90.0%`) | `82.80%` (`-4.20 pt`) | `83.3%` (`150/180`) | `3/6` (`50.0%`) | `170.3 tok/s` (`1.34×`) |
+| **`ROQ-Turbo (3.36 bpw · 10.95 GB)`** | `10.95 GB` (`10.20 GiB`) | `44/50` (`88.0%`) | `48/50` (`96.0%`) | `33/50` (`66.0%`) | `13/20` (`65.0%`) | `8/10` (`80.0%`) | `79.00%` (`-8.00 pt`) | `81.1%` (`146/180`) | `2/6` (`33.3%`) | `180.3 tok/s` (`1.42×`) |
+| **`ROQ-Ultra (2.72 bpw · 8.85 GB)`** | `8.85 GB` (`8.24 GiB`) | `42/50` (`84.0%`) | `47/50` (`94.0%`) | `31/50` (`62.0%`) | `13/20` (`65.0%`) | `8/10` (`80.0%`) | `77.00%` (`-10.00 pt`) | `78.3%` (`141/180`) | `4/6` (`66.7%`) | **`194.0 tok/s` (`1.53×`)** |
 
-### Finished-Only Accuracy (Excluding Token-Cap Truncations)
+*\*`Tools (6)` is a 6-task smoke check excluded from the 5-suite mean.*
+
+### Reference Only: Finished-Only Breakdown (Excluding Token-Cap Truncations)
+
+> *Note: Finished-only percentages exclude truncated tasks and are susceptible to survivorship bias; use the Raw Accuracy table and KL divergence below for primary comparisons.*
 
 | Model / Tier | HumanEval | GSM8K | MMLU-Pro | GPQA-Diamond | AIME 2025 | Tool-Calling | Finished 6-Suite Mean | Delta vs Native |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

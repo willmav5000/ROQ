@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -64,13 +65,45 @@ void install_signal_handlers() {
     ::sigaction(SIGTERM, &sa, nullptr);
 }
 
-void send_all(int fd, const std::string& s) {
+bool send_all(int fd, const std::string& s) {
+    if (fd < 0) return false;
     size_t sent = 0;
     while (sent < s.size()) {
         ssize_t n = ::send(fd, s.data() + sent, s.size() - sent, MSG_NOSIGNAL);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
+    return true;
+}
+
+bool is_client_disconnected(int fd, bool check_rdhup) {
+    if (fd < 0) return true;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+    if (check_rdhup) pfd.events |= POLLRDHUP;
+#endif
+    int pr = ::poll(&pfd, 1, 0);
+    if (pr <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP)) return true;
+#ifdef POLLRDHUP
+    if (check_rdhup && (pfd.revents & POLLRDHUP)) {
+        char tmp = 0;
+        ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return true;
+    }
+#endif
+    if (check_rdhup && (pfd.revents & POLLIN)) {
+        char tmp = 0;
+        ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return true;
+    }
+    return false;
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -728,6 +761,8 @@ int main(int argc, char** argv) {
         bool sse_headers_sent = false;
         bool sse_role_sent = false;
         bool hit_eos_or_stop = false;
+        bool is_http11 = true;
+        bool client_disconnected = false;
 
         // Streaming state for <think>...</think>, <tool_call>...</tool_call>, and Muse-Glimmer headers
         bool in_thinking = false;
@@ -768,15 +803,20 @@ int main(int argc, char** argv) {
 
     auto ensure_sse_headers = [&](ServeRequest& r) {
         if (!r.sse_headers_sent) {
-            send_all(r.cfd, "HTTP/1.1 200 OK\r\n" + cors_hdr +
-                            "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+            if (!send_all(r.cfd, "HTTP/1.1 200 OK\r\n" + cors_hdr +
+                                 "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
+                r.client_disconnected = true;
+                r.hit_eos_or_stop = true;
+            }
             r.sse_headers_sent = true;
         }
     };
 
     auto send_sse_delta = [&](ServeRequest& r, Json delta, const char* finish_reason = nullptr,
                               const Json* usage = nullptr) {
+        if (r.client_disconnected) return;
         ensure_sse_headers(r);
+        if (r.client_disconnected) return;
         if (!r.sse_role_sent && r.is_chat) {
             delta.set("role", "assistant");
             r.sse_role_sent = true;
@@ -798,7 +838,10 @@ int main(int argc, char** argv) {
         if (usage) {
             chunk.set("usage", *usage);
         }
-        send_all(r.cfd, "data: " + chunk.dump() + "\n\n");
+        if (!send_all(r.cfd, "data: " + chunk.dump() + "\n\n")) {
+            r.client_disconnected = true;
+            r.hit_eos_or_stop = true;
+        }
     };
 
     auto flush_stream_buffer = [&](ServeRequest& r, bool is_final) {
@@ -1266,11 +1309,19 @@ int main(int argc, char** argv) {
         usage.set("mtp_tok_per_step", tok_per_step);
         usage.set("batch_size", static_cast<int64_t>(r.peak_batch));
 
+        if (r.client_disconnected) {
+            if (r.cfd >= 0) { ::close(r.cfd); r.cfd = -1; }
+            printf("[roq-serve] #%llu | Cancelled (client disconnected) | prompt=%d tok | generated=%d tok\n",
+                   (unsigned long long)r.req_id, prompt_toks, r.generated);
+            fflush(stdout);
+            return;
+        }
+
         if (r.stream) {
             flush_stream_buffer(r, true);
             final_reason = (r.emitted_tool_calls > 0) ? "tool_calls" : (hit_len ? "length" : "stop");
             send_sse_delta(r, Json::object(), final_reason, &usage);
-            send_all(r.cfd, "data: [DONE]\n\n");
+            if (!r.client_disconnected) (void)send_all(r.cfd, "data: [DONE]\n\n");
         } else {
             Json resp = Json::object();
             resp.set("id", "roq-" + std::to_string(r.req_id));
@@ -1508,6 +1559,21 @@ int main(int argc, char** argv) {
                     bool solo_mtp = (use_mtp && engine->has_mtp() && active.empty() && !next_compatible);
                     lk.unlock();
 
+                    // Skip requests whose client already timed out/disconnected while waiting in queue!
+                    if (is_client_disconnected(req->cfd, req->is_http11)) {
+                        printf("[roq-serve] #%llu | Cancelled before start (client disconnected, prompt=%zu tok)\n",
+                               (unsigned long long)req->req_id, req->prompt_ids.size());
+                        fflush(stdout);
+                        if (req->cfd >= 0) { ::close(req->cfd); req->cfd = -1; }
+                        lk.lock();
+                        continue;
+                    }
+
+                    struct CancelGuard {
+                        IModelEngine* eng = nullptr;
+                        ~CancelGuard() { if (eng) eng->set_cancel_check(nullptr); }
+                    };
+
                     set_engine_lora(req->lora_name, req->lora_scale);
 
                     // Multimodal (image/video/audio I/O), or stochastic/solo-MTP when batched spec is unavailable
@@ -1517,6 +1583,15 @@ int main(int argc, char** argv) {
                         GenMetrics gm{};
                         if (req->stream) ensure_sse_headers(*req);
                         auto cb = [&](int32_t id) { emit_token(*req, id); ++req->generated; };
+                        engine->set_cancel_check([&]() {
+                            if (!g_running.load(std::memory_order_acquire)) return true;
+                            if (req->client_disconnected || is_client_disconnected(req->cfd, req->is_http11)) {
+                                req->client_disconnected = true;
+                                return true;
+                            }
+                            return false;
+                        });
+                        CancelGuard cg{engine.get()};
                         if (!has_media) {
                             int cached_len = 0;
                             req->state = acquire_state(req->prompt_ids, solo_mtp, req->lora_name, req->lora_scale, cached_len);
@@ -1529,6 +1604,26 @@ int main(int argc, char** argv) {
                                                   req->max_tokens, req->temp, req->top_p,
                                                   use_mtp, mtp_steps, cb, &gm, req->want_audio_out,
                                                   req->want_audio_out ? &req->out_audio : nullptr);
+                        }
+                        if (!g_running.load(std::memory_order_acquire) || req->client_disconnected) {
+                            if (req->cfd >= 0) { ::close(req->cfd); req->cfd = -1; }
+                            if (req->state) {
+                                req->state->reset_state();
+                                if (prefix_cache_slots > 0 && static_cast<int>(prefix_cache.size()) < prefix_cache_slots) {
+                                    prefix_cache.push_back({{}, std::move(req->state), "", 1.0f});
+                                    prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
+                                } else {
+                                    engine->destroy_decode_graphs();
+                                    req->state.reset();
+                                }
+                            }
+                            printf("[roq-serve] #%llu | Cancelled (%s, prompt=%zu tok, gen=%d tok)\n",
+                                   (unsigned long long)req->req_id,
+                                   !g_running.load(std::memory_order_acquire) ? "shutdown" : "client disconnected",
+                                   req->prompt_ids.size(), req->generated);
+                            fflush(stdout);
+                            lk.lock();
+                            continue;
                         }
                         req->cached_tokens = gm.cached_tokens;
                         req->prefill_tokens = (gm.prefill_tokens > 0) ? gm.prefill_tokens
@@ -1558,22 +1653,58 @@ int main(int argc, char** argv) {
 
                         auto tp0 = std::chrono::steady_clock::now();
                         bool deferred_cp = false;
-                        if (use_spec_batch) {
-                            std::vector<int32_t> suffix(req->prompt_ids.begin() + cached_len, req->prompt_ids.end());
-                            int cp_rel = (cp < P) ? (cp - cached_len) : -1;
-                            engine->prefill_for_spec(suffix, *req->state, logits, cp_rel);
-                            deferred_cp = (cp_rel < 0);
-                            req->mtp_used = true;
-                        } else if (cp < P) {
-                            std::vector<int32_t> p1(req->prompt_ids.begin() + cached_len, req->prompt_ids.begin() + cp);
-                            engine->forward(p1, *req->state, logits, false);
-                            req->state->save_checkpoint();
-                            std::vector<int32_t> p2(req->prompt_ids.begin() + cp, req->prompt_ids.end());
-                            engine->forward(p2, *req->state, logits, false);
-                        } else {
-                            std::vector<int32_t> suffix(req->prompt_ids.begin() + cached_len, req->prompt_ids.end());
-                            engine->forward(suffix, *req->state, logits, false);
-                            deferred_cp = true;
+                        logits.clear();
+                        engine->set_cancel_check([&]() {
+                            if (!g_running.load(std::memory_order_acquire)) return true;
+                            if (req->client_disconnected || is_client_disconnected(req->cfd, req->is_http11)) {
+                                req->client_disconnected = true;
+                                return true;
+                            }
+                            return false;
+                        });
+                        {
+                            CancelGuard cg{engine.get()};
+                            if (use_spec_batch) {
+                                std::vector<int32_t> suffix(req->prompt_ids.begin() + cached_len, req->prompt_ids.end());
+                                int cp_rel = (cp < P) ? (cp - cached_len) : -1;
+                                engine->prefill_for_spec(suffix, *req->state, logits, cp_rel);
+                                deferred_cp = (cp_rel < 0);
+                                req->mtp_used = true;
+                            } else if (cp < P) {
+                                std::vector<int32_t> p1(req->prompt_ids.begin() + cached_len, req->prompt_ids.begin() + cp);
+                                engine->forward(p1, *req->state, logits, false);
+                                if (!engine->is_cancelled() && !logits.empty()) {
+                                    req->state->save_checkpoint();
+                                    std::vector<int32_t> p2(req->prompt_ids.begin() + cp, req->prompt_ids.end());
+                                    engine->forward(p2, *req->state, logits, false);
+                                }
+                            } else {
+                                std::vector<int32_t> suffix(req->prompt_ids.begin() + cached_len, req->prompt_ids.end());
+                                engine->forward(suffix, *req->state, logits, false);
+                                deferred_cp = true;
+                            }
+                        }
+                        if (!g_running.load(std::memory_order_acquire) || req->client_disconnected ||
+                            static_cast<int>(logits.size()) < meta.vocab_size) {
+                            double abort_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                            printf("[roq-serve] #%llu | Cancelled during prefill (%s, prompt=%d tok, elapsed=%.1f ms)\n",
+                                   (unsigned long long)req->req_id,
+                                   !g_running.load(std::memory_order_acquire) ? "shutdown" : "client disconnected",
+                                   P, abort_ms);
+                            fflush(stdout);
+                            if (req->cfd >= 0) { ::close(req->cfd); req->cfd = -1; }
+                            if (req->state) {
+                                req->state->reset_state();
+                                if (prefix_cache_slots > 0 && static_cast<int>(prefix_cache.size()) < prefix_cache_slots) {
+                                    prefix_cache.push_back({{}, std::move(req->state), "", 1.0f});
+                                    prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
+                                } else {
+                                    engine->destroy_decode_graphs();
+                                    req->state.reset();
+                                }
+                            }
+                            lk.lock();
+                            continue;
                         }
                         int32_t tok0 = 0;
                         if (req->temp <= 1e-4f) {
@@ -1599,7 +1730,7 @@ int main(int argc, char** argv) {
                         emit_token(*req, tok0);
                         if (deferred_cp) req->state->save_checkpoint();
 
-                        if (req->generated >= req->max_tokens || req->hit_eos_or_stop) {
+                        if (req->generated >= req->max_tokens || req->hit_eos_or_stop || req->client_disconnected) {
                             finish_request(*req);
                             release_state(std::move(req->state), std::move(req->fed_tokens), req->lora_name, req->lora_scale);
                         } else {
@@ -1658,7 +1789,7 @@ int main(int argc, char** argv) {
                             r.last_tok = nt;
                             ++r.generated;
                             emit_token(r, nt);
-                            if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
+                            if (r.generated >= r.max_tokens || r.hit_eos_or_stop || r.client_disconnected) {
                                 if (j + 1 < res.tokens.size()) {
                                     const int trunc_pos = static_cast<int>(fed_before + j + 1);
                                     if (r.state->truncate_to(trunc_pos)) {
@@ -1669,7 +1800,11 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
+                        if (!r.client_disconnected && (r.generated % 16 == 0) &&
+                            is_client_disconnected(r.cfd, r.is_http11)) {
+                            r.client_disconnected = true;
+                        }
+                        if (r.generated >= r.max_tokens || r.hit_eos_or_stop || r.client_disconnected) {
                             finish_request(r);
                             release_state(std::move(r.state), std::move(r.fed_tokens), r.lora_name, r.lora_scale);
                         } else {
@@ -1700,7 +1835,11 @@ int main(int argc, char** argv) {
                     r.last_tok = nt;
                     ++r.generated;
                     emit_token(r, nt);
-                    if (r.generated >= r.max_tokens || r.hit_eos_or_stop) {
+                    if (!r.client_disconnected && (r.generated % 16 == 0) &&
+                        is_client_disconnected(r.cfd, r.is_http11)) {
+                        r.client_disconnected = true;
+                    }
+                    if (r.generated >= r.max_tokens || r.hit_eos_or_stop || r.client_disconnected) {
                         finish_request(r);
                         release_state(std::move(r.state), std::move(r.fed_tokens), r.lora_name, r.lora_scale);
                     } else {
@@ -1909,6 +2048,7 @@ int main(int argc, char** argv) {
                 sr->cfd = cfd;
                 sr->req_id = ++total_reqs;
                 sr->is_chat = (first_line.find("/v1/chat/completions") != std::string::npos);
+                sr->is_http11 = (first_line.find("HTTP/1.1") != std::string::npos);
                 sr->response_model = model_name;
                 if (!loaded_lora_set.empty()) {
                     std::string req_model = req_json.contains("model") && req_json.get("model").is_string()

@@ -512,6 +512,51 @@ int main() {
                err_ix, g_tk[8], g_tk[9], g_tk[10], g_tk[11]);
         check_ok(err_ix < 1e-4f && own_ok, "Compressed Indexer (kpool=4) chunk-spanning pooler & selector exact vs FP64");
 
+        // Also test batched prefill WMMA indexer path (T=16 >= 4, 256 groups -> 1024 tokens) vs scalar T=1!
+        {
+            constexpr int T_w = 16, n_grp = 128, stride_w = 128, topk_w = 64;
+            Hy4IndexerKCache ixc2{};
+            ixc2.capacity_groups = n_grp; ixc2.head_dim = D; ixc2.group_size = 4;
+            std::vector<uint16_t> h_kg(n_grp * D);
+            for (auto& x : h_kg) x = f32_to_bf16(dist(rng) * 0.25f);
+            std::vector<float> h_qw(T_w * n_h * D), h_hww(T_w * n_h);
+            for (auto& x : h_qw)  x = dist(rng) * 0.25f;
+            for (auto& x : h_hww) x = std::fabs(dist(rng)) + 0.1f;
+
+            ROQ_HIP_CHECK(hipMalloc(&ixc2.d_k_groups, h_kg.size() * 2));
+            ROQ_HIP_CHECK(hipMemcpy(ixc2.d_k_groups, h_kg.data(), h_kg.size() * 2, hipMemcpyHostToDevice));
+            float *dqw = nullptr, *dhww = nullptr, *dsc_w = nullptr, *dsc_r = nullptr;
+            int32_t *dtkw = nullptr;
+            up(dqw, h_qw); up(dhww, h_hww);
+            ROQ_HIP_CHECK(hipMalloc(&dsc_w, T_w * stride_w * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dsc_r, T_w * stride_w * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dtkw,  T_w * topk_w * 4));
+            ROQ_HIP_CHECK(hipMemset(dsc_w, 0, T_w * stride_w * 4));
+            ROQ_HIP_CHECK(hipMemset(dsc_r, 0, T_w * stride_w * 4));
+
+            int start_p = 400; // own_group = 100..103
+            launch_hy4_indexer_score_and_select(dqw, dhww, ixc2, dsc_w, dtkw, T_w, start_p, nullptr, n_h, D, topk_w, stride_w, 0);
+            for (int t = 0; t < T_w; ++t) {
+                launch_hy4_indexer_score_and_select(dqw + t * n_h * D, dhww + t * n_h, ixc2,
+                                                    dsc_r + t * stride_w, dtkw + t * topk_w,
+                                                    1, start_p + t, nullptr, n_h, D, topk_w, stride_w, 0);
+            }
+            ROQ_HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> gw(T_w * stride_w), gr(T_w * stride_w);
+            ROQ_HIP_CHECK(hipMemcpy(gw.data(), dsc_w, gw.size() * 4, hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(gr.data(), dsc_r, gr.size() * 4, hipMemcpyDeviceToHost));
+            float w_err = 0.0f;
+            for (int t = 0; t < T_w; ++t) {
+                int og = (start_p + t) >> 2;
+                for (int g = 0; g < og; ++g) {
+                    w_err = std::max(w_err, std::fabs(gw[t * stride_w + g] - gr[t * stride_w + g]));
+                }
+            }
+            printf("  [INFO] Hy4.1 WMMA Indexer (T=16, 16H, 100G) max_err vs scalar=%.2e\n", w_err);
+            check_ok(w_err < 1e-2f, "Hy4.1 BF16 WMMA Tiled Compressed Indexer (T=16) matches scalar reference");
+            hipFree(ixc2.d_k_groups); hipFree(dqw); hipFree(dhww); hipFree(dsc_w); hipFree(dsc_r); hipFree(dtkw);
+        }
+
         hipFree(ixc.d_k_groups); hipFree(ixc.d_tail_keys); hipFree(ixc.d_tail_pos3);
         hipFree(dtk); hipFree(dwv); hipFree(dwg); hipFree(dpb); hipFree(dkn);
         hipFree(dq); hipFree(dhw); hipFree(dsc); hipFree(dtopk);

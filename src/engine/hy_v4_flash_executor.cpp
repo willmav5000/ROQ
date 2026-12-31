@@ -1613,6 +1613,7 @@ void HyV4FlashEngine::forward(const std::vector<int32_t>& tokens, ISequenceState
     if (return_all_logits) {
         out_logits.resize(tokens.size() * cfg_.vocab_size);
         for (size_t off = 0; off < tokens.size(); off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             size_t len = std::min<size_t>(max_prefill_chunk_, tokens.size() - off);
             std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + len);
             std::vector<float> sub;
@@ -1621,6 +1622,7 @@ void HyV4FlashEngine::forward(const std::vector<int32_t>& tokens, ISequenceState
         }
     } else {
         for (size_t off = 0; off < tokens.size(); off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             size_t len = std::min<size_t>(max_prefill_chunk_, tokens.size() - off);
             bool last = (off + len == tokens.size());
             std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + len);

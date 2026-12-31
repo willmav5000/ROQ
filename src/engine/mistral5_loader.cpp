@@ -860,7 +860,7 @@ void M5ScratchGPU::allocate(const Mistral5Config& cfg, int tp_size, int max_tok,
     ROQ_HIP_CHECK(hipMalloc(&d_tk_out_idx, static_cast<size_t>(kMaxBatch) * 64 * sizeof(int32_t)));
     ROQ_HIP_CHECK(hipMalloc(&d_tk_out_max, kMaxBatch * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_tk_out_sum, kMaxBatch * sizeof(float)));
-    prealloc_m5_moe_scratch(dev);
+    prealloc_m5_moe_scratch(dev, max_tok, cfg.top_k, cfg.num_experts, L, local_h);
 
     int n_gdp = std::max(1, cfg.num_gdp_layers);
     int n_dsa = std::max(1, cfg.num_dsa_layers);
@@ -889,11 +889,13 @@ void M5ScratchGPU::ensure_ix_scores(int rows, int needed_len, int dev) {
         d_ix_scores = nullptr;
         ix_scores_in_gtt = false;
     }
-    int new_rows = (want_stride > 65536) ? want_rows : std::max(want_rows, std::min(ix_scores_rows, 32));
+    int new_rows = (want_stride > 524288) ? want_rows : std::max(want_rows, std::min(ix_scores_rows, 64));
     int new_stride = std::max(want_stride, ix_scores_stride);
     size_t bytes = static_cast<size_t>(new_rows) * static_cast<size_t>(new_stride) * sizeof(float);
-    hipError_t err = hipMalloc(&d_ix_scores, bytes);
-    if (err != hipSuccess) {
+    constexpr size_t kVramHeadroom = 512ULL << 20;
+    size_t free_b = 0, tot_b = 0;
+    (void)hipMemGetInfo(&free_b, &tot_b);
+    if (free_b <= bytes + kVramHeadroom || hipMalloc(&d_ix_scores, bytes) != hipSuccess) {
         (void)hipGetLastError();
         ROQ_HIP_CHECK(hipHostMalloc(&d_ix_scores, bytes, hipHostMallocMapped));
         ix_scores_in_gtt = true;

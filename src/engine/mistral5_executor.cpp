@@ -536,8 +536,9 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
                                                T, pos_start, cfg_.ix_heads, cfg_.ix_topk, s_stride, stream,
                                                d_pos_ptr, sparse_ix_cap);
                 } else {
-                    for (int rb = 0; rb < T; rb += 32) {
-                        int sub_r = std::min(32, T - rb);
+                    const int row_batch = std::min(T, std::max(1, std::min(sc.ix_scores_rows, 64)));
+                    for (int rb = 0; rb < T; rb += row_batch) {
+                        int sub_r = std::min(row_batch, T - rb);
                         launch_m5_dsa_indexer_topk(
                             sc.d_ix_q + static_cast<size_t>(rb) * cfg_.ix_heads * cfg_.ix_dim,
                             sc.d_ix_w + static_cast<size_t>(rb) * cfg_.ix_heads,
@@ -786,8 +787,8 @@ void Mistral5Engine::forward_chunk_impl(const std::vector<int32_t>& tokens, Mist
     int active_end = pos_start + T;
     int sparse_ix_cap = compute_sparse_ix_bucket(active_end, cfg_.ix_topk, st.kv_capacity);
     if (active_end > cfg_.ix_topk) {
-        int score_rows = std::min(T, 32);
         int need_len = std::max(active_end, sparse_ix_cap);
+        int score_rows = std::min(T, (need_len <= 524288) ? 64 : 32);
         for (int r = 0; r < n_ranks; ++r) {
             ranks_[r].scratch.ensure_ix_scores(score_rows, need_len, r);
         }
@@ -1075,8 +1076,8 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
     int active_end = pos_start + T;
     int sparse_ix_cap = compute_sparse_ix_bucket(active_end, cfg_.ix_topk, st.kv_capacity);
     if (active_end > cfg_.ix_topk) {
-        int score_rows = std::min(T, 32);
         int need_len = std::max(active_end, sparse_ix_cap);
+        int score_rows = std::min(T, (need_len <= 524288) ? 64 : 32);
         for (int r = mr_begin; r < mr_end; ++r) ranks_[r].scratch.ensure_ix_scores(score_rows, need_len, r);
     }
 
@@ -1124,8 +1125,9 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
                                            T, pos_start, cfg_.ix_heads, cfg_.ix_topk, s_stride, stream,
                                            d_pos_ptr, sparse_ix_cap);
             } else {
-                for (int rb = 0; rb < T; rb += 32) {
-                    int sub_r = std::min(32, T - rb);
+                const int row_batch = std::min(T, std::max(1, std::min(sc.ix_scores_rows, 64)));
+                for (int rb = 0; rb < T; rb += row_batch) {
+                    int sub_r = std::min(row_batch, T - rb);
                     launch_m5_dsa_indexer_topk(
                         sc.d_ix_q + static_cast<size_t>(rb) * cfg_.ix_heads * cfg_.ix_dim,
                         sc.d_ix_w + static_cast<size_t>(rb) * cfg_.ix_heads,
@@ -1383,6 +1385,7 @@ void Mistral5Engine::forward(const std::vector<int32_t>& tokens, ISequenceState&
         out_logits.clear();
         out_logits.reserve(static_cast<size_t>(total) * cfg_.vocab_size);
         for (int off = 0; off < total; off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int sub = std::min(max_prefill_chunk_, total - off);
             std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + sub);
             std::vector<float> sub_logits;
@@ -1391,6 +1394,7 @@ void Mistral5Engine::forward(const std::vector<int32_t>& tokens, ISequenceState&
         }
     } else {
         for (int off = 0; off < total; off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int sub = std::min(max_prefill_chunk_, total - off);
             bool is_last = (off + sub == total);
             std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + sub);
@@ -1737,6 +1741,7 @@ void Mistral5Engine::prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
 
     const int cp_rel = (checkpoint_rel_pos > 0 && checkpoint_rel_pos <= S) ? checkpoint_rel_pos : S;
     for (int off = 0; off < S; ) {
+        if (is_cancelled()) { out_logits.clear(); return; }
         int step_end = std::min(S, off + max_prefill_chunk_);
         if (off < cp_rel && step_end > cp_rel) step_end = cp_rel;
         int sub = step_end - off;
@@ -2584,6 +2589,7 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
     }
 
     for (int off = cached; off < total; ) {
+        if (is_cancelled()) return {};
         int step_end = std::min(total, off + max_prefill_chunk_);
         if (off < cp_pos && step_end > cp_pos) step_end = cp_pos;
         int sub = step_end - off;
@@ -2782,6 +2788,7 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
 
         std::uniform_real_distribution<float> u01(0.0f, 1.0f);
         while (static_cast<int>(generated.size()) < max_new_tokens) {
+            if (is_cancelled()) break;
             int rem = max_new_tokens - static_cast<int>(generated.size());
             int k_max = std::min(4, std::max(1, rem - 1));
 
@@ -2921,6 +2928,7 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
         }
     } else {
         while (static_cast<int>(generated.size()) < max_new_tokens) {
+            if (is_cancelled()) break;
             fed_tokens.push_back(cur_tok);
             if (greedy) {
                 cur_tok = decode_step_greedy(cur_tok, st);

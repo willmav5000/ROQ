@@ -853,6 +853,7 @@ void DeepSeekV4Engine::forward(const std::vector<int32_t>& tokens, ISequenceStat
         out_logits.reserve(static_cast<size_t>(total) * cfg_.vocab_size);
         int step = std::min(max_prefill_chunk_, std::max(1, ranks_[0].scratch.logits_rows_max));
         for (int off = 0; off < total; off += step) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int chunk = std::min(step, total - off);
             std::vector<float> part;
             forward_chunk(tokens, off, chunk, st, true, true, false, &part, nullptr);
@@ -860,6 +861,7 @@ void DeepSeekV4Engine::forward(const std::vector<int32_t>& tokens, ISequenceStat
         }
     } else {
         for (int off = 0; off < total; off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int chunk = std::min(max_prefill_chunk_, total - off);
             bool last = (off + chunk == total);
             forward_chunk(tokens, off, chunk, st, last, false, false, last ? &out_logits : nullptr, nullptr);

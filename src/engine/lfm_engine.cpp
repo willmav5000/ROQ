@@ -1640,6 +1640,7 @@ void LfmEngine::forward(const std::vector<int32_t>& tokens, ISequenceState& stat
     if (return_all_logits) {
         out_logits.resize(static_cast<size_t>(total) * cfg_.vocab_size);
         for (int off = 0; off < total; off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int n = std::min(max_prefill_chunk_, total - off);
             std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + n);
             std::vector<float> cl;
@@ -1648,6 +1649,7 @@ void LfmEngine::forward(const std::vector<int32_t>& tokens, ISequenceState& stat
         }
     } else {
         for (int off = 0; off < total; off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int n = std::min(max_prefill_chunk_, total - off);
             bool is_last = (off + n == total);
             std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + n);

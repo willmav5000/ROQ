@@ -2,9 +2,9 @@
 
 Complete head-to-head evaluation of **Official Native MXFP4/BF16 (`4.90 bpw · 258.26 GB / 240.52 GiB`)** against all three ROQ quantization tiers on **`2× AMD Radeon AI PRO R9700` (64 GB VRAM total, RDNA 4 `gfx1201`)** using **`ROQ-QT v2`** (20-iteration Viterbi-EM 1,024-state 2D/4D Gaussian Trellis + WAVA Wrap-Around Tail-Biting), **Exact Zero-Cost `ReLU²` Cauchy-Schwarz Neuron-Equivalence Scaling + `W2` Block-RMS Interleaving**, **Step-128 Full-$H_z$ Cholesky GPTQ**, **`4.0 KB`-LDS `16 WG/CU` pure `ROQ-QT10 v2` RDNA 4 kernel**, and **Lossless Bitwise Dead-Neuron Compaction**.
 
-> **Headline Breakthrough**: **`ROQ-Ultra (1.09 bpw · 57.73 GB / 53.77 GiB)`** compresses the 422B frontier model **`4.47×`** to fit **100% in pure VRAM across `2× 32 GB AMD R9700` GPUs (`27.72 GiB`/GPU, `36/36` MoE layers in VRAM, `0.00 GB` System RAM)** while retaining **`100.2%` of Official Native matched quality** (`90.00%` vs `89.83%` on 81 identical tasks; **`87.83%` 6-suite mean / `92.73%` finished** across 186 tasks including **`96.0%` HumanEval**, **`100.0%` Tool-Calling**, **`85.0%` GPQA-Diamond**, and **`100.0%` finished AIME 2025**) and running at **`225.7 tok/s` prefill**, **`53.8 tok/s` raw / `58.3 tok/s` MTP decode**, **`151.2 tok/s` at `B=16`**, and live **`1,048,500`-token (1M)** dynamic context (`6.2 tok/s`)!
+> **Headline Breakthrough**: **`ROQ-Ultra (1.09 bpw · 57.73 GB / 53.77 GiB)`** compresses the 422B frontier model **`4.47×`** to fit **100% in pure VRAM across `2× 32 GB AMD R9700` GPUs (`27.72 GiB`/GPU, `36/36` MoE layers in VRAM, `0.00 GB` System RAM)** while retaining **`94.2%` of Official Native matched 3-suite raw accuracy** (`86.67%` vs `92.00%` on 75 identical tasks; **`85.40%` 5-suite raw / `86.7%` pooled** across 180 tasks including **`96.0%` HumanEval**, **`92.0%` GSM8K**, **`85.0%` GPQA-Diamond**, **`80.0%` raw AIME 2025**, and **`6/6` Tool-Calling**) and running at **`225.7 tok/s` prefill**, **`53.8 tok/s` raw / `58.3 tok/s` MTP decode**, **`151.2 tok/s` at `B=16`**, and live **`1,048,500`-token (1M)** dynamic context (`6.2 tok/s`)!
 >
-> For maximum fidelity when allowing Zero-Copy Pinned System RAM (GTT) spillover on `400B+` models, **`ROQ-Turbo (1.66 bpw · 87.65 GB / 81.63 GiB)`** places `23/36` MoE layers in VRAM + `13/36` in Zero-Copy Pinned GTT (`0/36` host-staged, Static HIP Graph ON, `13.6 GiB` smaller than EXL3 `95.2 GiB`) and scores **`92.67%` 6-suite mean (`100.0%` HumanEval, `98.0%` GSM8K, `88.0%` MMLU-Pro, `90.0%` GPQA-Diamond, `80.0%` AIME 2025, `100.0%` Tool-Calling)**.
+> For maximum fidelity when allowing Zero-Copy Pinned System RAM (GTT) spillover on `400B+` models, **`ROQ-Turbo (1.66 bpw · 87.65 GB / 81.63 GiB)`** places `23/36` MoE layers in VRAM + `13/36` in Zero-Copy Pinned GTT (`0/36` host-staged, Static HIP Graph ON, `13.6 GiB` smaller than EXL3 `95.2 GiB`) and scores **`91.20%` 5-suite raw / `93.9%` pooled (`100.0%` HumanEval, `98.0%` GSM8K, `88.0%` MMLU-Pro, `90.0%` GPQA-Diamond, `80.0%` AIME 2025, `6/6` Tool-Calling)**.
 
 ---
 
@@ -52,28 +52,29 @@ Complete head-to-head evaluation of **Official Native MXFP4/BF16 (`4.90 bpw · 2
 
 ## 3. Head-to-Head Capability Benchmarks vs Official Native
 
-### A. Exact 4-Way Matched Comparison vs Official Native (`81` Identical Tasks)
+### A. Exact 4-Way Matched Comparison vs Official Native (`75` Core Tasks + `6`-Task Tool Smoke Test)
 
-| Model / Tier | HumanEval (`25`) | GSM8K (`25`) | MMLU-Pro (`25`) | Tool-Calling (`6`) | **4-Suite Mean** | **Quality Retained vs Native** |
+| Model / Tier | HumanEval (`25`) | GSM8K (`25`) | MMLU-Pro (`25`) | **3-Suite Raw Mean** | **Retained vs Native** | Tools (`6`)* |
 |---|---:|---:|---:|---:|---:|---:|
-| **Official Native (`4.90 bpw · 258.26 GB`)** | `25/25` (`100.0%`) | `24/25` (`96.0%`) | `20/25` (`80.0%`) | `5/6` (`83.3%`) | **`89.83%`** | `100.0%` |
-| **`ROQ-Pro (2.62 bpw · 138.08 GB)`** | `25/25` (`100.0%`) | `23/25` (`92.0%`) | `20/25` (`80.0%`) | `5/6` (`83.3%`) | **`88.83%`** | **`98.9%`** |
-| **`ROQ-Turbo (1.66 bpw · 87.65 GB)`** | `25/25` (`100.0%`) | `24/25` (`96.0%`) | `22/25` (`88.0%`) | `6/6` (`100.0%`) | **`96.00%`** | **`106.9%`** |
-| **`ROQ-Ultra (1.09 bpw · 57.73 GB · 0 GB RAM)`** | `24/25` (`96.0%`) | `22/25` (`88.0%`) | `19/25` (`76.0%`) | **`6/6` (`100.0%`)** | **`90.00%`** | **`100.2%`** |
+| **Official Native (`4.90 bpw · 258.26 GB`)** | `25/25` (`100.0%`) | `24/25` (`96.0%`) | `20/25` (`80.0%`) | **`92.00%`** (`69/75`) | `100.0%` | `5/6` (`83.3%`) |
+| **`ROQ-Pro (2.62 bpw · 138.08 GB)`** | `25/25` (`100.0%`) | `23/25` (`92.0%`) | `20/25` (`80.0%`) | **`90.67%`** (`68/75`) | **`98.6%`** | `5/6` (`83.3%`) |
+| **`ROQ-Turbo (1.66 bpw · 87.65 GB)`** | `25/25` (`100.0%`) | `24/25` (`96.0%`) | `22/25` (`88.0%`) | **`94.67%`** (`71/75`) | `102.9%` *(+2 tasks)* | `6/6` (`100.0%`) |
+| **`ROQ-Ultra (1.09 bpw · 57.73 GB · 0 GB RAM)`** | `25/25` (`100.0%`) | `22/25` (`88.0%`) | `18/25` (`72.0%`) | **`86.67%`** (`65/75`) | **`94.2%`** | `6/6` (`100.0%`) |
 
-### B. Full 6-Suite Capability Evaluation (`186` Identical Tasks — `ROQ-Turbo` vs Pure-VRAM `ROQ-Ultra`)
+### B. Full 5-Suite Raw Capability Evaluation (`180` Core Tasks + `6`-Task Tool Smoke Test)
 
-| Benchmark | `ROQ-Turbo (1.66 bpw · 87.65 GB)` | Pure-VRAM `ROQ-Ultra (1.09 bpw · 57.73 GB)` | `ROQ-Ultra` Finished Acc | Retained (`Ultra / Turbo`) |
-|---|---:|---:|---:|---:|
-| **HumanEval** (`50` real Python unit tests) | **`100.0%`** (`50/50`) | **`96.0%`** (`48/50`) | `96.0%` (`48/50`) | `96.0%` |
-| **GSM8K** (`50` math word problems) | **`98.0%`** (`49/50`) | **`92.0%`** (`46/50`) | `92.0%` (`46/50`) | `93.9%` |
-| **MMLU-Pro** (`50` 10-choice expert reasoning) | **`88.0%`** (`44/50`) | **`74.0%`** (`37/50`) | `75.5%` (`37/49`) | `84.1%` |
-| **GPQA-Diamond** (`20` PhD-level science) | **`90.0%`** (`18/20`) | **`85.0%`** (`17/20`) | `92.9%` (`13/14`) | `94.4%` |
-| **AIME 2025** (`10` Olympiad math problems) | **`80.0%`** (`8/10`) | **`80.0%`** (`8/10`) | **`100.0%`** (`7/7` zero wrong!) | `100.0%` |
-| **Tool-Calling** (`6` schema & multi-turn) | **`100.0%`** (`6/6`) | **`100.0%`** (`6/6`) | **`100.0%`** (`6/6`) | **`100.0%`** |
-| **6-Suite Mean** | **`92.67%`** (`96.7%` fin) | **`87.83%`** (`92.7%` fin) | **`92.73%`** | **`94.8%`** |
+| Benchmark | `ROQ-Turbo (1.66 bpw · 87.65 GB)` Raw | Pure-VRAM `ROQ-Ultra (1.09 bpw · 57.73 GB)` Raw | Retained (`Ultra / Turbo`) |
+|---|---:|---:|---:|
+| **HumanEval** (`50` real Python unit tests) | **`100.0%`** (`50/50`) | **`96.0%`** (`48/50`) | `96.0%` |
+| **GSM8K** (`50` math word problems) | **`98.0%`** (`49/50`) | **`92.0%`** (`46/50`) | `93.9%` |
+| **MMLU-Pro** (`50` 10-choice expert reasoning) | **`88.0%`** (`44/50`) | **`74.0%`** (`37/50`) | `84.1%` |
+| **GPQA-Diamond** (`20` PhD-level science) | **`90.0%`** (`18/20`) | **`85.0%`** (`17/20`) | `94.4%` |
+| **AIME 2025** (`10` Olympiad math problems) | **`80.0%`** (`8/10`) | **`80.0%`** (`8/10`) | `100.0%` |
+| **5-Suite Raw Mean** | **`91.20%`** | **`85.40%`** | **`93.6%`** |
+| **Pooled Raw (`180` core tasks)** | **`93.9%`** (`169/180`) | **`86.7%`** (`156/180`) | **`92.3%`** |
+| **Tool-Calling (`6`)* *(smoke test)* | **`100.0%`** (`6/6`) | **`100.0%`** (`6/6`) | `100.0%` |
 
-> Full `ROQ-Pro` 156-task eval (`HumanEval 50`, `GSM8K 50`, `MMLU-Pro 50`, `Tools 6`): **`100.0%`** HumanEval (`50/50`), **`96.0%`** GSM8K (`48/50`), **`84.0%`** MMLU-Pro (`42/50`), **`83.3%`** Tool-Calling (`5/6`) (`90.83%` 4-suite mean).
+*\*`Tools (6)` is a 6-task schema smoke check excluded from headline means. Full `ROQ-Pro` 156-task eval (`HumanEval 50`, `GSM8K 50`, `MMLU-Pro 50`, `Tools 6`): **`100.0%`** HumanEval (`50/50`), **`96.0%`** GSM8K (`48/50`), **`84.0%`** MMLU-Pro (`42/50`) (`93.33%` 3-suite raw mean), plus `5/6` Tool-Calling.*
 
 ---
 

@@ -2692,6 +2692,7 @@ void MuseGlimmerEngine::forward(const std::vector<int32_t>& tokens, ISequenceSta
     };
     if (!return_all_logits) {
         for (int off = 0; off < n; off += max_prefill_chunk_) {
+            if (is_cancelled()) { out_logits.clear(); return; }
             int c = std::min(max_prefill_chunk_, n - off);
             bool is_last = (off + c == n);
             run_chunk_mm(off, c, is_last ? &out_logits : nullptr, false);
@@ -2700,6 +2701,7 @@ void MuseGlimmerEngine::forward(const std::vector<int32_t>& tokens, ISequenceSta
     }
     out_logits.resize(static_cast<size_t>(n) * cfg_.vocab_size);
     for (int off = 0; off < n; off += max_prefill_chunk_) {
+        if (is_cancelled()) { out_logits.clear(); return; }
         int c = std::min(max_prefill_chunk_, n - off);
         std::vector<float> sub;
         run_chunk_mm(off, c, &sub, true);

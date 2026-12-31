@@ -8,11 +8,11 @@
 
 `DeepSeek-V4.1-Flash-1214` is a **544B-parameter** Sparse MoE + Engram architecture (`40` layers, `384` routed experts/layer with Top-6 routing, `H = 6144`, `I = 2304`, 4-stream Manifold-Constrained Hyper-Connections `mHC`, Compressed Sparse Attention `CSA2` with `512`-top-k Lightning Indexer, and two 384M-row N-gram Engram tables at Layers 1 & 14). The official HuggingFace checkpoint totals **`510.29 GB` (`475.25 GiB`)** (`358.8 GB` active transformer/MoE + `151.5 GB` Engram tables).
 
-| Tier | Active Quant Precision | Total Disk Size | Reduction vs Native (`510.29 GB`) | Memory Placement (`2× R9700`) | 5-Domain Mean KL vs Native | 5-Domain Top-5 vs Native | 6-Suite Cap Mean (Finished / Raw) | Decode (`B=1`, short → `262K` → `1M`) |
+| Tier | Active Quant Precision | Total Disk Size | Reduction vs Native (`510.29 GB`) | Memory Placement (`2× R9700`) | 5-Domain Mean KL vs Native | 5-Domain Top-5 vs Native | 5-Suite Raw Mean (Pooled 100) | Decode (`B=1`, short → `262K` → `1M`) |
 |---|---:|---:|---:|---|---:|---:|---:|---:|
 | **Official Native Ref** (`FP8 / FP4-E2M1`) | `4.25 bpw` active | `510.29 GB` (`475.25 GiB`) | Baseline (`1.00×`) | `13.04 GB` VRAM + host `mmap` staged experts/Engram | `0.0000` | `100.00%` | Ref | Staged NVMe/RAM ref |
-| **`ROQ-v4-Turbo (2.11 bpw active · 250.14 GB / 232.96 GiB)`** *(recommended quality)* | `2.11 bpw` active (`FT20` mid + `FT25` edge + `FT40` attn/shared + `FT60` head + exact L2 row-scale refit + `FP4` Engram) | **`250.14 GB`** (`232.96 GiB`) | **`-51.0%`** (`2.04×`) | `54.22 GB` VRAM + `50.84 GB` GTT (`14` VRAM, `16` GTT, `10` staged) | **`0.4445`** (`+15.05% ΔPPL`) | **`94.60%`** (`82.86%` Top-1) | **`91.55%`** fin / **`76.44%`** raw (`87/106 = 82.1%` overall) | `6.6 tok/s` (`21.4 tok/s` prefill) |
-| **`ROQ-v4-Ultra (1.55 bpw active · 213.53 GB / 198.86 GiB)`** *(fastest / 100% resident)* | `1.55 bpw` active (`FT15` mid + `FT175` edge + `FT30` attn/shared + `FT50` head + `FP4` Engram) | **`213.53 GB`** (`198.86 GiB`) | **`-58.2%`** (`2.39×`) | `54.14 GB` VRAM + `50.92 GB` GTT (**`19` VRAM, `21` GTT, `0` staged!**) | `0.9722` (`+87.82% ΔPPL`) | `88.89%` (`66.98%` Top-1) | **`89.14%`** fin / `66.44%` raw (`75/106 = 70.8%` overall) | **`18.0`** → **`12.4`** → **`9.2 tok/s`** (`43.5 tok/s` prefill) |
+| **`ROQ-v4-Turbo (2.11 bpw active · 250.14 GB / 232.96 GiB)`** *(recommended quality)* | `2.11 bpw` active (`FT20` mid + `FT25` edge + `FT40` attn/shared + `FT60` head + exact L2 row-scale refit + `FP4` Engram) | **`250.14 GB`** (`232.96 GiB`) | **`-51.0%`** (`2.04×`) | `54.22 GB` VRAM + `50.84 GB` GTT (`14` VRAM, `16` GTT, `10` staged) | **`0.4445`** (`+15.05% ΔPPL`) | **`94.60%`** (`82.86%` Top-1) | **`78.40%`** (`83/100 = 83.0%` pooled, `4/6` Tools) | `6.6 tok/s` (`21.4 tok/s` prefill) |
+| **`ROQ-v4-Ultra (1.55 bpw active · 213.53 GB / 198.86 GiB)`** *(fastest / 100% resident)* | `1.55 bpw` active (`FT15` mid + `FT175` edge + `FT30` attn/shared + `FT50` head + `FP4` Engram) | **`213.53 GB`** (`198.86 GiB`) | **`-58.2%`** (`2.39×`) | `54.14 GB` VRAM + `50.92 GB` GTT (**`19` VRAM, `21` GTT, `0` staged!**) | `0.9722` (`+87.82% ΔPPL`) | `88.89%` (`66.98%` Top-1) | `59.73%` (`69/100 = 69.0%` pooled, `6/6` Tools) | **`18.0`** → **`12.4`** → **`9.2 tok/s`** (`43.5 tok/s` prefill) |
 
 > **Exact Bitwise Dead-Neuron Audit**: Audited all `40 × 384 × 2,304 = 35,389,440` routed expert neurons across `w1`, `w3`, and `w2` during quantization: **`0 / 35,389,440` (`0.00000%`) dead neurons** — DeepSeek-V4.1-Flash has 100% live SwiGLU-clamped expert capacity, so zero structural pruning is applied.
 
@@ -53,21 +53,21 @@ Measured with `./build/roq-bench --bf16-ref /mnt/models/DeepSeek-V4.1-Flash-1214
 
 Evaluated end-to-end through the OpenAI-compatible `roq-serve` HTTP server with identical prompts, official DeepSeek-V4.1 BPE + `<｜DSML｜ calls>` chat/tool template, `max_tokens_cap = 2048`, `reasoning_effort = low` on `GPQA-Diamond`/`AIME 2025`, and `off` on `HumanEval`/`GSM8K`/`MMLU-Pro`/`Tools`. Per-task JSONs: [deepseek_v41_flash_v4_turbo_eval.json](deepseek_v41_flash_v4_turbo_eval.json) · [deepseek_v41_flash_v4_ultra_eval.json](deepseek_v41_flash_v4_ultra_eval.json).
 
-| Benchmark | Tasks | `ROQ-v4-Turbo (2.11 bpw · 250.14 GB)` Raw | `ROQ-v4-Turbo` Finished Acc | `ROQ-v4-Ultra (1.55 bpw · 213.53 GB)` Raw | `ROQ-v4-Ultra` Finished Acc |
-|---|---:|---:|---:|---:|---:|
-| **HumanEval** *(sandboxed Python exec)* | 25 | **25/25 (100.0%)** | **25/25 (100.0%)** | **25/25 (100.0%)** | **25/25 (100.0%)** |
-| **GSM8K** *(step-by-step math)* | 25 | **24/25 (96.0%)** | **24/24 (100.0%)** | **23/25 (92.0%)** | **22/22 (100.0%)** |
-| **MMLU-Pro** *(10-way stratified)* | 25 | **19/25 (76.0%)** | **19/23 (82.6%)** | 15/25 (60.0%) | 15/22 (68.2%) |
-| **GPQA-Diamond** *(PhD science, 2048 cap)* | 15 | **9/15 (60.0%)** | **6/6 (100.0%)** *(+3 trunc. correct)* | 4/15 (26.7%) | 2/2 (100.0%) *(+2 trunc. correct)* |
-| **AIME 2025** *(Olympiad math, 2048 cap)* | 10 | **6/10 (60.0%)** | **6/6 (100.0%)** | 2/10 (20.0%) | 2/3 (66.7%) |
-| **Tool-Calling (`<｜DSML｜ calls>`)** | 6 | 4/6 (66.7%) *(6/6 valid DSML)* | 4/6 (66.7%) | **6/6 (100.0%)** | **6/6 (100.0%)** |
-| **Overall Pooled (`106` tasks)** | **106** | **87/106 (82.1%)** | **84/90 (93.3%)** | 75/106 (70.8%) | 72/80 (90.0%) |
-| **6-Suite Unweighted Mean** | **6 suites** | **76.44%** | **91.55%** | 66.44% | 89.14% |
+| Benchmark | Tasks | `ROQ-v4-Turbo (2.11 bpw · 250.14 GB)` Raw | `ROQ-v4-Ultra (1.55 bpw · 213.53 GB)` Raw | `Turbo` / `Ultra` Finished *(ref)* |
+|---|---:|---:|---:|---:|
+| **HumanEval** *(sandboxed Python exec)* | 25 | **25/25 (100.0%)** | **25/25 (100.0%)** | `25/25` / `25/25` |
+| **GSM8K** *(step-by-step math)* | 25 | **24/25 (96.0%)** | **23/25 (92.0%)** | `24/24` / `22/22` |
+| **MMLU-Pro** *(10-way stratified)* | 25 | **19/25 (76.0%)** | 15/25 (60.0%) | `19/23` / `15/22` |
+| **GPQA-Diamond** *(PhD science, 2048 cap)* | 15 | **9/15 (60.0%)** | 4/15 (26.7%) | `6/6` / `2/2` |
+| **AIME 2025** *(Olympiad math, 2048 cap)* | 10 | **6/10 (60.0%)** | 2/10 (20.0%) | `6/6` / `2/3` |
+| **5-Suite Raw Mean (`100` core tasks)** | **5 suites** | **78.40%** | **59.73%** | — |
+| **Pooled Raw (`100` core tasks)** | **100** | **83/100 (83.0%)** | **69/100 (69.0%)** | — |
+| **Tool-Calling (`<｜DSML｜ calls>`)* *(smoke test)* | 6 | 4/6 (66.7%) *(6/6 valid DSML)* | **6/6 (100.0%)** | `4/6` / `6/6` |
 
 Key observations:
-- **Zero-degradation coding & math**: Both `ROQ-v4-Turbo` and `ROQ-v4-Ultra` achieve **25/25 (100.0% pass@1)** on real sandboxed Python HumanEval execution and **100.0% finished accuracy** on GSM8K (`96.0%` / `92.0%` raw).
-- **Strong PhD-level & Olympiad reasoning at `-51.0%` size**: On `ROQ-v4-Turbo`, every finished response on `GPQA-Diamond` (`6/6`) and `AIME 2025` (`6/6`) was **100.0% exact**, reaching **60.0% raw** even under a strict `2,048`-token generation budget.
-- **Native `<｜DSML｜>` Tool-Calling**: `ROQ-v4-Ultra` scored **6/6 (100.0%)** on schema-validated multi-turn tool invocations, and `ROQ-v4-Turbo` produced **6/6 valid DSML `tool_calls`/`stop`** responses (`4/6` strict matcher pass).
+- **Zero-degradation coding & math**: Both `ROQ-v4-Turbo` and `ROQ-v4-Ultra` achieve **25/25 (100.0% pass@1)** on real sandboxed Python HumanEval execution and **`96.0%` / `92.0%` raw** on GSM8K.
+- **Clear quality gap on hard reasoning (`+18.7 pp` raw)**: Under the matched `2,048`-token cap, `ROQ-v4-Turbo` achieves **`60.0%` raw** on both `GPQA-Diamond` (`9/15`) and `AIME 2025` (`6/10`) vs `26.7%` / `20.0%` on `ROQ-v4-Ultra`, matching the `2.19×` KL gap (`0.4445` vs `0.9722`). *(Finished-only ratios are shown for reference only because high truncation rates on `v4-Ultra` cause survivorship bias.)*
+- **Native `<｜DSML｜>` Tool-Calling**: Reported separately as a 6-task smoke check; `ROQ-v4-Ultra` scored **6/6 (100.0%)** and `ROQ-v4-Turbo` produced **6/6 valid DSML `tool_calls`/`stop`** responses (`4/6` strict matcher pass).
 
 ---
 

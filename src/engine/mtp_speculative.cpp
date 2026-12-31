@@ -371,6 +371,7 @@ void RoqEngine::prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
     }
 
     forward(suffix_tokens, state, out_logits, false);
+    if (is_cancelled() || out_logits.empty()) { out_logits.clear(); return; }
     if (!has_mtp()) return;
 
     state.ensure_mtp_snapshots(cfg_);

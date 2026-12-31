@@ -1324,6 +1324,115 @@ __global__ void hy4_indexer_scores_kernel(const float* __restrict__ q_ix,    // 
     if (lane == 0) scores[static_cast<int64_t>(t) * stride + g] = total;
 }
 
+// Native AMD RDNA 4 (gfx1201) BF16->FP32 WMMA Tiled Compressed Indexer (16x K-reuse + 0 bank conflicts!)
+// Grid: (ceil(max_groups / 64), ceil(T / BT)), Block: 128 (4 waves), 21.8 KB LDS (2 WGs/CU!), SCR = 0B!
+template <int BT>
+__global__ __launch_bounds__(128)
+void hy4_indexer_scores_wmma_kernel(const float* __restrict__ q_ix,
+                                    const float* __restrict__ head_w,
+                                    const uint16_t* __restrict__ k_grp,
+                                    float* __restrict__ scores,
+                                    int T, int start_pos, int n_heads,
+                                    int stride, float w_scale) {
+    const int g0    = static_cast<int>(blockIdx.x) * 64;
+    const int t0    = static_cast<int>(blockIdx.y) * BT;
+    const int t_cnt = min(BT, T - t0);
+    if (t_cnt <= 0) return;
+
+    const int max_own_group = (start_pos + t0 + t_cnt - 1) >> 2;
+    if (g0 >= max_own_group) return;
+
+    const int tid       = threadIdx.x;
+    const int wid       = tid >> 5;   // 0..3 (4x16 = 64 groups!)
+    const int lane      = tid & 31;
+    const int lane_row  = lane & 15;  // 0..15
+    const int lane_half = lane >> 4;  // 0..1
+
+    __shared__ alignas(16) uint16_t sK[64][136]; // 17,408 B (+8 padding = 0 LDS bank conflicts!)
+    __shared__ alignas(16) uint16_t sQ[16][136]; //  4,352 B
+    __shared__ float sW[16];                     //     64 B -> Total 21,824 B <= 32 KB (2 WGs/CU!)
+
+    // 1. Load K[g0 .. g0+63, 0..127] BF16 ONCE across BT query tokens via coalesced uint4 loads!
+    const int k_valid = min(64, max_own_group - g0);
+    for (int idx = tid; idx < 1024; idx += 128) {
+        const int kl  = idx >> 4;
+        const int kc8 = (idx & 15) << 3;
+        if (kl < k_valid) {
+            *reinterpret_cast<uint4*>(&sK[kl][kc8]) =
+                *reinterpret_cast<const uint4*>(k_grp + static_cast<int64_t>(g0 + kl) * 128 + kc8);
+        } else {
+            *reinterpret_cast<uint4*>(&sK[kl][kc8]) = make_uint4(0, 0, 0, 0);
+        }
+    }
+    __syncthreads();
+
+    const int k_b_row = wid * 16 + lane_row;
+    const int g_out   = g0 + k_b_row;
+
+    // 2. Score up to BT tokens reusing sK[64][136]!
+    for (int bt = 0; bt < t_cnt; ++bt) {
+        const int t = t0 + bt;
+        const int own_group = (start_pos + t) >> 2;
+        if (g0 >= own_group) continue;
+
+        const float* qt = q_ix   + static_cast<int64_t>(t) * n_heads * 128;
+        const float* wt = head_w + static_cast<int64_t>(t) * n_heads;
+        float total = 0.0f;
+
+        for (int h0 = 0; h0 < n_heads; h0 += 16) {
+            if (tid < 16) {
+                sW[tid] = wt[h0 + tid] * w_scale;
+            }
+            for (int idx = tid; idx < 512; idx += 128) {
+                const int r  = idx >> 5;
+                const int d4 = (idx & 31) << 2;
+                const float4 qv = *reinterpret_cast<const float4*>(qt + static_cast<int64_t>(h0 + r) * 128 + d4);
+                uint64_t pk = static_cast<uint64_t>(hy4_f32_to_bf16(qv.x)) |
+                             (static_cast<uint64_t>(hy4_f32_to_bf16(qv.y)) << 16) |
+                             (static_cast<uint64_t>(hy4_f32_to_bf16(qv.z)) << 32) |
+                             (static_cast<uint64_t>(hy4_f32_to_bf16(qv.w)) << 48);
+                *reinterpret_cast<uint64_t*>(&sQ[r][d4]) = pk;
+            }
+            __syncthreads();
+
+            hy4_fp32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll 2
+            for (int ks = 0; ks < 8; ++ks) {
+                const int kd = ks * 16 + lane_half * 8;
+                hy4_bf16x8_t af, bf;
+                uint4 va = *reinterpret_cast<const uint4*>(&sQ[lane_row][kd]);
+                uint4 vb = *reinterpret_cast<const uint4*>(&sK[k_b_row][kd]);
+                memcpy(&af, &va, 16);
+                memcpy(&bf, &vb, 16);
+#if defined(__gfx1201__) || defined(__GFX12__)
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, s_acc);
+#else
+                for (int i = 0; i < 8; ++i) {
+                    float ss = 0.0f;
+                    for (int kk = 0; kk < 16; ++kk) {
+                        ss = fmaf(hy4_bf16_to_f32(sQ[lane_half * 8 + i][ks * 16 + kk]),
+                                  hy4_bf16_to_f32(sK[k_b_row][ks * 16 + kk]), ss);
+                    }
+                    s_acc[i] += ss;
+                }
+#endif
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float rv = (s_acc[i] > 0.0f) ? s_acc[i] : 0.0f;
+                total = fmaf(rv, sW[lane_half * 8 + i], total);
+            }
+            __syncthreads();
+        }
+
+        // Single-shuffle merge across lane_half (heads 0..7 + 8..15 for group g_out!)
+        total += __shfl_xor(total, 16, 32);
+        if (lane_half == 0 && g_out < own_group) {
+            scores[static_cast<int64_t>(t) * stride + g_out] = total;
+        }
+    }
+}
+
 __global__ void hy4_indexer_select_kernel(const float* __restrict__ scores,
                                           int32_t* __restrict__ topk_tokens,
                                           int T, int start_pos, const int32_t* __restrict__ pos_ptr,
@@ -4354,10 +4463,18 @@ void launch_hy4_indexer_score_and_select(const float* d_q_ix,
     // Launch enough group blocks to cover max_groups_stride when graphed (d_pos_ptr != nullptr) or exact own_group
     int max_g = (d_pos_ptr != nullptr) ? max_groups_stride : ((start_pos + T - 1) >> 2);
     if (max_g > 0) {
-        dim3 grid((max_g + 7) / 8, T);
-        hipLaunchKernelGGL(hy4_indexer_scores_kernel, grid, dim3(256), 0, stream,
-                           d_q_ix, d_head_w, cache.d_k_groups, d_scores_scratch,
-                           T, start_pos, d_pos_ptr, n_heads, head_dim, max_groups_stride, w_scale);
+        if (T >= 4 && d_pos_ptr == nullptr && head_dim == 128 && (n_heads & 15) == 0 && n_heads > 0) {
+            constexpr int BT = 16;
+            dim3 grid((max_g + 63) / 64, (T + BT - 1) / BT);
+            hipLaunchKernelGGL((hy4_indexer_scores_wmma_kernel<BT>), grid, dim3(128), 0, stream,
+                               d_q_ix, d_head_w, cache.d_k_groups, d_scores_scratch,
+                               T, start_pos, n_heads, max_groups_stride, w_scale);
+        } else {
+            dim3 grid((max_g + 7) / 8, T);
+            hipLaunchKernelGGL(hy4_indexer_scores_kernel, grid, dim3(256), 0, stream,
+                               d_q_ix, d_head_w, cache.d_k_groups, d_scores_scratch,
+                               T, start_pos, d_pos_ptr, n_heads, head_dim, max_groups_stride, w_scale);
+        }
     }
     hipLaunchKernelGGL(hy4_indexer_select_kernel, dim3(T), dim3(256), 0, stream,
                        d_scores_scratch, d_topk_tokens, T, start_pos, d_pos_ptr,

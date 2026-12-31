@@ -25,17 +25,21 @@ All evaluations were executed live on this machine using the exact official **Te
 
 Every model was served live through `roq-serve` (`--max-batch 16 --ctx 16384 --kv fp8`, `temperature=0.0`) and evaluated with [`tools/eval_suite.py`](../tools/eval_suite.py) (`--workers 8`, `reasoning_effort=high` on AIME 2025 & GPQA-Diamond, `low` on MMLU-Pro, `off` on HumanEval/GSM8K/Tools) on the **exact same 186 tasks**.
 
-### Raw Accuracy (All 186 Tasks — Unfinished Counted Wrong)
+### Raw Accuracy (Primary — All 180 Core Tasks + Separate 6-Task Tool Smoke Test)
 
-| Model / Tier | Disk Size (Lang+MTP) | HumanEval (50) | GSM8K (50) | MMLU-Pro (50) | GPQA-Diamond (20) | AIME 2025 (10) | Tool-Calling (6) | 6-Suite Mean | Live Agg. tok/s |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Official Native (`5.05 bpw · 59.98 GB`)** | `59.98 GB` (`55.86 GiB`) | `47/50` (`94.0%`) | `48/50` (`96.0%`) | `40/50` (`80.0%`) | `18/20` (`90.0%`) | `9/10` (`90.0%`) | `5/6` (`83.3%`) | **`88.89%`** | `109.6 tok/s` |
-| **`ROQ-Max (4.45 bpw · 54.87 GB)`** | `54.87 GB` (`51.11 GiB`) | `48/50` (`96.0%`) | `48/50` (`96.0%`) | **`41/50` (`82.0%`)** | `17/20` (`85.0%`) | `8/10` (`80.0%`) | `5/6` (`83.3%`) | `87.06%` (`-1.83 pt`) | `169.0 tok/s` (`1.54×`) |
-| **`ROQ-Pro (3.95 bpw · 48.68 GB)`** | `48.68 GB` (`45.34 GiB`) | `49/50` (`98.0%`) | `47/50` (`94.0%`) | `40/50` (`80.0%`) | **`20/20` (`100.0%`)** | `9/10` (`90.0%`) | `5/6` (`83.3%`) | **`90.89%` (`+2.00 pt`)** | `167.8 tok/s` (`1.53×`) |
-| **`ROQ-Turbo (3.02 bpw · 37.24 GB)`** | `37.24 GB` (`34.68 GiB`) | **`50/50` (`100.0%`)** | `48/50` (`96.0%`) | `36/50` (`72.0%`) | `17/20` (`85.0%`) | `6/10` (`60.0%`) | **`6/6` (`100.0%`)** | `85.50%` (`-3.39 pt`) | `169.9 tok/s` (`1.55×`) |
-| **`ROQ-Ultra (2.53 bpw · 31.21 GB)`** | `31.21 GB` (`29.07 GiB`) | `47/50` (`94.0%`) | **`49/50` (`98.0%`)** | `26/50` (`52.0%`) | `13/20` (`65.0%`) | **`10/10` (`100.0%`)** | `5/6` (`83.3%`) | `82.05%` (`-6.84 pt`) | **`176.3 tok/s` (`1.61×`)** |
+| Model / Tier | Disk Size (Lang+MTP) | HumanEval (50) | GSM8K (50) | MMLU-Pro (50) | GPQA-Diamond (20) | AIME 2025 (10) | **5-Suite Raw Mean** | **Pooled (180)** | Tools (6)* | Live Agg. tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Official Native (`5.05 bpw · 59.98 GB`)** | `59.98 GB` (`55.86 GiB`) | `47/50` (`94.0%`) | `48/50` (`96.0%`) | `40/50` (`80.0%`) | `18/20` (`90.0%`) | `9/10` (`90.0%`) | **`90.00%`** | **`90.0%`** (`162/180`) | `5/6` (`83.3%`) | `109.6 tok/s` |
+| **`ROQ-Max (4.45 bpw · 54.87 GB)`** | `54.87 GB` (`51.11 GiB`) | `48/50` (`96.0%`) | `48/50` (`96.0%`) | **`41/50` (`82.0%`)** | `17/20` (`85.0%`) | `8/10` (`80.0%`) | `87.80%` (`-2.20 pt`) | **`90.0%`** (`162/180`) | `5/6` (`83.3%`) | `169.0 tok/s` (`1.54×`) |
+| **`ROQ-Pro (3.95 bpw · 48.68 GB)`** | `48.68 GB` (`45.34 GiB`) | `49/50` (`98.0%`) | `47/50` (`94.0%`) | `40/50` (`80.0%`) | **`20/20` (`100.0%`)** | `9/10` (`90.0%`) | **`92.40%`** (`+2.40 pt`) | **`91.7%`** (`165/180`) | `5/6` (`83.3%`) | `167.8 tok/s` (`1.53×`) |
+| **`ROQ-Turbo (3.02 bpw · 37.24 GB)`** | `37.24 GB` (`34.68 GiB`) | **`50/50` (`100.0%`)** | `48/50` (`96.0%`) | `36/50` (`72.0%`) | `17/20` (`85.0%`) | `6/10` (`60.0%`) | `82.60%` (`-7.40 pt`) | `87.2%` (`157/180`) | `6/6` (`100.0%`) | `169.9 tok/s` (`1.55×`) |
+| **`ROQ-Ultra (2.53 bpw · 31.21 GB)`** | `31.21 GB` (`29.07 GiB`) | `47/50` (`94.0%`) | **`49/50` (`98.0%`)** | `26/50` (`52.0%`) | `13/20` (`65.0%`) | **`10/10` (`100.0%`)** | `81.80%` (`-8.20 pt`) | `80.6%` (`145/180`) | `5/6` (`83.3%`) | **`176.3 tok/s` (`1.61×`)** |
 
-### Finished-Only Accuracy (Excluding Token-Cap Truncations — Directly Comparable to OXIL)
+*\*`Tools (6)` is a 6-task smoke check excluded from the 5-suite mean.*
+
+### Reference Only: Finished-Only Breakdown (Excluding Token-Cap Truncations)
+
+> *Note: Finished-only percentages exclude truncated tasks and are susceptible to survivorship bias; use the Raw Accuracy table and KL divergence below for primary comparisons.*
 
 | Model / Tier | HumanEval | GSM8K | MMLU-Pro | GPQA-Diamond | AIME 2025 | Tool-Calling | Finished 6-Suite Mean | Delta vs Native |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -287,8 +287,10 @@ void launch_m5_argmax_val_idx(const float* d_logits, int T, int V_local,
                               float* d_out_val, int32_t* d_out_idx,
                               hipStream_t stream);
 
-// Pre-allocate Mistral-5 MoE dedup/grouped scratch on device (HIP Graph capture safe!)
-void prealloc_m5_moe_scratch(int dev);
+// Pre-allocate Mistral-5 MoE dedup/grouped + GDP prefill scratch on device (HIP Graph & TP=2 P2P safe!)
+void prealloc_m5_moe_scratch(int dev, int max_tok = 2048, int topk = 10,
+                             int num_experts = 512, int latent_dim = 768,
+                             int local_gdp_heads = 12);
 
 // Native ROQ_MXFP4 GEMV / dequant helper (used by tests & quantizer)
 void launch_mxfp4_dequant_to_fp32(const void* d_mxfp4_payload, float* d_out,

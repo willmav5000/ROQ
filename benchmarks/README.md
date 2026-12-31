@@ -21,8 +21,8 @@ All ROQ quality, logit-fidelity, capability, 1M-context, load-speed, and through
   - **`LFM2.5-8B-A1B` (32E MoE)** (`16.94 GB` BF16, `0 / 1,261,568` dead neurons → `4.88 GB` `max` `342.2 tok/s` / `4.38 GB` `v4-pro` **`371.1 tok/s` `TP=2`** / `3.80 GB` `v4-turbo` **`14.1K tok/s` Grouped-WMMA MoE prefill**, **`389.0 tok/s` `TP=2`** / `1.97 GB` `v4-nano` **`437.3 tok/s` `TP=1`**, **`3,485 tok/s` `B=32`**, `72.7` @ `262K` / `20.6` @ `1M`)
 
 - **[deepseek-ai/DeepSeek-V4.1-Flash-1214 (`2× AMD Radeon AI PRO R9700`)](deepseek_v41_flash_results.md)** — Head-to-head comparison of **Official Native FP8/FP4 (`4.25 bpw active · 510.29 GB / 475.25 GiB`)** against **ROQ v4** (Wave32 Trellis + Exact L2 Row-Scale Refit + `0 / 35,389,440` Dead-Neuron Audit + CSA2 1M-Context + Engram FP4 + Zero-Copy Pinned GTT):
-  - **`ROQ-v4-Turbo (2.11 bpw active · 250.14 GB / 232.96 GiB)`** (`-51.0%` vs native, **`91.55%` finished mean**, `25/25` HumanEval, `24/25` GSM8K, `94.60%` Top-5 vs native)
-  - **`ROQ-v4-Ultra (1.55 bpw active · 213.53 GB / 198.86 GiB)`** (`-58.2%` vs native, **100% VRAM+GTT resident / `0` staged**, `25/25` HumanEval, `6/6` `<｜DSML｜>` Tool-Calling, **`18.0 tok/s` short / `12.4 tok/s` @ 262K / `9.2 tok/s` @ 1,048,500 (1M) ctx**)
+  - **`ROQ-v4-Turbo (2.11 bpw active · 250.14 GB / 232.96 GiB)`** (`-51.0%` vs native, **`78.4%` 5-suite raw / `83.0%` pooled (`83/100`)**, `25/25` HumanEval, `24/25` GSM8K, `94.60%` Top-5 vs native)
+  - **`ROQ-v4-Ultra (1.55 bpw active · 213.53 GB / 198.86 GiB)`** (`-58.2%` vs native, **100% VRAM+GTT resident / `0` staged**, `59.7%` 5-suite raw / `69.0%` pooled, `25/25` HumanEval, `6/6` `<｜DSML｜>` Tool-Calling, **`18.0 tok/s` short / `12.4 tok/s` @ 262K / `9.2 tok/s` @ 1,048,500 (1M) ctx**)
 
 - **[mistralai/NemoChonk-Flash-422B-A24B-Preview (`2× AMD Radeon AI PRO R9700`)](mistral5_flash_422b_results.md)** — Head-to-head comparison of **Official Native MXFP4/BF16 (`4.90 bpw · 258.26 GB / 240.52 GiB`)** against all 3 ROQ tiers (featuring **`ROQ-QT` Tail-Biting Trellis + Step-128 $H_z$ GPTQ + 16.26% Lossless Dead-Neuron Compaction**):
   - **`ROQ-Pro (2.62 bpw · 138.08 GB / 128.60 GiB)`**
@@ -31,8 +31,8 @@ All ROQ quality, logit-fidelity, capability, 1M-context, load-speed, and through
 
 - **[meta-models/Muse-Glimmer-1.5-30B (`1× & 2× AMD Radeon AI PRO R9700`)](muse_glimmer_30b_results.md)** — Head-to-head comparison of **Official BF16 (`16.00 bpw · 59.58 GB / 55.49 GiB`)** against **ROQ v4** (Zero-LUT Algebraic `16×16`-Tile Trellis `ROQ-FT15..FT60` + Two-Sided `FWHT-128` + Shrinkage Block-16 LDLQ + MCKP 208-component KL allocation + `v_dot4_i32_iu8` / `v_wmma_i32_16x16x16_iu8`, beating Ora Computing GGUF & ROQ v3 in size, speed, and capability):
   - **`ROQ-v4-Pro (4.08 bpw · 14.20 GB / 13.22 GiB)`** (`0.0328` KL — `-13.9%` lower KL than `19.49 GB` v3-Max!, `60.8 tok/s` `TP=2`)
-  - **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB / 9.77 GiB)`** (`88.6%` fin / `83.7%` raw = `103.2%` / `97.5%` BF16, `71.7 tok/s` `TP=2`, smaller & faster than Ora `10.74 GB`)
-  - **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB / 8.05 GiB)`** (`84.2%` fin = `98.1%` BF16, `79.8 tok/s` `TP=2` / `1,614 tok/s` prefill / `21.0` @ `262K` / `6.7` @ `1M`, smaller & faster than Ora `8.88 GB`)
+  - **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB / 9.77 GiB)`** (`83.8%` 5-suite raw / `87.2%` pooled = `95.7%` BF16 pooled, `71.7 tok/s` `TP=2`, smaller & faster than Ora `10.74 GB`)
+  - **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB / 8.05 GiB)`** (`70.4%` 5-suite raw / `77.2%` pooled, `79.8 tok/s` `TP=2` / `1,614 tok/s` prefill / `21.0` @ `262K` / `6.7` @ `1M`, smaller & faster than Ora `8.88 GB`)
   - **[Native DFlash-2 Block-16 (`k=15`) Speculative Decoding Report](muse_glimmer_dflash2.md)** — Official 5-layer `Muse-Glimmer-1.5-30B-assistant` (`ROQ-PLAIN8` `+3.28 GB` VRAM, exact BF16 draft parity, Static HIP Graphs, zero-LDS `BM=16` Split-K WMMA): up to **`383.0 tok/s` (`5.0×`)** Math / **`369.7 tok/s`** JSON+Primes / **`579.2 tok/s`** peak JSON on `TP=2`, **`283.7 tok/s` (`6.7×`)** Math on `TP=1`, and **`373.8 tok/s`** live multi-turn stochastic `roq-serve`.
 
 - **[Qwen/Qwen4-35B-A3B (`2× AMD Radeon AI PRO R9700`)](qwen4_35b_a3b_results.md)** — Head-to-head comparison of **Original BF16 (`16.00 bpw · 113.65 GB`)** against all 4 ROQ tiers:
