@@ -340,19 +340,25 @@ void Mistral5Engine::run_moe_experts(int r, const M5MoeWeightsGPU& moe,
 
 void Mistral5Engine::restore_gdp_snap(Mistral5SequenceState& st, int snap_idx) {
     auto fn = [&](int r) {
-        ROQ_HIP_CHECK(hipSetDevice(r));
         auto& pr = st.ranks[r];
+        if (pr.owned_gdp_count <= 0) return;
+        ROQ_HIP_CHECK(hipSetDevice(r));
         launch_m5_gdp_restore_all(pr.d_gdp_S_ptr_arr, pr.d_gdp_S_snap_ptr_arr,
                                   pr.d_gdp_conv_ptr_arr, pr.d_gdp_conv_snap_ptr_arr,
-                                  st.num_gdp, st.gdp_local_heads, snap_idx, ranks_[r].stream);
+                                  pr.owned_gdp_count, st.gdp_local_heads, snap_idx, ranks_[r].stream);
     };
-    if (tp_size_ == 2) runner_.run_both(fn);
-    else fn(0);
+    if (pp_size_ > 1) {
+        for (int s = 0; s < pp_size_; ++s) fn(s);
+    } else if (tp_size_ == 2) {
+        runner_.run_both(fn);
+    } else {
+        fn(0);
+    }
 }
 
 void Mistral5Engine::destroy_decode_graphs() {
     for (int m = 0; m < 2; ++m) {
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < kMaxStages; ++r) {
             if (decode_graph_exec_[m][r]) {
                 (void)hipSetDevice(r);
                 (void)hipGraphExecDestroy(decode_graph_exec_[m][r]);
@@ -422,17 +428,24 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
     int L = cfg_.expert_latent_dim;
     int lr = compute_logits ? (all_logits ? T : 1) : 0;
 
+    const bool is_first = (pp_size_ == 1 || r == 0);
+    const bool is_last  = (pp_size_ == 1 || r == pp_size_ - 1);
+    const size_t bi_start = (pp_size_ > 1) ? static_cast<size_t>(stage_block_start_[r]) : 0;
+    const size_t bi_end   = (pp_size_ > 1) ? static_cast<size_t>(stage_block_end_[r])   : rs.blocks.size();
+
     // 1. Embed -> 3 wide residual streams [T, 3, H] (+ optional multimodal vision scatter!)
-    launch_m5_embed_wide(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, rs.codebooks,
-                         sc.d_streams, T, H, cfg_.num_residuals, stream);
-    if (mm_vis_count_ > 0 && mm_vis_embeds_[r] && mm_vis_tok_idx_[r]) {
-        launch_mm_scatter_embeds(sc.d_streams, mm_vis_embeds_[r], mm_vis_tok_idx_[r],
-                                 mm_vis_count_, H, cfg_.num_residuals, stream);
+    if (is_first) {
+        launch_m5_embed_wide(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, rs.codebooks,
+                             sc.d_streams, T, H, cfg_.num_residuals, stream);
+        if (mm_vis_count_ > 0 && r < 2 && mm_vis_embeds_[r] && mm_vis_tok_idx_[r]) {
+            launch_mm_scatter_embeds(sc.d_streams, mm_vis_embeds_[r], mm_vis_tok_idx_[r],
+                                     mm_vis_count_, H, cfg_.num_residuals, stream);
+        }
     }
 
-    // 2. Initial read + RMSNorm for block 0
-    {
-        const auto& b0 = rs.blocks[0];
+    // 2. Initial read + RMSNorm for this stage's first block
+    if (bi_start < bi_end) {
+        const auto& b0 = rs.blocks[bi_start];
         bool b0_sc = (b0.spec.ffn == M5FfnKind::MOE && b0.moe.has_shortcut);
         launch_m5_wide_read_norm(sc.d_streams,
                                  b0.attn_ws.rd, b0.d_attn_norm, sc.d_x_mixer,
@@ -440,9 +453,9 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
                                  T, H, cfg_.norm_eps, stream);
     }
 
-    // 3. 40 Hybrid Decoder Blocks
+    // 3. Hybrid Decoder Blocks owned by this stage/rank
     const bool fuse_m5_ar = (tp_size_ == 2 && !distill_cap_ && T <= 5 && H <= 8192);
-    for (size_t bi = 0; bi < rs.blocks.size(); ++bi) {
+    for (size_t bi = bi_start; bi < bi_end; ++bi) {
         const auto& blk = rs.blocks[bi];
 
         // --- Mixer: GDP or DSA ---
@@ -665,8 +678,8 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
             last_ws = &blk.ffn_ws;
         }
 
-        // --- Fused Wide Write + Next Block Read (or Final Readout) ---
-        if (bi + 1 < rs.blocks.size()) {
+        // --- Fused Wide Write + Next Block Read (or Stage Handoff / Final Readout) ---
+        if (bi + 1 < bi_end) {
             const auto& nxt = rs.blocks[bi + 1];
             bool nxt_sc = (nxt.spec.ffn == M5FfnKind::MOE && nxt.moe.has_shortcut);
             if (last_upd_needs_ar) {
@@ -682,6 +695,13 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
                                           nxt_sc, nxt.moe.shortcut_rd, nxt.moe.d_shortcut_norm, sc.d_x_shortcut,
                                           T, H, cfg_.norm_eps, stream);
             }
+        } else if (!is_last) {
+            // Final block on intermediate PP stage: update sc.d_streams in place for P2P handoff to stage r+1!
+            launch_m5_wide_write_read(sc.d_streams, last_upd, last_extra,
+                                      last_ws->ww, last_ws->rt,
+                                      false, last_ws->rd, nullptr, nullptr,
+                                      false, last_ws->rd, nullptr, nullptr,
+                                      T, H, cfg_.norm_eps, stream);
         } else {
             if (last_upd_needs_ar) {
                 comm_.allreduce_sum_m5_wide_write_read(r, sc.d_streams, last_ar_sub, last_rep_extra,
@@ -699,7 +719,8 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
         }
     }
 
-    // 4. LM Head + Argmax OR GPU Top-64+SumExp (graph-capture safe!)
+    // 4. LM Head + Argmax OR GPU Top-64+SumExp (only on last PP stage; graph-capture safe!)
+    if (!is_last) return;
     if (lr > 0 && topk_mode && lr <= 8) {
         int row0 = T - lr;
         const float* h_ptr = sc.d_h_final + static_cast<size_t>(row0) * H;
@@ -753,12 +774,14 @@ void Mistral5Engine::forward_chunk_impl(const std::vector<int32_t>& tokens, Mist
     const bool topk_mode = (out_topk != nullptr && lr > 0 && lr <= 8 && topk_inv_temp > 0.0f);
     const int gmode = topk_mode ? 1 : 0;
 
+    const int n_ranks = active_ranks();
+    const int head_r  = head_rank();
     int active_end = pos_start + T;
     int sparse_ix_cap = compute_sparse_ix_bucket(active_end, cfg_.ix_topk, st.kv_capacity);
     if (active_end > cfg_.ix_topk) {
         int score_rows = std::min(T, 32);
         int need_len = std::max(active_end, sparse_ix_cap);
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = 0; r < n_ranks; ++r) {
             ranks_[r].scratch.ensure_ix_scores(score_rows, need_len, r);
         }
     }
@@ -771,7 +794,7 @@ void Mistral5Engine::forward_chunk_impl(const std::vector<int32_t>& tokens, Mist
     float h_tk_sum[2][8]{};
 
     // Fast static HIP Graph path for T=1 decode & T=2..5 MTP verify across FULL 0 -> 1,048,576 context
-    // for BOTH greedy (gmode=0) AND stochastic temperature>0 (gmode=1)!
+    // for BOTH greedy (gmode=0) AND stochastic temperature>0 (gmode=1) — works on TP=1/2 AND PP=2..8!
     bool graph_head_ok = (argmax_only || topk_mode) && (mm_vis_count_ == 0);
     bool use_dec_graph = !has_host_staged_layers_ &&
                          (T == 1 && compute_logits && graph_head_ok && commit_state && !capture_gdp_snaps);
@@ -781,7 +804,7 @@ void Mistral5Engine::forward_chunk_impl(const std::vector<int32_t>& tokens, Mist
 
     if (use_dec_graph || use_ver_graph) {
         hipGraphExec_t* exec_arr = use_dec_graph ? decode_graph_exec_[gmode] : verify_graph_exec_[gmode][T];
-        const float* cur_ix_ptr = (sparse_ix_cap > 0) ? ranks_[0].scratch.d_ix_scores : nullptr;
+        const float* cur_ix_ptr = (sparse_ix_cap > 0) ? ranks_[head_r].scratch.d_ix_scores : nullptr;
         bool need_capture = use_dec_graph
             ? (!decode_graph_exec_[gmode][0] || decode_graph_state_id_[gmode] != st.state_id ||
                decode_graph_kv_cap_[gmode] != st.kv_capacity || decode_graph_ix_cap_[gmode] != sparse_ix_cap ||
@@ -791,14 +814,14 @@ void Mistral5Engine::forward_chunk_impl(const std::vector<int32_t>& tokens, Mist
                verify_graph_ix_ptr_[gmode][T] != cur_ix_ptr);
 
         if (need_capture) {
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = 0; r < n_ranks; ++r) {
                 if (exec_arr[r]) {
                     (void)hipSetDevice(r);
                     (void)hipGraphExecDestroy(exec_arr[r]);
                     exec_arr[r] = nullptr;
                 }
             }
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = 0; r < n_ranks; ++r) {
                 ROQ_HIP_CHECK(hipSetDevice(r));
                 auto& rs = ranks_[r];
                 hipGraph_t g = nullptr;
@@ -823,82 +846,168 @@ void Mistral5Engine::forward_chunk_impl(const std::vector<int32_t>& tokens, Mist
             }
         }
 
-        auto launch_rank = [&](int r) {
-            ROQ_HIP_CHECK(hipSetDevice(r));
-            auto& rs = ranks_[r];
-            auto& sc = rs.scratch;
-            hipStream_t stream = rs.stream;
+        if (pp_size_ > 1) {
+            const size_t handoff_floats = static_cast<size_t>(T) * cfg_.num_residuals * H;
             int32_t pos_val = pos_start;
-            ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(T) * sizeof(int32_t),
-                                         hipMemcpyHostToDevice, stream));
-            ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_pos, &pos_val, sizeof(int32_t), hipMemcpyHostToDevice, stream));
-            if (topk_mode) {
-                float it_val = topk_inv_temp;
-                ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_inv_temp, &it_val, sizeof(float), hipMemcpyHostToDevice, stream));
+            for (int s = 0; s < pp_size_; ++s) {
+                ROQ_HIP_CHECK(hipSetDevice(s));
+                auto& rs = ranks_[s];
+                auto& sc = rs.scratch;
+                hipStream_t stream = rs.stream;
+                if (s == 0) {
+                    ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(T) * sizeof(int32_t),
+                                                 hipMemcpyHostToDevice, stream));
+                }
+                ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_pos, &pos_val, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+                if (s == head_r && topk_mode) {
+                    float it_val = topk_inv_temp;
+                    ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_inv_temp, &it_val, sizeof(float), hipMemcpyHostToDevice, stream));
+                }
+                ROQ_HIP_CHECK(hipGraphLaunch(exec_arr[s], stream));
+                if (s + 1 < pp_size_) {
+                    pp_comm_.send_async(s, s + 1, sc.d_streams, ranks_[s + 1].scratch.d_streams,
+                                        handoff_floats, stream, ranks_[s + 1].stream);
+                }
             }
-            ROQ_HIP_CHECK(hipGraphLaunch(exec_arr[r], stream));
+            ROQ_HIP_CHECK(hipSetDevice(head_r));
+            auto& hsc = ranks_[head_r].scratch;
+            hipStream_t hstream = ranks_[head_r].stream;
             if (topk_mode) {
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_vals[r][0][0], sc.d_tk_out_vals, static_cast<size_t>(lr) * 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_idx[r][0][0], sc.d_tk_out_idx, static_cast<size_t>(lr) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[r], sc.d_tk_out_max, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[r], sc.d_tk_out_sum, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_vals[0][0][0], hsc.d_tk_out_vals, static_cast<size_t>(lr) * 64 * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_idx[0][0][0], hsc.d_tk_out_idx, static_cast<size_t>(lr) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, hstream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[0], hsc.d_tk_out_max, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[0], hsc.d_tk_out_sum, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, hstream));
             } else {
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[r], sc.d_argmax_val, lr * sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[r], sc.d_argmax_idx, lr * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[0], hsc.d_argmax_val, lr * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[0], hsc.d_argmax_idx, lr * sizeof(int32_t), hipMemcpyDeviceToHost, hstream));
             }
-            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
-        };
-        if (tp_size_ == 2) runner_.run_both(launch_rank);
-        else launch_rank(0);
-    } else {
-        auto run_rank = [&](int r) {
-            ROQ_HIP_CHECK(hipSetDevice(r));
-            auto& rs = ranks_[r];
-            auto& sc = rs.scratch;
-            hipStream_t stream = rs.stream;
-
-            ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(T) * sizeof(int32_t),
-                                         hipMemcpyHostToDevice, stream));
-            record_target_body_on_rank(r, st, T, pos_start, compute_logits, all_logits, argmax_only,
-                                       commit_state, capture_gdp_snaps, nullptr, 0, topk_mode, topk_inv_temp);
-
-            if (lr > 0) {
-                int row0 = T - lr;
-                const float* h_ptr = sc.d_h_final + static_cast<size_t>(row0) * H;
+            ROQ_HIP_CHECK(hipStreamSynchronize(hstream));
+        } else {
+            auto launch_rank = [&](int r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                auto& rs = ranks_[r];
+                auto& sc = rs.scratch;
+                hipStream_t stream = rs.stream;
+                int32_t pos_val = pos_start;
+                ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(T) * sizeof(int32_t),
+                                             hipMemcpyHostToDevice, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_pos, &pos_val, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+                if (topk_mode) {
+                    float it_val = topk_inv_temp;
+                    ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_inv_temp, &it_val, sizeof(float), hipMemcpyHostToDevice, stream));
+                }
+                ROQ_HIP_CHECK(hipGraphLaunch(exec_arr[r], stream));
                 if (topk_mode) {
                     ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_vals[r][0][0], sc.d_tk_out_vals, static_cast<size_t>(lr) * 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
                     ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_idx[r][0][0], sc.d_tk_out_idx, static_cast<size_t>(lr) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
                     ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[r], sc.d_tk_out_max, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, stream));
                     ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[r], sc.d_tk_out_sum, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, stream));
-                } else if (argmax_only && lr <= 16) {
+                } else {
                     ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[r], sc.d_argmax_val, lr * sizeof(float), hipMemcpyDeviceToHost, stream));
                     ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[r], sc.d_argmax_idx, lr * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                }
+                ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            };
+            if (tp_size_ == 2) runner_.run_both(launch_rank);
+            else launch_rank(0);
+        }
+    } else {
+        if (out_logits && lr > 0 && !argmax_only && !topk_mode) {
+            out_logits->resize(static_cast<size_t>(lr) * cfg_.vocab_size);
+        }
+        if (pp_size_ > 1) {
+            const size_t handoff_floats = static_cast<size_t>(T) * cfg_.num_residuals * H;
+            for (int s = 0; s < pp_size_; ++s) {
+                ROQ_HIP_CHECK(hipSetDevice(s));
+                auto& rs = ranks_[s];
+                auto& sc = rs.scratch;
+                hipStream_t stream = rs.stream;
+                if (s == 0) {
+                    ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(T) * sizeof(int32_t),
+                                                 hipMemcpyHostToDevice, stream));
+                }
+                record_target_body_on_rank(s, st, T, pos_start, compute_logits, all_logits, argmax_only,
+                                           commit_state, capture_gdp_snaps, nullptr, 0, topk_mode, topk_inv_temp);
+                if (s + 1 < pp_size_) {
+                    pp_comm_.send_async(s, s + 1, sc.d_streams, ranks_[s + 1].scratch.d_streams,
+                                        handoff_floats, stream, ranks_[s + 1].stream);
+                }
+            }
+            ROQ_HIP_CHECK(hipSetDevice(head_r));
+            auto& hrs = ranks_[head_r];
+            auto& hsc = hrs.scratch;
+            hipStream_t hstream = hrs.stream;
+            if (lr > 0) {
+                int row0 = T - lr;
+                const float* h_ptr = hsc.d_h_final + static_cast<size_t>(row0) * H;
+                if (topk_mode) {
+                    ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_vals[0][0][0], hsc.d_tk_out_vals, static_cast<size_t>(lr) * 64 * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                    ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_idx[0][0][0], hsc.d_tk_out_idx, static_cast<size_t>(lr) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, hstream));
+                    ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[0], hsc.d_tk_out_max, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                    ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[0], hsc.d_tk_out_sum, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                } else if (argmax_only && lr <= 16) {
+                    ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[0], hsc.d_argmax_val, lr * sizeof(float), hipMemcpyDeviceToHost, hstream));
+                    ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[0], hsc.d_argmax_idx, lr * sizeof(int32_t), hipMemcpyDeviceToHost, hstream));
                 } else if (out_logits) {
-                    for (int off = 0; off < lr; off += sc.logits_rows_max) {
-                        int sub = std::min(sc.logits_rows_max, lr - off);
-                        run_linear(r, h_ptr + static_cast<size_t>(off) * H, rs.lm_head, sc.d_logits, sub);
-                        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+                    for (int off = 0; off < lr; off += hsc.logits_rows_max) {
+                        int sub = std::min(hsc.logits_rows_max, lr - off);
+                        run_linear(head_r, h_ptr + static_cast<size_t>(off) * H, hrs.lm_head, hsc.d_logits, sub);
+                        ROQ_HIP_CHECK(hipStreamSynchronize(hstream));
                         for (int row = 0; row < sub; ++row) {
-                            float* dst = out_logits->data() + static_cast<size_t>(off + row) * cfg_.vocab_size + rs.vocab_start;
-                            ROQ_HIP_CHECK(hipMemcpy(dst, sc.d_logits + static_cast<size_t>(row) * rs.vocab_count,
-                                                    static_cast<size_t>(rs.vocab_count) * sizeof(float), hipMemcpyDeviceToHost));
+                            float* dst = out_logits->data() + static_cast<size_t>(off + row) * cfg_.vocab_size;
+                            ROQ_HIP_CHECK(hipMemcpy(dst, hsc.d_logits + static_cast<size_t>(row) * hrs.vocab_count,
+                                                    static_cast<size_t>(hrs.vocab_count) * sizeof(float), hipMemcpyDeviceToHost));
                         }
                     }
                 }
             }
-            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
-        };
+            ROQ_HIP_CHECK(hipStreamSynchronize(hstream));
+        } else {
+            auto run_rank = [&](int r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                auto& rs = ranks_[r];
+                auto& sc = rs.scratch;
+                hipStream_t stream = rs.stream;
 
-        if (out_logits && lr > 0 && !argmax_only && !topk_mode) {
-            out_logits->resize(static_cast<size_t>(lr) * cfg_.vocab_size);
+                ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(T) * sizeof(int32_t),
+                                             hipMemcpyHostToDevice, stream));
+                record_target_body_on_rank(r, st, T, pos_start, compute_logits, all_logits, argmax_only,
+                                           commit_state, capture_gdp_snaps, nullptr, 0, topk_mode, topk_inv_temp);
+
+                if (lr > 0) {
+                    int row0 = T - lr;
+                    const float* h_ptr = sc.d_h_final + static_cast<size_t>(row0) * H;
+                    if (topk_mode) {
+                        ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_vals[r][0][0], sc.d_tk_out_vals, static_cast<size_t>(lr) * 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
+                        ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_idx[r][0][0], sc.d_tk_out_idx, static_cast<size_t>(lr) * 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                        ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_max[r], sc.d_tk_out_max, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, stream));
+                        ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_sum[r], sc.d_tk_out_sum, static_cast<size_t>(lr) * sizeof(float), hipMemcpyDeviceToHost, stream));
+                    } else if (argmax_only && lr <= 16) {
+                        ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[r], sc.d_argmax_val, lr * sizeof(float), hipMemcpyDeviceToHost, stream));
+                        ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[r], sc.d_argmax_idx, lr * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                    } else if (out_logits) {
+                        for (int off = 0; off < lr; off += sc.logits_rows_max) {
+                            int sub = std::min(sc.logits_rows_max, lr - off);
+                            run_linear(r, h_ptr + static_cast<size_t>(off) * H, rs.lm_head, sc.d_logits, sub);
+                            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+                            for (int row = 0; row < sub; ++row) {
+                                float* dst = out_logits->data() + static_cast<size_t>(off + row) * cfg_.vocab_size + rs.vocab_start;
+                                ROQ_HIP_CHECK(hipMemcpy(dst, sc.d_logits + static_cast<size_t>(row) * rs.vocab_count,
+                                                        static_cast<size_t>(rs.vocab_count) * sizeof(float), hipMemcpyDeviceToHost));
+                            }
+                        }
+                    }
+                }
+                ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            };
+            if (tp_size_ == 2) runner_.run_both(run_rank);
+            else run_rank(0);
         }
-        if (tp_size_ == 2) runner_.run_both(run_rank);
-        else run_rank(0);
     }
 
     if (commit_state) {
         st.cur_pos += T;
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = 0; r < n_ranks; ++r) {
             for (auto& kv : st.ranks[r].dsa_kv) kv.cur_tokens = st.cur_pos;
         }
     }
@@ -947,7 +1056,10 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
     int local_q = cfg_.n_heads / tp_size_;
     int I_local = cfg_.expert_hidden_dim / tp_size_;
     int L = cfg_.expert_latent_dim;
-    int pos_start = st.ranks[0].mtp_pos;
+    const int head_r = head_rank();
+    const int mr_begin = (pp_size_ > 1) ? head_r : 0;
+    const int mr_end   = (pp_size_ > 1) ? (head_r + 1) : tp_size_;
+    int pos_start = st.ranks[head_r].mtp_pos;
     if (!st.ensure_capacity(pos_start + T)) return cfg_.eos_token_id;
 
     const bool topk_mode = (out_dist != nullptr && topk_inv_temp > 0.0f);
@@ -958,7 +1070,7 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
     if (active_end > cfg_.ix_topk) {
         int score_rows = std::min(T, 32);
         int need_len = std::max(active_end, sparse_ix_cap);
-        for (int r = 0; r < tp_size_; ++r) ranks_[r].scratch.ensure_ix_scores(score_rows, need_len, r);
+        for (int r = mr_begin; r < mr_end; ++r) ranks_[r].scratch.ensure_ix_scores(score_rows, need_len, r);
     }
 
     float h_max_val[2] = {-1e30f, -1e30f};
@@ -975,7 +1087,7 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
         auto& m_kv = st.ranks[r].mtp_dsa_kv;
         hipStream_t stream = rs.stream;
 
-        const float* d_h_in = use_mtp_h_out_as_in ? sc.d_mtp_h_out : ((r == 0) ? d_h_in_r0 : d_h_in_r1);
+        const float* d_h_in = use_mtp_h_out_as_in ? sc.d_mtp_h_out : ((pp_size_ > 1 || r == 0) ? d_h_in_r0 : d_h_in_r1);
 
         // 1. MTP prep: concat(RMSNorm(embed(tok), norm_e), RMSNorm(h, norm_h)) -> mtp_linear -> d_mtp_res
         launch_m5_mtp_prep(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, rs.codebooks,
@@ -1127,17 +1239,17 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
     };
 
     bool can_graph = (T >= 1 && T <= 3 &&
-                      (use_mtp_h_out_as_in || d_h_in_r0 == ranks_[0].scratch.d_h_final));
+                      (use_mtp_h_out_as_in || d_h_in_r0 == ranks_[head_r].scratch.d_h_final));
     if (can_graph) {
         int slot = (use_mtp_h_out_as_in ? 4 : 0) + T;
-        const float* cur_ix_ptr = (sparse_ix_cap > 0) ? ranks_[0].scratch.d_ix_scores : nullptr;
-        bool need_cap = (!mtp_graph_exec_[gmode][slot][0] ||
+        const float* cur_ix_ptr = (sparse_ix_cap > 0) ? ranks_[head_r].scratch.d_ix_scores : nullptr;
+        bool need_cap = (!mtp_graph_exec_[gmode][slot][head_r] ||
                          mtp_graph_state_id_[gmode][slot] != st.state_id ||
                          mtp_graph_kv_cap_[gmode][slot] != st.kv_capacity ||
                          mtp_graph_ix_cap_[gmode][slot] != sparse_ix_cap ||
                          mtp_graph_ix_ptr_[gmode][slot] != cur_ix_ptr);
         if (need_cap) {
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = mr_begin; r < mr_end; ++r) {
                 if (mtp_graph_exec_[gmode][slot][r]) {
                     (void)hipSetDevice(r);
                     (void)hipGraphExecDestroy(mtp_graph_exec_[gmode][slot][r]);
@@ -1145,7 +1257,7 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
                 }
             }
             bool cap_ok = true;
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = mr_begin; r < mr_end; ++r) {
                 ROQ_HIP_CHECK(hipSetDevice(r));
                 auto& rs = ranks_[r];
                 hipGraph_t g = nullptr;
@@ -1161,7 +1273,7 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
                 }
             }
             if (!cap_ok) {
-                for (int r = 0; r < tp_size_; ++r) {
+                for (int r = mr_begin; r < mr_end; ++r) {
                     if (mtp_graph_exec_[gmode][slot][r]) {
                         (void)hipSetDevice(r);
                         (void)hipGraphExecDestroy(mtp_graph_exec_[gmode][slot][r]);
@@ -1180,6 +1292,7 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
     if (can_graph) {
         int slot = (use_mtp_h_out_as_in ? 4 : 0) + T;
         auto launch_rank = [&](int r) {
+            const int hslot = (pp_size_ > 1) ? 0 : r;
             ROQ_HIP_CHECK(hipSetDevice(r));
             auto& rs = ranks_[r];
             auto& sc = rs.scratch;
@@ -1194,20 +1307,21 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
             }
             ROQ_HIP_CHECK(hipGraphLaunch(mtp_graph_exec_[gmode][slot][r], stream));
             if (topk_mode) {
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_vals[r], sc.d_tk_out_vals, 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_idx[r], sc.d_tk_out_idx, 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_max[r], sc.d_tk_out_max, sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_sum[r], sc.d_tk_out_sum, sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_vals[hslot], sc.d_tk_out_vals, 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_idx[hslot], sc.d_tk_out_idx, 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_max[hslot], sc.d_tk_out_max, sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_sum[hslot], sc.d_tk_out_sum, sizeof(float), hipMemcpyDeviceToHost, stream));
             } else {
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_val[r], sc.d_argmax_val, sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_idx[r], sc.d_argmax_idx, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_val[hslot], sc.d_argmax_val, sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_idx[hslot], sc.d_argmax_idx, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
             }
             ROQ_HIP_CHECK(hipStreamSynchronize(stream));
         };
         if (tp_size_ == 2) runner_.run_both(launch_rank);
-        else launch_rank(0);
+        else launch_rank(head_r);
     } else {
         auto run_rank = [&](int r) {
+            const int hslot = (pp_size_ > 1) ? 0 : r;
             ROQ_HIP_CHECK(hipSetDevice(r));
             auto& rs = ranks_[r];
             auto& sc = rs.scratch;
@@ -1216,33 +1330,33 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
                                          hipMemcpyHostToDevice, stream));
             record_mtp_body(r, nullptr);
             if (topk_mode) {
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_vals[r], sc.d_tk_out_vals, 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_idx[r], sc.d_tk_out_idx, 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_max[r], sc.d_tk_out_max, sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_sum[r], sc.d_tk_out_sum, sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_vals[hslot], sc.d_tk_out_vals, 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(h_tk_idx[hslot], sc.d_tk_out_idx, 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_max[hslot], sc.d_tk_out_max, sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_tk_sum[hslot], sc.d_tk_out_sum, sizeof(float), hipMemcpyDeviceToHost, stream));
             } else {
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_val[r], sc.d_argmax_val, sizeof(float), hipMemcpyDeviceToHost, stream));
-                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_idx[r], sc.d_argmax_idx, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_val[hslot], sc.d_argmax_val, sizeof(float), hipMemcpyDeviceToHost, stream));
+                ROQ_HIP_CHECK(hipMemcpyAsync(&h_max_idx[hslot], sc.d_argmax_idx, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
             }
             ROQ_HIP_CHECK(hipStreamSynchronize(stream));
         };
         if (tp_size_ == 2) runner_.run_both(run_rank);
-        else run_rank(0);
+        else run_rank(head_r);
     }
 
-    for (int r = 0; r < tp_size_; ++r) {
+    for (int r = mr_begin; r < mr_end; ++r) {
         st.ranks[r].mtp_pos += T;
         st.ranks[r].mtp_dsa_kv.cur_tokens = st.ranks[r].mtp_pos;
     }
 
     if (topk_mode && out_dist) {
-        int vstarts[2] = {ranks_[0].vocab_start, (tp_size_ == 2) ? ranks_[1].vocab_start : 0};
+        int vstarts[2] = {ranks_[head_r].vocab_start, (tp_size_ == 2) ? ranks_[1].vocab_start : 0};
         build_topk_dist_from_shards(tp_size_, vstarts, h_tk_max, h_tk_sum, h_tk_vals, h_tk_idx,
                                     1.0f / topk_inv_temp, top_p, *out_dist);
         return out_dist->ids[0];
     }
 
-    int32_t tok = ranks_[0].vocab_start + h_max_idx[0];
+    int32_t tok = ranks_[head_r].vocab_start + h_max_idx[0];
     if (tp_size_ == 2 && h_max_val[1] > h_max_val[0]) {
         tok = ranks_[1].vocab_start + h_max_idx[1];
     }
@@ -1322,16 +1436,18 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
     int n_dsa = cfg_.num_dsa_layers;
     KVCodec kvc = m5s[0]->kv_codec;
 
+    const int n_ranks = active_ranks();
+    const int head_r  = head_rank();
     if (max_pos_end > cfg_.ix_topk) {
-        for (int r = 0; r < tp_size_; ++r) ranks_[r].scratch.ensure_ix_scores(B, max_pos_end, r);
+        for (int r = 0; r < n_ranks; ++r) ranks_[r].scratch.ensure_ix_scores(B, max_pos_end, r);
     }
 
-    // Build flat [n_gdp * B] and [n_dsa * B] pointer tables per rank
-    std::vector<float*> h_gdp_S[2], h_gdp_conv[2];
-    std::vector<uint8_t*> h_kv_data[2];
-    std::vector<__half*> h_kv_sc[2];
-    std::vector<uint16_t*> h_ix_k[2];
-    for (int r = 0; r < tp_size_; ++r) {
+    // Build flat [n_gdp * B] and [n_dsa * B] pointer tables per rank/stage
+    std::vector<float*> h_gdp_S[kMaxStages], h_gdp_conv[kMaxStages];
+    std::vector<uint8_t*> h_kv_data[kMaxStages];
+    std::vector<__half*> h_kv_sc[kMaxStages];
+    std::vector<uint16_t*> h_ix_k[kMaxStages];
+    for (int r = 0; r < n_ranks; ++r) {
         h_gdp_S[r].resize(static_cast<size_t>(n_gdp) * B);
         h_gdp_conv[r].resize(static_cast<size_t>(n_gdp) * B);
         h_kv_data[r].resize(static_cast<size_t>(n_dsa) * B);
@@ -1356,14 +1472,22 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
     int32_t h_max_idx[2][M5ScratchGPU::kMaxBatch]{};
 
     auto run_rank = [&](int r) {
+        const bool is_first = (pp_size_ == 1 || r == 0);
+        const bool is_last  = (pp_size_ == 1 || r == pp_size_ - 1);
+        const size_t bi_start = (pp_size_ > 1) ? static_cast<size_t>(stage_block_start_[r]) : 0;
+        const size_t bi_end   = (pp_size_ > 1) ? static_cast<size_t>(stage_block_end_[r])   : ranks_[r].blocks.size();
+        const int hslot = (pp_size_ > 1) ? 0 : r;
+
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         auto& sc = rs.scratch;
         hipStream_t stream = rs.stream;
 
-        // Upload tokens, positions, and all layer state pointers ONCE!
-        ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(B) * sizeof(int32_t),
-                                     hipMemcpyHostToDevice, stream));
+        // Upload tokens (first stage), positions, and layer state pointers ONCE!
+        if (is_first) {
+            ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_tokens, tokens.data(), static_cast<size_t>(B) * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream));
+        }
         ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_batch_pos, h_pos.data(), static_cast<size_t>(B) * sizeof(int32_t),
                                      hipMemcpyHostToDevice, stream));
         ROQ_HIP_CHECK(hipMemcpyAsync(sc.d_batch_gdp_S, h_gdp_S[r].data(), h_gdp_S[r].size() * sizeof(float*),
@@ -1378,12 +1502,14 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                      hipMemcpyHostToDevice, stream));
 
         // 1. Embed -> 3 wide residual streams [B, 3, H]
-        launch_m5_embed_wide(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, rs.codebooks,
-                             sc.d_streams, B, H, cfg_.num_residuals, stream);
+        if (is_first) {
+            launch_m5_embed_wide(sc.d_tokens, rs.tok_emb.d_ptr, rs.tok_emb.codec, rs.codebooks,
+                                 sc.d_streams, B, H, cfg_.num_residuals, stream);
+        }
 
-        // 2. Initial read + RMSNorm for block 0
-        {
-            const auto& b0 = rs.blocks[0];
+        // 2. Initial read + RMSNorm for stage's first block
+        if (bi_start < bi_end) {
+            const auto& b0 = rs.blocks[bi_start];
             bool b0_sc = (b0.spec.ffn == M5FfnKind::MOE && b0.moe.has_shortcut);
             launch_m5_wide_read_norm(sc.d_streams,
                                      b0.attn_ws.rd, b0.d_attn_norm, sc.d_x_mixer,
@@ -1391,8 +1517,8 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                      B, H, cfg_.norm_eps, stream);
         }
 
-        // 3. 40 Hybrid Decoder Blocks (ONE shared weight pass across all B sequences!)
-        for (size_t bi = 0; bi < rs.blocks.size(); ++bi) {
+        // 3. Hybrid Decoder Blocks owned by this stage/rank
+        for (size_t bi = bi_start; bi < bi_end; ++bi) {
             const auto& blk = rs.blocks[bi];
             if (blk.spec.mixer == M5MixerKind::GDP) {
                 if (blk.gdp.db_fused.d_ptr == nullptr) {
@@ -1499,13 +1625,19 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                 last_ws = &blk.ffn_ws;
             }
 
-            if (bi + 1 < rs.blocks.size()) {
+            if (bi + 1 < bi_end) {
                 const auto& nxt = rs.blocks[bi + 1];
                 bool nxt_sc = (nxt.spec.ffn == M5FfnKind::MOE && nxt.moe.has_shortcut);
                 launch_m5_wide_write_read(sc.d_streams, last_upd, last_extra,
                                           last_ws->ww, last_ws->rt,
                                           true, nxt.attn_ws.rd, nxt.d_attn_norm, sc.d_x_mixer,
                                           nxt_sc, nxt.moe.shortcut_rd, nxt.moe.d_shortcut_norm, sc.d_x_shortcut,
+                                          B, H, cfg_.norm_eps, stream);
+            } else if (!is_last) {
+                launch_m5_wide_write_read(sc.d_streams, last_upd, last_extra,
+                                          last_ws->ww, last_ws->rt,
+                                          false, last_ws->rd, nullptr, nullptr,
+                                          false, last_ws->rd, nullptr, nullptr,
                                           B, H, cfg_.norm_eps, stream);
             } else {
                 launch_m5_wide_write_read(sc.d_streams, last_upd, last_extra,
@@ -1514,6 +1646,12 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                           false, rs.final_rd, nullptr, nullptr,
                                           B, H, cfg_.norm_eps, stream);
             }
+        }
+
+        if (!is_last) {
+            pp_comm_.send_async(r, r + 1, sc.d_streams, ranks_[r + 1].scratch.d_streams,
+                                static_cast<size_t>(B) * cfg_.num_residuals * H, stream, ranks_[r + 1].stream);
+            return;
         }
 
         // 4. Batched LM Head + Argmax
@@ -1532,23 +1670,28 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
             run_linear(r, sc.d_h_final, rs.lm_head, sc.d_logits, B);
             launch_m5_argmax_val_idx(sc.d_logits, B, rs.vocab_count, sc.d_argmax_val, sc.d_argmax_idx, stream);
         }
-        ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[r], sc.d_argmax_val, static_cast<size_t>(B) * sizeof(float),
+        ROQ_HIP_CHECK(hipMemcpyAsync(h_max_val[hslot], sc.d_argmax_val, static_cast<size_t>(B) * sizeof(float),
                                      hipMemcpyDeviceToHost, stream));
-        ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[r], sc.d_argmax_idx, static_cast<size_t>(B) * sizeof(int32_t),
+        ROQ_HIP_CHECK(hipMemcpyAsync(h_max_idx[hslot], sc.d_argmax_idx, static_cast<size_t>(B) * sizeof(int32_t),
                                      hipMemcpyDeviceToHost, stream));
         ROQ_HIP_CHECK(hipStreamSynchronize(stream));
     };
 
-    if (tp_size_ == 2) runner_.run_both(run_rank);
-    else run_rank(0);
+    if (pp_size_ > 1) {
+        for (int s = 0; s < pp_size_; ++s) run_rank(s);
+    } else if (tp_size_ == 2) {
+        runner_.run_both(run_rank);
+    } else {
+        run_rank(0);
+    }
 
     for (int b = 0; b < B; ++b) {
         m5s[b]->cur_pos += 1;
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = 0; r < n_ranks; ++r) {
             for (auto& kv : m5s[b]->ranks[r].dsa_kv) kv.cur_tokens = m5s[b]->cur_pos;
         }
         float bv = h_max_val[0][b];
-        int32_t bi = ranks_[0].vocab_start + h_max_idx[0][b];
+        int32_t bi = ranks_[head_r].vocab_start + h_max_idx[0][b];
         if (tp_size_ == 2 && h_max_val[1][b] > bv) {
             bi = ranks_[1].vocab_start + h_max_idx[1][b];
         }
@@ -2388,10 +2531,15 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
     int prefill_toks = total - cached;
     int cp_pos = (checkpoint_pos > cached && checkpoint_pos <= total) ? checkpoint_pos : total;
 
+    const int n_ranks = active_ranks();
+    const int head_r  = head_rank();
+    const int mr_begin = (pp_size_ > 1) ? head_r : 0;
+    const int mr_end   = (pp_size_ > 1) ? (head_r + 1) : tp_size_;
+
     std::mt19937 rng(std::random_device{}());
     auto save_mtp_last_h = [&](int row_idx) {
         const int H = cfg_.hidden_size;
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = mr_begin; r < mr_end; ++r) {
             ROQ_HIP_CHECK(hipSetDevice(r));
             st.ranks[r].mtp_last_h.resize(H);
             const float* src = ranks_[r].scratch.d_h_final + static_cast<size_t>(row_idx) * H;
@@ -2418,12 +2566,12 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
     // If resuming from a prefix-cached MTP state, close the boundary (h[cached-1], prompt_ids[cached]) first!
     if (mtp_active && cached > 0) {
         const int H = cfg_.hidden_size;
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = mr_begin; r < mr_end; ++r) {
             ROQ_HIP_CHECK(hipSetDevice(r));
             ROQ_HIP_CHECK(hipMemcpy(ranks_[r].scratch.d_h_final, st.ranks[r].mtp_last_h.data(),
                                     static_cast<size_t>(H) * sizeof(float), hipMemcpyHostToDevice));
         }
-        const float* h0 = ranks_[0].scratch.d_h_final;
+        const float* h0 = ranks_[head_r].scratch.d_h_final;
         const float* h1 = (tp_size_ == 2) ? ranks_[1].scratch.d_h_final : nullptr;
         (void)run_mtp_step({prompt_ids[cached]}, st, h0, h1, false);
     }
@@ -2500,13 +2648,13 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
             if (mtp_active) {
                 std::vector<int32_t> mtp_toks(sub);
                 for (int i = 0; i < sub; ++i) mtp_toks[i] = prompt_ids[off + i + 1];
-                const float* h0 = ranks_[0].scratch.d_h_final;
+                const float* h0 = ranks_[head_r].scratch.d_h_final;
                 const float* h1 = (tp_size_ == 2) ? ranks_[1].scratch.d_h_final : nullptr;
                 (void)run_mtp_step(mtp_toks, st, h0, h1, false);
             }
             if (step_end == cp_pos) {
                 const int H = cfg_.hidden_size;
-                const float* h0 = mtp_active ? (ranks_[0].scratch.d_h_final + static_cast<size_t>(sub - 1) * H) : nullptr;
+                const float* h0 = mtp_active ? (ranks_[head_r].scratch.d_h_final + static_cast<size_t>(sub - 1) * H) : nullptr;
                 const float* h1 = (mtp_active && tp_size_ == 2)
                                       ? (ranks_[1].scratch.d_h_final + static_cast<size_t>(sub - 1) * H)
                                       : nullptr;
@@ -2527,20 +2675,20 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
         if (mtp_active && last_chunk_sub > 1) {
             std::vector<int32_t> mtp_toks(last_chunk_sub - 1);
             for (int i = 0; i < last_chunk_sub - 1; ++i) mtp_toks[i] = prompt_ids[last_chunk_off + i + 1];
-            const float* h0 = ranks_[0].scratch.d_h_final;
+            const float* h0 = ranks_[head_r].scratch.d_h_final;
             const float* h1 = (tp_size_ == 2) ? ranks_[1].scratch.d_h_final : nullptr;
             (void)run_mtp_step(mtp_toks, st, h0, h1, false);
         }
         if (defer_last_cp) {
             const int H = cfg_.hidden_size;
-            const float* h0 = mtp_active ? (ranks_[0].scratch.d_h_final + static_cast<size_t>(last_chunk_sub - 1) * H) : nullptr;
+            const float* h0 = mtp_active ? (ranks_[head_r].scratch.d_h_final + static_cast<size_t>(last_chunk_sub - 1) * H) : nullptr;
             const float* h1 = (mtp_active && tp_size_ == 2)
                                   ? (ranks_[1].scratch.d_h_final + static_cast<size_t>(last_chunk_sub - 1) * H)
                                   : nullptr;
             st.save_prefill_checkpoint(H, h0, h1, mtp_active);
         }
         if (mtp_active) {
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = mr_begin; r < mr_end; ++r) {
                 st.ranks[r].mtp_pos = total - 1;
                 st.ranks[r].mtp_dsa_kv.cur_tokens = total - 1;
             }
@@ -2575,7 +2723,7 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
             int next_idx = last_chunk_off + i + 1;
             mtp_toks[i] = (next_idx < total) ? prompt_ids[next_idx] : next_tok;
         }
-        const float* h0 = ranks_[0].scratch.d_h_final;
+        const float* h0 = ranks_[head_r].scratch.d_h_final;
         const float* h1 = (tp_size_ == 2) ? ranks_[1].scratch.d_h_final : nullptr;
         if (greedy) {
             mtp_d0 = run_mtp_step(mtp_toks, st, h0, h1, false);
@@ -2586,7 +2734,7 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
     }
     if (defer_last_cp) {
         const int H = cfg_.hidden_size;
-        const float* h0 = mtp_active ? (ranks_[0].scratch.d_h_final + static_cast<size_t>(last_chunk_sub - 1) * H) : nullptr;
+        const float* h0 = mtp_active ? (ranks_[head_r].scratch.d_h_final + static_cast<size_t>(last_chunk_sub - 1) * H) : nullptr;
         const float* h1 = (mtp_active && tp_size_ == 2)
                               ? (ranks_[1].scratch.d_h_final + static_cast<size_t>(last_chunk_sub - 1) * H)
                               : nullptr;
@@ -2714,18 +2862,18 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
                 if (snap_idx < k_use) {
                     restore_gdp_snap(st, snap_idx);
                     st.cur_pos = new_pos;
-                    for (int r = 0; r < tp_size_; ++r) {
+                    for (int r = 0; r < n_ranks; ++r) {
                         for (auto& kv : st.ranks[r].dsa_kv) kv.cur_tokens = new_pos;
                     }
                 }
                 for (int i = 0; i <= snap_idx; ++i) fed_tokens.push_back(verify_in[i]);
-                for (int r = 0; r < tp_size_; ++r) {
+                for (int r = mr_begin; r < mr_end; ++r) {
                     st.ranks[r].mtp_pos = saved_pos;
                     st.ranks[r].mtp_dsa_kv.cur_tokens = saved_pos;
                 }
                 if (snap_idx > 0) {
                     std::vector<int32_t> sync_toks(verify_in.begin() + 1, verify_in.begin() + 1 + snap_idx);
-                    const float* hp0 = ranks_[0].scratch.d_h_final;
+                    const float* hp0 = ranks_[head_r].scratch.d_h_final;
                     const float* hp1 = (tp_size_ == 2) ? ranks_[1].scratch.d_h_final : nullptr;
                     (void)run_mtp_step(sync_toks, st, hp0, hp1, false);
                 }
@@ -2739,14 +2887,14 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
             if (acc < k_use) {
                 restore_gdp_snap(st, acc);
                 st.cur_pos = new_pos;
-                for (int r = 0; r < tp_size_; ++r) {
+                for (int r = 0; r < n_ranks; ++r) {
                     for (auto& kv : st.ranks[r].dsa_kv) kv.cur_tokens = new_pos;
                 }
             }
             for (int i = 0; i <= acc; ++i) fed_tokens.push_back(verify_in[i]);
 
             // Rewind MTP pos to saved_pos (syncing all acc+1 accepted tokens with exact target h_final[0..acc]!)
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = mr_begin; r < mr_end; ++r) {
                 st.ranks[r].mtp_pos = saved_pos;
                 st.ranks[r].mtp_dsa_kv.cur_tokens = saved_pos;
             }
@@ -2754,7 +2902,7 @@ std::vector<int32_t> Mistral5Engine::generate_with_state(const std::vector<int32
             mtp_sync_toks.reserve(acc + 1);
             for (int s = 0; s < acc; ++s) mtp_sync_toks.push_back(drafts[s]);
             mtp_sync_toks.push_back(bonus);
-            const float* hp0 = ranks_[0].scratch.d_h_final;
+            const float* hp0 = ranks_[head_r].scratch.d_h_final;
             const float* hp1 = (tp_size_ == 2) ? ranks_[1].scratch.d_h_final : nullptr;
             cur_tok = bonus;
             if (greedy) {

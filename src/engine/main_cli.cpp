@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Will Mather
 // SPDX-License-Identifier: Apache-2.0
 
+#include "roq/engine_common.h"
 #include "roq/lfm_multimodal.h"
 #include "roq/model_registry.h"
 #include "roq/tokenizer.h"
@@ -26,6 +27,7 @@ int main(int argc, char** argv) {
     std::string model_path = "/mnt/models/roq/qwen4-35b-a3b-pro.roq";
     std::string bf16_ref_dir;
     std::string tok_path   = "/mnt/models/Qwen4-35B-A3B-BF16/tokenizer-compat/tokenizer.json";
+    bool tok_explicit = false;
     std::string vision_from_dir;
     std::string draft_from_dir;
     bool no_vision = false;
@@ -35,6 +37,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> audio_paths;
     std::string audio_out_path;
     int tp = 2;
+    bool tp_explicit = false;
+    int pp = 1;
     int max_tokens = 256;
     int max_ctx = 1048576; // Full 1M Qwen4 context (dynamically grows from 16K -> 1M, guaranteed >= 250K!)
     float temperature = 0.0f;
@@ -63,9 +67,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if ((a == "--model" || a == "--model-dir") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--bf16-ref" && i + 1 < argc) bf16_ref_dir = argv[++i];
-        else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
+        else if (a == "--tokenizer" && i + 1 < argc) { tok_path = argv[++i]; tok_explicit = true; }
         else if (a == "--vision-from" && i + 1 < argc) vision_from_dir = argv[++i];
         else if (a == "--draft-from" && i + 1 < argc) draft_from_dir = argv[++i];
         else if (a == "--no-vision") no_vision = true;
@@ -74,7 +78,8 @@ int main(int argc, char** argv) {
         else if (a == "--video" && i + 1 < argc) video_paths.push_back(argv[++i]);
         else if (a == "--audio" && i + 1 < argc) audio_paths.push_back(argv[++i]);
         else if (a == "--audio-out" && i + 1 < argc) audio_out_path = argv[++i];
-        else if (a == "--tp" && i + 1 < argc) tp = std::stoi(argv[++i]);
+        else if (a == "--tp" && i + 1 < argc) { tp = std::stoi(argv[++i]); tp_explicit = true; }
+        else if (a == "--pp" && i + 1 < argc) pp = std::max(1, std::stoi(argv[++i]));
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
@@ -100,7 +105,13 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-steps" && i + 1 < argc) mtp_steps = std::stoi(argv[++i]);
         else if (a == "--thinking") thinking = true;
     }
-    if (!kv_explicit && tp == 1 && max_ctx > 262144) {
+    if (pp > 1 && !tp_explicit) tp = 1;
+    if (bf16_ref_dir.empty()) {
+        resolve_model_dir_args(model_path, tok_path, tok_explicit, draft_from_dir, vision_from_dir);
+    } else if (!tok_explicit) {
+        tok_path = bf16_ref_dir;
+    }
+    if (!kv_explicit && tp == 1 && pp == 1 && max_ctx > 262144) {
         // Auto-select near-lossless ROQ-KV4 (5.88 GB @ 1M ctx) on 1x R9700 so full 1M context fits all tiers!
         kvc = KVCodec::ROQ_KV4;
     }
@@ -111,7 +122,7 @@ int main(int argc, char** argv) {
         int ref_ctx = std::min(max_ctx, 8192);
         engine = ModelRegistry::instance().open_bf16_reference(bf16_ref_dir, tp, ref_ctx, 256, force_arch);
     } else {
-        engine = ModelRegistry::instance().open_roq(model_path, tp, kvc, max_ctx, 2048, force_arch);
+        engine = ModelRegistry::instance().open_roq(model_path, tp, kvc, max_ctx, 2048, force_arch, pp);
     }
     if ((!engine->has_vision() || !engine->has_audio()) && !no_vision &&
         (!image_paths.empty() || !video_paths.empty() || !audio_paths.empty() || !audio_out_path.empty() || !vision_from_dir.empty())) {

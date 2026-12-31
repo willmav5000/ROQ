@@ -384,6 +384,7 @@ int main(int argc, char** argv) {
     std::string model_path = "/mnt/models/roq/qwen4-35b-a3b-max.roq";
     std::string bf16_ref_dir;
     std::string tok_path   = "/mnt/models/Qwen4-35B-A3B-BF16/tokenizer-compat/tokenizer.json";
+    bool tok_explicit = false;
     std::string vision_from_dir;
     std::string draft_from_dir;
     bool no_vision = false;
@@ -392,6 +393,8 @@ int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     int port = 8090;
     int tp = 2;
+    bool tp_explicit = false;
+    int pp = 1;
     int max_ctx = 1048576;
     int max_batch = 16;
     int default_max_tokens = 32768;
@@ -422,16 +425,17 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if ((a == "--model" || a == "--model-dir") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--bf16-ref" && i + 1 < argc) bf16_ref_dir = argv[++i];
-        else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
+        else if (a == "--tokenizer" && i + 1 < argc) { tok_path = argv[++i]; tok_explicit = true; }
         else if (a == "--vision-from" && i + 1 < argc) vision_from_dir = argv[++i];
         else if (a == "--draft-from" && i + 1 < argc) draft_from_dir = argv[++i];
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--name" && i + 1 < argc) { model_name = argv[++i]; model_name_explicit = true; }
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-        else if (a == "--tp" && i + 1 < argc) tp = std::stoi(argv[++i]);
+        else if (a == "--tp" && i + 1 < argc) { tp = std::stoi(argv[++i]); tp_explicit = true; }
+        else if (a == "--pp" && i + 1 < argc) pp = std::max(1, std::stoi(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = std::stoi(argv[++i]);
         else if (a == "--max-batch" && i + 1 < argc) max_batch = std::max(1, std::min(64, std::stoi(argv[++i])));
         else if (a == "--max-tokens" && i + 1 < argc) default_max_tokens = std::max(1, std::stoi(argv[++i]));
@@ -479,7 +483,13 @@ int main(int argc, char** argv) {
             else kvc = KVCodec::ROQ_KV3;
         }
     }
-    if (!kv_explicit && tp == 1 && max_ctx > 262144) {
+    if (pp > 1 && !tp_explicit) tp = 1;
+    if (bf16_ref_dir.empty()) {
+        resolve_model_dir_args(model_path, tok_path, tok_explicit, draft_from_dir, vision_from_dir);
+    } else if (!tok_explicit) {
+        tok_path = bf16_ref_dir;
+    }
+    if (!kv_explicit && tp == 1 && pp == 1 && max_ctx > 262144) {
         kvc = KVCodec::ROQ_KV4;
     }
 
@@ -502,7 +512,7 @@ int main(int argc, char** argv) {
         engine = ModelRegistry::instance().open_bf16_reference(bf16_ref_dir, tp, std::min(max_ctx, 16384), 256, force_arch);
         if (!kv_explicit) kvc = KVCodec::BF16;
     } else {
-        engine = ModelRegistry::instance().open_roq(model_path, tp, kvc, max_ctx, 2048, force_arch);
+        engine = ModelRegistry::instance().open_roq(model_path, tp, kvc, max_ctx, 2048, force_arch, pp);
     }
     // Auto-attach vision/video weights from SafeTensors dir if .roq omits packed vision tensors!
     if (!engine->has_vision() && !no_vision) {
@@ -614,8 +624,8 @@ int main(int argc, char** argv) {
     std::string aud_banner = engine->has_audio()
                                  ? (engine->supports_audio_output() ? "ON(in+out)" : "ON(in)")
                                  : "OFF";
-    printf("[roq-serve] Listening on http://%s:%d/v1 (arch=%s, model=%s, TP=%d, max_ctx=%d, max_batch=%d, MTP=%s, Vision=%s, Audio=%s, PrefixCache=%s, Auth=%s, VRAM=%.2f GB)\n",
-           host.c_str(), port, meta.arch_name.c_str(), model_name.c_str(), tp, max_ctx, max_batch,
+    printf("[roq-serve] Listening on http://%s:%d/v1 (arch=%s, model=%s, TP=%d, PP=%d, max_ctx=%d, max_batch=%d, MTP=%s, Vision=%s, Audio=%s, PrefixCache=%s, Auth=%s, VRAM=%.2f GB)\n",
+           host.c_str(), port, meta.arch_name.c_str(), model_name.c_str(), engine->tp_size(), engine->pp_size(), max_ctx, max_batch,
            mtp_banner.c_str(), engine->has_vision() ? (engine->supports_native_video() ? "ON(img+video)" : "ON") : "OFF",
            aud_banner.c_str(), cache_banner.c_str(), api_key.empty() ? "OFF" : "Bearer", vram_gb);
     fflush(stdout);

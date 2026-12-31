@@ -1439,4 +1439,97 @@ void DualR9700Comm::allreduce_sum_hy4_post(int rank, float* d_hc_streams, const 
                        d_post, d_post_norm_w, T, H, hc_mult, max_elems, rms_eps);
 }
 
+// ============================================================================
+// Multi-GPU Pipeline Stage Communicator (PP = 2..8, e.g. 3x/4x R9700)
+// ============================================================================
+void PipelineStageComm::init(int pp_stages, const int* devs, size_t max_bounce_floats) {
+    destroy();
+    num_stages = std::max(1, std::min(pp_stages, kMaxStages));
+    for (int s = 0; s < num_stages; ++s) {
+        device_ids[s] = devs ? devs[s] : s;
+        p2p_link[s] = false;
+        ROQ_HIP_CHECK(hipSetDevice(device_ids[s]));
+        ROQ_HIP_CHECK(hipEventCreateWithFlags(&stage_ev[s], hipEventDisableTiming));
+    }
+
+    bool need_bounce = false;
+    for (int s = 0; s + 1 < num_stages; ++s) {
+        int d0 = device_ids[s];
+        int d1 = device_ids[s + 1];
+        int can01 = 0, can10 = 0;
+        (void)hipDeviceCanAccessPeer(&can01, d0, d1);
+        (void)hipDeviceCanAccessPeer(&can10, d1, d0);
+        if (can01 && can10) {
+            ROQ_HIP_CHECK(hipSetDevice(d0));
+            hipError_t e0 = hipDeviceEnablePeerAccess(d1, 0);
+            if (e0 != hipSuccess && e0 != hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+            ROQ_HIP_CHECK(hipSetDevice(d1));
+            hipError_t e1 = hipDeviceEnablePeerAccess(d0, 0);
+            if (e1 != hipSuccess && e1 != hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+            p2p_link[s] = (e0 == hipSuccess || e0 == hipErrorPeerAccessAlreadyEnabled) &&
+                          (e1 == hipSuccess || e1 == hipErrorPeerAccessAlreadyEnabled);
+        }
+        if (!p2p_link[s]) need_bounce = true;
+    }
+
+    if (need_bounce) {
+        h_bounce_cap = std::max<size_t>(max_bounce_floats, 4ULL * 1024 * 1024);
+        ROQ_HIP_CHECK(hipSetDevice(device_ids[0]));
+        ROQ_HIP_CHECK(hipHostMalloc(&h_bounce, h_bounce_cap * sizeof(float), hipHostMallocDefault));
+    }
+}
+
+void PipelineStageComm::destroy() {
+    for (int s = 0; s < kMaxStages; ++s) {
+        if (stage_ev[s]) {
+            (void)hipSetDevice(device_ids[s]);
+            (void)hipEventDestroy(stage_ev[s]);
+            stage_ev[s] = nullptr;
+        }
+        p2p_link[s] = false;
+    }
+    if (h_bounce) {
+        (void)hipHostFree(h_bounce);
+        h_bounce = nullptr;
+        h_bounce_cap = 0;
+    }
+    num_stages = 1;
+}
+
+void PipelineStageComm::send_async(int src_stage, int dst_stage,
+                                   const float* d_src, float* d_dst, size_t num_floats,
+                                   hipStream_t src_stream, hipStream_t dst_stream) {
+    if (num_floats == 0 || src_stage == dst_stage) return;
+    const int src_dev = device_ids[src_stage];
+    const int dst_dev = device_ids[dst_stage];
+    const size_t bytes = num_floats * sizeof(float);
+
+    if (dst_stage == src_stage + 1 && p2p_link[src_stage]) {
+        ROQ_HIP_CHECK(hipSetDevice(src_dev));
+        ROQ_HIP_CHECK(hipEventRecord(stage_ev[src_stage], src_stream));
+        ROQ_HIP_CHECK(hipSetDevice(dst_dev));
+        ROQ_HIP_CHECK(hipStreamWaitEvent(dst_stream, stage_ev[src_stage], 0));
+        ROQ_HIP_CHECK(hipMemcpyPeerAsync(d_dst, dst_dev, d_src, src_dev, bytes, dst_stream));
+        return;
+    }
+
+    // Fallback when direct P2P is unavailable on a pair: pinned host bounce (event-chained, 0 extra VRAM)
+    if (num_floats > h_bounce_cap) {
+        if (h_bounce) {
+            (void)hipStreamSynchronize(src_stream);
+            (void)hipStreamSynchronize(dst_stream);
+            (void)hipHostFree(h_bounce);
+        }
+        h_bounce_cap = num_floats;
+        ROQ_HIP_CHECK(hipSetDevice(src_dev));
+        ROQ_HIP_CHECK(hipHostMalloc(&h_bounce, bytes, hipHostMallocDefault));
+    }
+    ROQ_HIP_CHECK(hipSetDevice(src_dev));
+    ROQ_HIP_CHECK(hipMemcpyAsync(h_bounce, d_src, bytes, hipMemcpyDeviceToHost, src_stream));
+    ROQ_HIP_CHECK(hipEventRecord(stage_ev[src_stage], src_stream));
+    ROQ_HIP_CHECK(hipSetDevice(dst_dev));
+    ROQ_HIP_CHECK(hipStreamWaitEvent(dst_stream, stage_ev[src_stage], 0));
+    ROQ_HIP_CHECK(hipMemcpyAsync(d_dst, h_bounce, bytes, hipMemcpyHostToDevice, dst_stream));
+}
+
 } // namespace roq

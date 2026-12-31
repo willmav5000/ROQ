@@ -121,4 +121,11 @@ void run_lm_head_bwd_full_aos(const float* d_dz_raw_gpu0, const void* d_lm_aos_g
                               Codec lm_codec, uint32_t lm_seed,
                               float* d_dh_norm_gpu0, int T, int V, int H);
 
+// Turnkey --model-dir / --model <dir> auto-discovery for .roq, tokenizer, and optional drafter
+void resolve_model_dir_args(std::string& model_path,
+                            std::string& tok_path,
+                            bool tok_explicit,
+                            std::string& draft_from_dir,
+                            std::string& vision_from_dir);
+
 } // namespace roq

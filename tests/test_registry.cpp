@@ -4,8 +4,10 @@
 #include "roq/engine_common.h"
 #include "roq/json.h"
 #include "roq/mistral5_config.h"
+#include "roq/mistral5_runtime.h"
 #include "roq/model_registry.h"
 #include "roq/tokenizer.h"
+#include <fstream>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -350,6 +352,63 @@ int main() {
               hp.tool_calls.size() == 1 && hp.tool_calls[0].name == "bash" &&
               hp.tool_calls[0].arguments_json.find("\"command\":\"ls -la\"") != std::string::npos,
               "Hy4.1-flash parses <think:opensource> + <tool_calls:opensource> tool calls cleanly");
+    }
+
+    // DP VRAM-balanced pipeline partitioner (2x, 3x, 4x R9700 — Flash-422B 52-block / 36-MoE profile)
+    {
+        std::vector<size_t> blk_b(52, 120ULL << 20); // 16 non-MoE / dense blocks (~120 MiB each)
+        for (int i = 4; i < 40; ++i) blk_b[i] = 2150ULL << 20; // 36 MoE blocks (~2.15 GiB each)
+        size_t s0_extra = 0; // pinned tok_emb
+        size_t last_extra = (1750ULL << 20) + (2640ULL << 20); // lm_head + MTP (~4.39 GiB)
+        for (int pp : {2, 3, 4}) {
+            std::vector<int> starts, ends;
+            compute_pp_partition(blk_b, s0_extra, last_extra, pp, starts, ends);
+            bool ok = (static_cast<int>(starts.size()) == pp && static_cast<int>(ends.size()) == pp &&
+                       starts.front() == 0 && ends.back() == 52);
+            size_t min_load = ~size_t(0), max_load = 0;
+            for (int s = 0; s < pp && ok; ++s) {
+                if (starts[s] >= ends[s]) ok = false;
+                if (s > 0 && starts[s] != ends[s - 1]) ok = false;
+                size_t load = (s == 0 ? s0_extra : 0) + (s == pp - 1 ? last_extra : 0);
+                for (int b = starts[s]; b < ends[s]; ++b) load += blk_b[b];
+                min_load = std::min(min_load, load);
+                max_load = std::max(max_load, load);
+            }
+            if (pp == 3) {
+                // On 3x 32 GB R9700 (96 GB), every GPU stays well under 30 GiB pure VRAM!
+                ok = ok && (max_load < (30ULL << 30)) && ((max_load - min_load) < (3ULL << 30));
+            }
+            char buf[160];
+            snprintf(buf, sizeof(buf), "compute_pp_partition(Flash-422B, PP=%d): min=%.2f GiB max=%.2f GiB",
+                     pp, min_load / double(1ULL << 30), max_load / double(1ULL << 30));
+            check(ok, buf);
+        }
+        check(m5_eng->supports_pipeline_parallel(), "Mistral5Engine reports supports_pipeline_parallel() == true");
+    }
+
+    // Turnkey --model-dir auto-discovery (.roq + tokenizer.json + sibling *-assistant drafter)
+    {
+        fs::path tmp_root = fs::temp_directory_path() / "roq_test_model_dir";
+        fs::path tmp_asst = fs::temp_directory_path() / "roq_test_model_dir-assistant";
+        std::error_code ec;
+        fs::remove_all(tmp_root, ec);
+        fs::remove_all(tmp_asst, ec);
+        fs::create_directories(tmp_root, ec);
+        fs::create_directories(tmp_asst, ec);
+        {
+            std::ofstream f1(tmp_root / "small.roq", std::ios::binary); f1 << "1234";
+            std::ofstream f2(tmp_root / "model-v4-turbo.roq", std::ios::binary); f2 << "0123456789abcdef";
+            std::ofstream ft(tmp_root / "tokenizer.json"); ft << "{}";
+            std::ofstream fd(tmp_asst / "model.safetensors", std::ios::binary); fd << "st";
+        }
+        std::string mp = tmp_root.string(), tp = "/nonexistent", df, vf;
+        resolve_model_dir_args(mp, tp, false, df, vf);
+        check(mp == (tmp_root / "model-v4-turbo.roq").string() &&
+              tp == tmp_root.string() &&
+              df == tmp_asst.string(),
+              "resolve_model_dir_args auto-discovers largest .roq, tokenizer dir, and sibling -assistant drafter");
+        fs::remove_all(tmp_root, ec);
+        fs::remove_all(tmp_asst, ec);
     }
 
     printf("\nAll ModelRegistry & engine_common tests PASSED!\n");

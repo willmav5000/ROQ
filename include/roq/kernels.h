@@ -557,6 +557,26 @@ struct DualR9700Comm {
                                 int T, int H, int hc_mult, float rms_eps, hipStream_t stream);
 };
 
+// Multi-GPU Pipeline Parallelism (PP = 2..8, e.g. 3x R9700 = 96 GB / 4x R9700 = 128 GB pure VRAM!)
+// Event-chained asynchronous P2P activation handoff (zero host sync between stages; pinned fallback if !P2P).
+struct PipelineStageComm {
+    static constexpr int kMaxStages = 8;
+    int        num_stages = 1;
+    int        device_ids[kMaxStages]{0, 1, 2, 3, 4, 5, 6, 7};
+    bool       p2p_link[kMaxStages]{};
+    hipEvent_t stage_ev[kMaxStages]{};
+    float*     h_bounce = nullptr;
+    size_t     h_bounce_cap = 0;
+
+    void init(int pp_stages, const int* devs = nullptr, size_t max_bounce_floats = 0);
+    void destroy();
+
+    // Chain src_stream -> dst_stream and copy num_floats from d_src (src_stage) to d_dst (dst_stage)
+    void send_async(int src_stage, int dst_stage,
+                    const float* d_src, float* d_dst, size_t num_floats,
+                    hipStream_t src_stream, hipStream_t dst_stream);
+};
+
 // ============================================================================
 // 10. Small Fused Elementwise Helpers (src/kernels/fwht_wave32.hip)
 // ============================================================================

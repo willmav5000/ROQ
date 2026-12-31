@@ -228,8 +228,12 @@ struct M5RankState {
 
 class Mistral5SequenceState : public ISequenceState {
 public:
+    static constexpr int kMaxStages = PipelineStageComm::kMaxStages;
+
     uint64_t state_id = 0;
     int tp_size = 1;
+    int pp_size = 1;
+    int num_ranks = 1; // max(tp_size, pp_size)
     int cur_pos = 0;
     int max_ctx = 1048576;
     int kv_capacity = 0;
@@ -238,10 +242,12 @@ public:
     int num_dsa = 0;
     int gdp_local_heads = 0;
     bool has_mtp = false;
+    std::vector<int> gdp_owner; // empty when pp_size==1; else [num_gdp] -> owning stage 0..pp_size-1
+    std::vector<int> dsa_owner; // empty when pp_size==1; else [num_dsa] -> owning stage 0..pp_size-1
 
     // Per-rank GDP states ([num_gdp]) and DSA KV caches ([num_dsa]) + optional MTP DSA KV cache
     struct PerRank {
-        std::vector<float*> d_gdp_S;      // each [local_h, 64, 128] FP32
+        std::vector<float*> d_gdp_S;      // each [local_h, 64, 128] FP32 (nullptr if not owned by this PP stage)
         std::vector<float*> d_gdp_conv;   // each [local_h, 3, 704] FP32
         std::vector<bool>   gdp_S_gtt;
         std::vector<bool>   gdp_conv_gtt;
@@ -250,6 +256,7 @@ public:
         std::vector<float*> d_gdp_conv_snap;
         std::vector<bool>   gdp_S_snap_gtt;
         std::vector<bool>   gdp_conv_snap_gtt;
+        int     owned_gdp_count = 0;
         float** d_gdp_S_ptr_arr = nullptr;
         float** d_gdp_S_snap_ptr_arr = nullptr;
         float** d_gdp_conv_ptr_arr = nullptr;
@@ -263,7 +270,7 @@ public:
         std::vector<float> snap_gdp_conv;
         std::vector<float> snap_mtp_last_h;
     };
-    PerRank ranks[2];
+    PerRank ranks[kMaxStages];
     bool mtp_synced = false;
     int  snap_pos = -1;
     bool snap_mtp_synced = false;
@@ -271,7 +278,9 @@ public:
     Mistral5SequenceState() = default;
     ~Mistral5SequenceState() override { free_all(); }
 
-    void allocate(const Mistral5Config& cfg, int tp, int max_ctx_tokens, KVCodec kvc, bool with_mtp);
+    void allocate(const Mistral5Config& cfg, int tp, int max_ctx_tokens, KVCodec kvc, bool with_mtp,
+                  int pp = 1, const std::vector<int>* gdp_owners = nullptr,
+                  const std::vector<int>* dsa_owners = nullptr);
     void ensure_mtp_backup();
     void free_all();
     void save_prefill_checkpoint(int hidden_size, const float* d_h_r0, const float* d_h_r1, bool mtp_ok);
@@ -289,8 +298,17 @@ public:
     void debug_populate_to_pos(int pos) override;
 };
 
+// Globally optimal DP contiguous block partitioner minimizing max GPU VRAM across pp_size stages
+void compute_pp_partition(const std::vector<size_t>& block_bytes,
+                          size_t stage0_extra_bytes,
+                          size_t last_stage_extra_bytes,
+                          int pp_size,
+                          std::vector<int>& out_stage_start,
+                          std::vector<int>& out_stage_end);
+
 class Mistral5Engine : public IModelEngine {
 public:
+    static constexpr int kMaxStages = PipelineStageComm::kMaxStages;
     struct M5CalibLayer {
         int layer_sub = 0;
         std::vector<float> H_z;            // [L, L]
@@ -319,11 +337,17 @@ public:
                   KVCodec kv_codec = KVCodec::FP8, int max_ctx = 1048576,
                   int max_prefill_chunk = 512) override;
 
+    void load_roq_pp(const std::string& roq_path, int pp_size,
+                     KVCodec kv_codec = KVCodec::FP8, int max_ctx = 1048576,
+                     int max_prefill_chunk = 512) override;
+
     void load_bf16_reference(const std::string& model_dir, int tp_size = 2,
                              int max_ctx = 4096, int max_prefill_chunk = 128) override;
 
     ModelMetadata metadata() const override;
     int tp_size() const override { return tp_size_; }
+    int pp_size() const override { return pp_size_; }
+    bool supports_pipeline_parallel() const override { return true; }
     bool has_mtp() const override { return has_mtp_; }
     bool has_vision() const override { return vision_.is_loaded(); }
     bool attach_vision_from_dir(const std::string& model_dir) override;
@@ -345,7 +369,7 @@ public:
 
     void destroy_decode_graphs() override;
 
-    int max_spec_batch_size() const override { return has_mtp_ ? M5ScratchGPU::kMaxSpecBatch : 0; }
+    int max_spec_batch_size() const override { return (has_mtp_ && pp_size_ == 1) ? M5ScratchGPU::kMaxSpecBatch : 0; }
     void prefill_for_spec(const std::vector<int32_t>& suffix_tokens,
                           ISequenceState& state,
                           std::vector<float>& out_logits,
@@ -398,6 +422,7 @@ public:
 private:
     Mistral5Config cfg_;
     int tp_size_ = 1;
+    int pp_size_ = 1;
     int max_ctx_ = 1048576;
     int max_prefill_chunk_ = 512;
     KVCodec kv_codec_ = KVCodec::FP8;
@@ -415,8 +440,19 @@ private:
     std::unique_ptr<RoqReader> kept_roq_reader_;
     std::unique_ptr<SafeTensorsDir> kept_st_ref_;
 
-    M5RankState ranks_[2];
+    // Pipeline stage partition metadata (used when pp_size_ > 1; tp_size_ == 1)
+    int stage_block_start_[kMaxStages]{};
+    int stage_block_end_[kMaxStages]{};
+    std::vector<int> block_to_stage_;  // [blocks.size()] -> 0..pp_size_-1
+    std::vector<int> gdp_owner_stage_; // [num_gdp] -> 0..pp_size_-1
+    std::vector<int> dsa_owner_stage_; // [num_dsa] -> 0..pp_size_-1
+
+    int active_ranks() const { return (pp_size_ > 1) ? pp_size_ : tp_size_; }
+    int head_rank() const { return (pp_size_ > 1) ? (pp_size_ - 1) : 0; }
+
+    M5RankState ranks_[kMaxStages];
     DualR9700Comm comm_;
+    PipelineStageComm pp_comm_;
     DualRankRunner runner_;
     Mistral5VisionEncoder vision_;
 
@@ -428,23 +464,26 @@ private:
     const std::vector<int32_t>* mm_prompt_pos_    = nullptr;
 
     // Static HIP Graph cache for T=1 decode & T=K+1 verify (0 -> 1,048,576 ctx; mode 0=argmax, 1=topk_sumexp)
-    hipGraphExec_t decode_graph_exec_[2][2] = {};
+    hipGraphExec_t decode_graph_exec_[2][kMaxStages] = {};
     uint64_t decode_graph_state_id_[2] = {};
     int decode_graph_kv_cap_[2] = {};
     int decode_graph_ix_cap_[2] = {};
     const float* decode_graph_ix_ptr_[2] = {};
 
-    hipGraphExec_t verify_graph_exec_[2][6][2] = {};
+    hipGraphExec_t verify_graph_exec_[2][6][kMaxStages] = {};
     uint64_t verify_graph_state_id_[2][6] = {};
     int verify_graph_kv_cap_[2][6] = {};
     int verify_graph_ix_cap_[2][6] = {};
     const float* verify_graph_ix_ptr_[2][6] = {};
 
-    hipGraphExec_t mtp_graph_exec_[2][8][2] = {};
+    hipGraphExec_t mtp_graph_exec_[2][8][kMaxStages] = {};
     uint64_t mtp_graph_state_id_[2][8] = {};
     int mtp_graph_kv_cap_[2][8] = {};
     int mtp_graph_ix_cap_[2][8] = {};
     const float* mtp_graph_ix_ptr_[2][8] = {};
+
+    void load_roq_impl(const std::string& roq_path, int tp_size, int pp_size,
+                       KVCodec kv_codec, int max_ctx, int max_prefill_chunk);
 
     void record_target_body_on_rank(int r, Mistral5SequenceState& st, int T, int pos_start,
                                     bool compute_logits, bool all_logits, bool argmax_only,

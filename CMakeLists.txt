@@ -2,6 +2,37 @@
 # SPDX-License-Identifier: Apache-2.0
 
 cmake_minimum_required(VERSION 3.24)
+
+# Auto-detect ROCm 7.x / 10.x installation and HIP clang++ compiler BEFORE project()
+if(DEFINED ENV{ROCM_PATH} AND EXISTS "$ENV{ROCM_PATH}")
+    set(ROQ_ROCM_PATH "$ENV{ROCM_PATH}")
+else()
+    set(ROQ_ROCM_PATH "/opt/rocm")
+endif()
+
+if(NOT DEFINED CMAKE_HIP_COMPILER AND NOT DEFINED ENV{HIPCXX})
+    file(GLOB _roq_core_clangs LIST_DIRECTORIES false "${ROQ_ROCM_PATH}/core-*/lib/llvm/bin/clang++")
+    list(SORT _roq_core_clangs ORDER DESCENDING)
+    set(_roq_hip_candidates
+        "${ROQ_ROCM_PATH}/llvm/bin/clang++"
+        "${ROQ_ROCM_PATH}/lib/llvm/bin/clang++"
+        "${ROQ_ROCM_PATH}/core/lib/llvm/bin/clang++"
+        ${_roq_core_clangs}
+        "${ROQ_ROCM_PATH}/bin/hipcc"
+    )
+    foreach(_roq_hip_cand IN LISTS _roq_hip_candidates)
+        if(EXISTS "${_roq_hip_cand}")
+            set(CMAKE_HIP_COMPILER "${_roq_hip_cand}" CACHE FILEPATH "AMD ROCm HIP compiler" FORCE)
+            break()
+        endif()
+    endforeach()
+endif()
+
+# Strictly target AMD RDNA 4 (gfx1201) — Radeon AI PRO R9700
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES "gfx1201" CACHE STRING "AMD GPU target architecture" FORCE)
+endif()
+
 project(roq LANGUAGES CXX HIP)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -9,20 +40,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
-# Strictly target AMD RDNA 4 (gfx1201) — Radeon AI PRO R9700
-if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    set(CMAKE_HIP_ARCHITECTURES "gfx1201" CACHE STRING "AMD GPU target architecture" FORCE)
-endif()
-
-list(APPEND CMAKE_PREFIX_PATH "/opt/rocm" "/opt/rocm/lib/cmake")
+list(APPEND CMAKE_PREFIX_PATH
+    "${ROQ_ROCM_PATH}"
+    "${ROQ_ROCM_PATH}/lib/cmake"
+    "${ROQ_ROCM_PATH}/core"
+    "${ROQ_ROCM_PATH}/core/lib/cmake"
+)
 
 find_package(hip REQUIRED)
 find_package(Threads REQUIRED)
 
 # Optional ROCm math/comm libs
-find_library(ROCBLAS_LIB rocblas HINTS /opt/rocm/lib)
-find_library(HIPBLASLT_LIB hipblaslt HINTS /opt/rocm/lib)
-find_library(RCCL_LIB rccl HINTS /opt/rocm/lib)
+find_library(ROCBLAS_LIB rocblas HINTS "${ROQ_ROCM_PATH}/lib" "${ROQ_ROCM_PATH}/core/lib")
+find_library(HIPBLASLT_LIB hipblaslt HINTS "${ROQ_ROCM_PATH}/lib" "${ROQ_ROCM_PATH}/core/lib")
+find_library(RCCL_LIB rccl HINTS "${ROQ_ROCM_PATH}/lib" "${ROQ_ROCM_PATH}/core/lib")
+
+message(STATUS "ROQ: ROCM_PATH=${ROQ_ROCM_PATH} | HIP_COMPILER=${CMAKE_HIP_COMPILER} | ARCH=${CMAKE_HIP_ARCHITECTURES}")
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -march=native -Wall -Wextra -Wno-unused-parameter")
 set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -DROQ_GFX1201=1")

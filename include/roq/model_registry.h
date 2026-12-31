@@ -138,11 +138,25 @@ public:
                           KVCodec kv_codec = KVCodec::FP8, int max_ctx = 1048576,
                           int max_prefill_chunk = 2048) = 0;
 
+    // Multi-GPU layer-split Pipeline Parallelism (--pp N, N = 1..8, e.g. 3x R9700 = 96 GB VRAM!)
+    virtual void load_roq_pp(const std::string& roq_path, int pp_size,
+                             KVCodec kv_codec = KVCodec::FP8, int max_ctx = 1048576,
+                             int max_prefill_chunk = 2048) {
+        if (pp_size <= 1) {
+            load_roq(roq_path, 1, kv_codec, max_ctx, max_prefill_chunk);
+            return;
+        }
+        throw std::runtime_error("Pipeline layer splitting (--pp " + std::to_string(pp_size) +
+                                 ") is not yet implemented for architecture '" + metadata().arch_name + "'");
+    }
+
     virtual void load_bf16_reference(const std::string& model_dir, int tp_size = 2,
                                      int max_ctx = 4096, int max_prefill_chunk = 256) = 0;
 
     virtual ModelMetadata metadata() const = 0;
     virtual int tp_size() const = 0;
+    virtual int pp_size() const { return 1; }
+    virtual bool supports_pipeline_parallel() const { return false; }
     virtual bool has_mtp() const = 0;
     virtual int  default_mtp_steps() const { return 3; }
     virtual bool attach_mtp_from_dir(const std::string& /*model_dir*/) { return has_mtp(); }
@@ -323,13 +337,14 @@ public:
     // Construct an unloaded engine for `arch`
     std::unique_ptr<IModelEngine> create_engine(ModelArch arch) const;
 
-    // Auto-detect architecture from `.roq` metadata and load cleanly on 1x or 2x AMD R9700
+    // Auto-detect architecture from `.roq` metadata and load cleanly on 1x..Nx AMD R9700 (TP or PP)
     std::unique_ptr<IModelEngine> open_roq(const std::string& roq_path,
                                            int tp_size = 2,
                                            KVCodec kv_codec = KVCodec::FP8,
                                            int max_ctx = 1048576,
                                            int max_prefill_chunk = 2048,
-                                           ModelArch force_arch = ModelArch::UNKNOWN) const;
+                                           ModelArch force_arch = ModelArch::UNKNOWN,
+                                           int pp_size = 1) const;
 
     // Auto-detect architecture from a BF16/FP8 SafeTensors directory and load reference engine
     std::unique_ptr<IModelEngine> open_bf16_reference(const std::string& model_dir,

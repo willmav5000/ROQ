@@ -80,6 +80,34 @@ int main() {
     printf("[PERF] Dual-R9700 All-Reduce [2048 FP32 = 8 KB]: %.2f us / call (80 calls/tok = %.3f ms/tok)\n",
            us, us * 80.0 / 1000.0);
 
+    // Multi-GPU PipelineStageComm verification (exact Mistral-5 Flash 3-stream Wide Residual [3 * 5632] = 67.5 KB)
+    {
+        const int PN = 3 * 5632;
+        float *ps0 = nullptr, *ps1 = nullptr;
+        ROQ_HIP_CHECK(hipSetDevice(0)); ROQ_HIP_CHECK(hipMalloc(&ps0, PN * sizeof(float)));
+        ROQ_HIP_CHECK(hipSetDevice(1)); ROQ_HIP_CHECK(hipMalloc(&ps1, PN * sizeof(float)));
+        std::vector<float> ph_in(PN), ph_out(PN, 0.0f);
+        for (int i = 0; i < PN; ++i) ph_in[i] = static_cast<float>((i * 17) % 1021) * 0.03125f - 16.0f;
+        ROQ_HIP_CHECK(hipSetDevice(0));
+        ROQ_HIP_CHECK(hipMemcpyAsync(ps0, ph_in.data(), PN * sizeof(float), hipMemcpyHostToDevice, s0));
+
+        PipelineStageComm pcomm;
+        pcomm.init(2, nullptr, PN);
+        pcomm.send_async(0, 1, ps0, ps1, PN, s0, s1);
+        ROQ_HIP_CHECK(hipSetDevice(1));
+        ROQ_HIP_CHECK(hipMemcpyAsync(ph_out.data(), ps1, PN * sizeof(float), hipMemcpyDeviceToHost, s1));
+        ROQ_HIP_CHECK(hipStreamSynchronize(s1));
+
+        float p_err = 0.0f;
+        for (int i = 0; i < PN; ++i) p_err = std::max(p_err, std::fabs(ph_out[i] - ph_in[i]));
+        printf("[%s] PipelineStageComm 0->1 [3x5632 FP32 = 67.5 KB, p2p_link=%d] max_err = %.2e\n",
+               (p_err == 0.0f) ? "PASS" : "FAIL", pcomm.p2p_link[0] ? 1 : 0, p_err);
+        pcomm.destroy();
+        ROQ_HIP_CHECK(hipSetDevice(0)); hipFree(ps0);
+        ROQ_HIP_CHECK(hipSetDevice(1)); hipFree(ps1);
+        if (p_err != 0.0f) return 1;
+    }
+
     comm.destroy();
     ROQ_HIP_CHECK(hipSetDevice(0)); hipFree(d0); hipStreamDestroy(s0);
     ROQ_HIP_CHECK(hipSetDevice(1)); hipFree(d1); hipStreamDestroy(s1);

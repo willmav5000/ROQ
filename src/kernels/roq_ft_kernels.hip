@@ -1443,10 +1443,11 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
     for (int tc0 = 0; tc0 < n_tc; tc0 += 4) {
         const int bk = tc0 << 4;
         const int ks_end = min(4, n_tc - tc0);
-        // 1. Cooperative uint4 (16B) load of sA[BM][64] (BM*4 <= 256 threads -> 1 single pass!)
-        if (tid < BM * 4) {
-            const int r = tid >> 2;
-            const int c = (tid & 3) << 4;
+        // 1. Cooperative uint4 (16B) load of sA[BM][64] (1 pass for BM<=64, 2 passes for BM=128)
+        #pragma unroll
+        for (int idx = tid; idx < BM * 4; idx += 256) {
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 4;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (block_m + r < M && bk + c < K) {
                 v = *reinterpret_cast<const uint4*>(x_i8 + static_cast<size_t>(block_m + r) * K + bk + c);
@@ -1486,31 +1487,31 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
         __syncthreads();
 
         // 3. Pure WMMA from conflict-free LDS (4 K-steps per barrier = 2x fewer barriers!)
+        //    Load b_frag[2] once per K-step and stream a_frag per im -> zero VGPR spills even at BM=128!
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             if (ks >= ks_end) break;
             const int k_off = (ks << 4) + (lane_half << 3);
-            i32x2_t a_frag[IM_COUNT];
-            #pragma unroll
-            for (int im = 0; im < IM_COUNT; ++im) {
-                const int8_t* ptr = &smem.ab.sA[warp_m * (16 * IM_COUNT) + im * 16 + lane_row][k_off];
-                a_frag[im][0] = *reinterpret_cast<const int32_t*>(ptr);
-                a_frag[im][1] = *reinterpret_cast<const int32_t*>(ptr + 4);
-            }
+#if defined(__gfx1201__) || defined(__GFX12__)
+            i32x2_t b_frag[2];
             #pragma unroll
             for (int in = 0; in < 2; ++in) {
                 const int bn_tile = (warp_n << 1) + in;
-#if defined(__gfx1201__) || defined(__GFX12__)
-                i32x2_t b_frag = {smem.ab.sB0[ks][bn_tile][lane], smem.ab.sB1[ks][bn_tile][lane]};
-                #pragma unroll
-                for (int im = 0; im < IM_COUNT; ++im) {
-                    acc[im][in] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        true, a_frag[im], false, b_frag, acc[im][in], false);
-                }
-#else
-                (void)bn_tile;
-#endif
+                b_frag[in] = {smem.ab.sB0[ks][bn_tile][lane], smem.ab.sB1[ks][bn_tile][lane]};
             }
+            #pragma unroll
+            for (int im = 0; im < IM_COUNT; ++im) {
+                const int8_t* ptr = &smem.ab.sA[warp_m * (16 * IM_COUNT) + im * 16 + lane_row][k_off];
+                i32x2_t a_frag = {*reinterpret_cast<const int32_t*>(ptr),
+                                  *reinterpret_cast<const int32_t*>(ptr + 4)};
+                acc[im][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, a_frag, false, b_frag[0], acc[im][0], false);
+                acc[im][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, a_frag, false, b_frag[1], acc[im][1], false);
+            }
+#else
+            (void)k_off;
+#endif
         }
         __syncthreads();
     }
@@ -1549,12 +1550,11 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
         return;
     }
 
-    // Fused inverse FWHT-128 output epilogue: 2*IM_COUNT chunks of 16 M-rows each
-    for (int chunk = 0; chunk < 2 * IM_COUNT; ++chunk) {
-        const int target_wm = chunk / IM_COUNT;
-        const int target_im = chunk % IM_COUNT;
-        const int chunk_m0  = block_m + chunk * 16;
-        if (chunk_m0 >= M) break;
+    // Fused inverse FWHT-128 output epilogue: 2*IM_COUNT chunks of 16 M-rows each.
+    // Compile-time target_im keeps acc[IM_COUNT][2] 100% in VGPRs (SCR=0B even at BM=128!).
+    auto emit_fwht_chunk = [&](int target_wm, const i32x8_t acc_tile[2], int chunk_idx) {
+        const int chunk_m0 = block_m + chunk_idx * 16;
+        if (chunk_m0 >= M) return;
 
         if (warp_m == target_wm) {
             #pragma unroll
@@ -1567,7 +1567,7 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
                     float val = 0.0f;
                     if (gm < M) {
                         const float uxs = spec.unit * x_scale[gm];
-                        val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[target_im][in][i])) *
+                        val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc_tile[in][i])) *
                               (rs_raw[in] * uxs);
                     }
                     smem.sOut[lm][ln] = val;
@@ -1598,6 +1598,13 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
             }
         }
         __syncthreads();
+    };
+    #pragma unroll
+    for (int target_wm = 0; target_wm < 2; ++target_wm) {
+        emit_fwht_chunk(target_wm, acc[0], target_wm * IM_COUNT + 0);
+        if constexpr (IM_COUNT > 1) emit_fwht_chunk(target_wm, acc[1], target_wm * IM_COUNT + 1);
+        if constexpr (IM_COUNT > 2) emit_fwht_chunk(target_wm, acc[2], target_wm * IM_COUNT + 2);
+        if constexpr (IM_COUNT > 3) emit_fwht_chunk(target_wm, acc[3], target_wm * IM_COUNT + 3);
     }
 }
 
@@ -2097,10 +2104,13 @@ void launch_roq_ft_gemv_i8(const int8_t* x_i8, const float* x_scale, const float
     const uint32_t gx = static_cast<uint32_t>((N + 127) / 128);
     const int n_tc = K >> 4;
 
-    // Multi-Block Split-K for M==1 & small N <= 6144: saturates ALL 64 R9700 CUs!
-    if (M == 1 && gx <= 48 && n_tc >= 32 && ld_y == N) {
+    // Multi-Block Split-K for M==1 & small N <= 6144 (gx <= 48): ZERO LDS, saturates all 64 R9700 CUs!
+    // Larger N (gx > 48) already fills >= 52 CUs in 1 launch via intra-block Split-K (avoiding Stage-2 launch overhead).
+    // Note: for M==1 only row 0 is written (y + col), so y_stride/ld_y does not restrict Stage-2!
+    if (M == 1 && gx <= 48 && n_tc >= 32) {
         int kblocks = (gx <= 24) ? 4 : 2;
-        if (gx <= 16 && n_tc >= 64) kblocks = 8; // 16 x 8 = 128 blocks -> 2 full waves on 64 CUs!
+        if (gx <= 8 && n_tc >= 64)       kblocks = 16; // tiny wk/wv (gx=2..8) -> 32..128 blocks across all CUs!
+        else if (gx <= 16 && n_tc >= 64) kblocks = 8;  // 16 x 8 = 128 blocks -> 2 full waves on 64 CUs!
         int dev = 0;
         (void)hipGetDevice(&dev);
         auto& sc = get_ft_act_scratch(dev, 0, 0, static_cast<size_t>(kblocks) * N);
@@ -2195,15 +2205,24 @@ void launch_roq_ft_gemm_wmma_i8(const int8_t* x_i8, const float* x_scale, const 
     }
     dispatch_ft_codec(codec, [&](auto c_tag) {
         constexpr Codec C = decltype(c_tag)::value;
-        if (M <= 48) {
-            const dim3 grid(gx, static_cast<uint32_t>((M + 31) / 32));
-            hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 1>), grid, dim3(256), 0, stream,
+        const uint32_t gy128 = static_cast<uint32_t>((M + 127) / 128);
+        const uint32_t gy64  = static_cast<uint32_t>((M + 63) / 64);
+        const uint32_t gy32  = static_cast<uint32_t>((M + 31) / 32);
+        if (M >= 96 && static_cast<size_t>(gx) * gy128 >= 64) {
+            // BM=128 cooperative-sB WMMA: 2x fewer weight loads & trellis decodes for prefill (SCR=0B)!
+            const dim3 grid(gx, gy128);
+            hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 4>), grid, dim3(256), 0, stream,
+                               x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
+                               accumulate, out_fwht_seed, epilogue_silu_scale);
+        } else if (M > 48 && static_cast<size_t>(gx) * gy64 >= 32) {
+            // BM=64 cooperative-sB WMMA: zero VGPR spilling + balanced CU saturation!
+            const dim3 grid(gx, gy64);
+            hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 2>), grid, dim3(256), 0, stream,
                                x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
                                accumulate, out_fwht_seed, epilogue_silu_scale);
         } else {
-            // BM=64 cooperative-sB WMMA: zero VGPR spilling + half weight decode ALU!
-            const dim3 grid(gx, static_cast<uint32_t>((M + 63) / 64));
-            hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 2>), grid, dim3(256), 0, stream,
+            const dim3 grid(gx, gy32);
+            hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 1>), grid, dim3(256), 0, stream,
                                x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
                                accumulate, out_fwht_seed, epilogue_silu_scale);
         }

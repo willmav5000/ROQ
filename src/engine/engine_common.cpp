@@ -8,7 +8,10 @@
 #include "roq/runtime.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <stdexcept>
 #include <utility>
 
 namespace roq {
@@ -506,6 +509,89 @@ void run_lm_head_bwd_full_aos(const float* d_dz_raw_gpu0, const void* d_lm_aos_g
                               float* d_dh_norm_gpu0, int T, int V, int H) {
     launch_lm_head_transpose_grad_gpu(d_dz_raw_gpu0, d_lm_aos_gpu0, lm_codec, lm_seed,
                                       d_dh_norm_gpu0, T, V, H, 0);
+}
+
+void resolve_model_dir_args(std::string& model_path,
+                            std::string& tok_path,
+                            bool tok_explicit,
+                            std::string& draft_from_dir,
+                            std::string& vision_from_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    auto has_tokenizer_file = [&](const fs::path& dir) -> bool {
+        if (!fs::is_directory(dir, ec)) return false;
+        for (const char* f : {"tokenizer.json", "tekken.json", "tokenizer.model"}) {
+            if (fs::exists(dir / f, ec)) return true;
+        }
+        return false;
+    };
+
+    auto has_safetensors = [&](const fs::path& dir) -> bool {
+        if (!fs::is_directory(dir, ec)) return false;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") return true;
+        }
+        return false;
+    };
+
+    fs::path mp(model_path);
+    fs::path model_dir;
+
+    if (!model_path.empty() && fs::is_directory(mp, ec)) {
+        model_dir = mp;
+        fs::path best_roq;
+        uintmax_t best_sz = 0;
+        int roq_count = 0;
+        for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".roq") {
+                uintmax_t sz = entry.file_size(ec);
+                ++roq_count;
+                if (sz >= best_sz) {
+                    best_sz = sz;
+                    best_roq = entry.path();
+                }
+            }
+        }
+        if (best_roq.empty()) {
+            throw std::runtime_error("No .roq checkpoint file found in directory: " + model_dir.string());
+        }
+        model_path = best_roq.string();
+        if (roq_count > 1) {
+            printf("[ROQ] Auto-selected largest checkpoint in %s: %s (%.2f GB)\n",
+                   model_dir.c_str(), best_roq.filename().c_str(), static_cast<double>(best_sz) / 1e9);
+        }
+    } else if (!model_path.empty() && mp.has_parent_path()) {
+        model_dir = mp.parent_path();
+    }
+
+    if (!tok_explicit && !model_dir.empty()) {
+        if (has_tokenizer_file(model_dir)) {
+            tok_path = model_dir.string();
+        } else if (has_tokenizer_file(model_dir / "tokenizer-compat")) {
+            tok_path = (model_dir / "tokenizer-compat").string();
+        }
+    }
+
+    if (draft_from_dir.empty() && !model_dir.empty()) {
+        std::string base = model_dir.string();
+        while (base.size() > 1 && base.back() == '/') base.pop_back();
+        const std::vector<fs::path> candidates = {
+            fs::path(base + "-assistant"),
+            model_dir / "assistant",
+            model_dir / "draft",
+        };
+        for (const auto& c : candidates) {
+            if (has_safetensors(c)) {
+                draft_from_dir = c.string();
+                break;
+            }
+        }
+    }
+
+    if (vision_from_dir.empty() && !model_dir.empty() && has_safetensors(model_dir)) {
+        vision_from_dir = model_dir.string();
+    }
 }
 
 } // namespace roq

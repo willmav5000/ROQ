@@ -196,6 +196,48 @@ bool test_gpu_encoder_and_kernels() {
         ROQ_HIP_CHECK(hipFree(d_pay));
     }
 
+    // Test 4: Verify BM=128 (IM_COUNT=4) cooperative INT8 WMMA path (M >= 96 && gx*gy128 >= 64)
+    {
+        const int N4 = 4096, K4 = 512, M4 = 264; // gx=32, gy128=3 -> 96 blocks >= 64 (hits BM=128 + M tail!)
+        std::vector<float> W4(static_cast<size_t>(N4) * K4);
+        std::vector<float> X4(static_cast<size_t>(M4) * K4);
+        for (float& v : W4) v = nd(rng);
+        for (float& v : X4) v = nd(rng);
+        auto pay4 = quantize_matrix_ft_gpu(W4.data(), N4, K4, Codec::ROQ_FT30, in_seed, out_seed, 0);
+        void* d_pay4 = nullptr;
+        float *d_X4 = nullptr, *d_Y4 = nullptr, *d_Wdec4 = nullptr;
+        ROQ_HIP_CHECK(hipMalloc(&d_pay4, pay4.size()));
+        ROQ_HIP_CHECK(hipMemcpy(d_pay4, pay4.data(), pay4.size(), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&d_X4, X4.size() * sizeof(float)));
+        ROQ_HIP_CHECK(hipMemcpy(d_X4, X4.data(), X4.size() * sizeof(float), hipMemcpyHostToDevice));
+        ROQ_HIP_CHECK(hipMalloc(&d_Y4, static_cast<size_t>(M4) * N4 * sizeof(float)));
+        ROQ_HIP_CHECK(hipMalloc(&d_Wdec4, W4.size() * sizeof(float)));
+        launch_ft_dequant_to_f32(d_pay4, d_Wdec4, N4, K4, Codec::ROQ_FT30, in_seed, out_seed, 0);
+        launch_roq_ft_linear(d_X4, d_pay4, d_Y4, M4, N4, K4, Codec::ROQ_FT30, 0, false, in_seed, out_seed, false, 0.0f);
+        ROQ_HIP_CHECK(hipDeviceSynchronize());
+        std::vector<float> Wdec4(W4.size()), Y4(static_cast<size_t>(M4) * N4);
+        ROQ_HIP_CHECK(hipMemcpy(Wdec4.data(), d_Wdec4, Wdec4.size() * sizeof(float), hipMemcpyDeviceToHost));
+        ROQ_HIP_CHECK(hipMemcpy(Y4.data(), d_Y4, Y4.size() * sizeof(float), hipMemcpyDeviceToHost));
+        // Spot-check first 16 rows + tail rows [256..263] against exact FP32 dot
+        std::vector<float> ref_sub, got_sub;
+        for (int m : {0, 1, 63, 64, 127, 128, 255, 256, 263}) {
+            for (int r = 0; r < N4; r += 8) {
+                double s = 0.0;
+                for (int c = 0; c < K4; ++c) s += static_cast<double>(X4[static_cast<size_t>(m) * K4 + c]) * Wdec4[static_cast<size_t>(r) * K4 + c];
+                ref_sub.push_back(static_cast<float>(s));
+                got_sub.push_back(Y4[static_cast<size_t>(m) * N4 + r]);
+            }
+        }
+        double bm128_cos = cosine_sim(got_sub, ref_sub);
+        bool ok128 = bm128_cos >= 0.9995;
+        printf("  [BM=128 WMMA ROQ-FT30 M=%d N=%d K=%d] cos=%.6f -> %s\n", M4, N4, K4, bm128_cos, ok128 ? "PASS" : "FAIL");
+        if (!ok128) all_ok = false;
+        ROQ_HIP_CHECK(hipFree(d_pay4));
+        ROQ_HIP_CHECK(hipFree(d_X4));
+        ROQ_HIP_CHECK(hipFree(d_Y4));
+        ROQ_HIP_CHECK(hipFree(d_Wdec4));
+    }
+
     ROQ_HIP_CHECK(hipFree(d_X));
     ROQ_HIP_CHECK(hipFree(d_Y));
     ROQ_HIP_CHECK(hipFree(d_Wdec));

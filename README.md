@@ -25,6 +25,8 @@ Modern large Mixture-of-Experts (MoE) and long-context models (30B–544B parame
   - Lossless **continuous-batched speculative decoding (`B = 1..8`, greedy & stochastic rejection sampling)** across all 4 speculative architectures (`muse_glimmer` DFlash-2, `hy_v4_flash` DFly2.1, `mistral5` & `qwen4` MTP) with `O(1)` state rollback and adaptive draft depth (`ROQ_DFLASH_BATCH_V`, `ROQ_DFLY_BATCH_K`, `ROQ_M5_BATCH_K`), native **RDNA 4 `ROQ-FP8M` vision, video & audio encoding** across all multimodal architectures (`qwen4` 27L ViT, `mistral5` 30L Pixtral ViT, `muse_glimmer` 50L ViT-G/14 + native temporal-2 video, `deepseek_v4` 32L ViT + 3×3 aligner, `lfm3` 14L Hybrid Conv2d/Axial-RoPE ViT + 17L LFM2 Audio Encoder + 3L MaskGIT Depth Decoder + 8L LiquidCodec 24 kHz WAV speech output, `lfm2` 27L SigLIP2-SO400M/16 Vision Tower) with automatic SafeTensors runtime attachment, universal zero-Python **Image / Video / Audio decoding & automatic model-spec adaptation** (JPEG + EXIF auto-orient, PNG, WebP, GIF, HEIC/HEIF, AVIF, TIFF, BMP, TGA, PSD, HDR, PNM; MP4/WebM/MKV/MOV/AVI/Animated GIF uniform frame extraction; WAV/MP3/FLAC/OGG/Opus/M4A/AAC/AIFF auto-resampling & downmixing), continuous batching (`B = 1..64`), prefix KV caching, and native tool-calling / reasoning parsers per model family.
 - **Clean Multi-Architecture Plug-In Registry (`ModelRegistry`)**:
   - Self-describing `.roq` containers auto-detect architecture, codec layout, and tokenizer format at load time.
+- **Technical Architecture & RDNA 4 Notes**:
+  - See [docs/architecture_and_rdna4_notes.md](docs/architecture_and_rdna4_notes.md) for why `.roq` vs. GGUF, ROQ v4 quantization design, multi-GPU `TP`/`PP` scaling, ROCm 7.x / 10.x support, and verified RDNA 4 (`gfx1201`) kernel findings.
 
 ---
 
@@ -89,9 +91,9 @@ ROQ organizes quantization recipes into named tiers spanning from near-lossless 
 ### Prerequisites
 
 - **OS**: Linux (x86_64) with `amdgpu` kernel driver
-- **GPU**: 1× or 2× AMD RDNA 4 (`gfx1201`, e.g., Radeon AI PRO R9700)
-- **Toolchain**: ROCm 7.x with HIP/Clang (`clang++`), CMake ≥ 3.24, Ninja (recommended), C++20 standard library, `zlib` (`zlib1g-dev`)
-- **Optional**: `rccl` (auto-detected if installed; ROQ also includes a built-in direct-VRAM P2P AllReduce path)
+- **GPU**: 1×, 2×, 3×, or N× AMD RDNA 4 (`gfx1201`, e.g., Radeon AI PRO R9700 — `TP=1/2` or `PP=2..8` layer splitting)
+- **Toolchain**: **ROCm 7.x or ROCm 10.x** (TheRock layout auto-detected) with HIP/Clang (`clang++`), CMake ≥ 3.24, Ninja (recommended), C++20 standard library, `zlib` (`zlib1g-dev`)
+- **Optional**: `rccl` (auto-detected if installed; ROQ also includes built-in direct-VRAM P2P AllReduce and multi-GPU pipeline handoff)
 
 ### Configure, Build & Test
 
@@ -99,17 +101,36 @@ ROQ organizes quantization recipes into named tiers spanning from near-lossless 
 git clone https://github.com/willmav5000/ROQ.git
 cd ROQ
 
-# Configure targeting AMD RDNA 4 (gfx1201)
-# Adjust -DCMAKE_HIP_COMPILER to match your installed ROCm LLVM path (e.g. /opt/rocm/llvm/bin/clang++)
-cmake -B build -S . -G Ninja \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/core-7.14/lib/llvm/bin/clang++ \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+# Auto-detects ROCm 7.x / 10.x clang++ (respects ROCM_PATH or explicit -DCMAKE_HIP_COMPILER=...)
+cmake -B build -S . -G Ninja
 
 # Build all binaries and unit tests
 cmake --build build -j$(nproc)
 
 # Verify kernels, codecs, fast I/O loader, media auto-conversion, multimodal vision, all 8 architecture ops, P2P AllReduce, and multi-arch registry (14 tests)
 ctest --test-dir build --output-on-failure
+```
+
+### Turnkey Quickstart (One-Command Run or Docker)
+
+```bash
+# 1. One-command launcher: downloads a pre-quantized HF repo (or uses a local dir) and starts roq-serve
+TP=1 DRAFT_REPO=meta-models/Muse-Glimmer-1.5-30B-assistant \
+  ./scripts/roq-run.sh willmav5000/Muse-Glimmer-1.5-30B-ROQ --mtp 15
+
+# 2. Run any downloaded folder directly via --model-dir (auto-detects .roq, tokenizer, and sibling *-assistant drafter)
+./build/roq-serve --model-dir ./muse-glimmer-roq --tp 1 --mtp 15 --port 8080
+
+# 3. Run 422B Flash 100% in pure VRAM across 3x R9700 (96 GB) via pipeline layer splitting (--pp 3)
+./build/roq-serve --model-dir ./nemochonk-flash-422b-roq --pp 3 --mtp 3 --port 8080
+
+# 4. Docker (works with ROCm 7.14 or ROCm 10.x via --build-arg ROCM_BASE=...)
+docker build -t roq:gfx1201 .
+# Or ROCm 10.x:
+# docker build --build-arg ROCM_BASE=rocm/dev-ubuntu-24.04:10.1.0-full -t roq:rocm10-gfx1201 .
+docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
+  --ipc=host --shm-size=16g -p 8080:8080 -v /path/to/models:/models \
+  roq:gfx1201 --model-dir /models/muse-glimmer-roq --host 0.0.0.0 --port 8080 --tp 1
 ```
 
 ### Built Executables

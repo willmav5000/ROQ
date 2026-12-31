@@ -205,14 +205,24 @@ std::unique_ptr<IModelEngine> ModelRegistry::create_engine(ModelArch arch) const
 std::unique_ptr<IModelEngine> ModelRegistry::open_roq(const std::string& roq_path,
                                                       int tp_size, KVCodec kv_codec,
                                                       int max_ctx, int max_prefill_chunk,
-                                                      ModelArch force_arch) const {
+                                                      ModelArch force_arch,
+                                                      int pp_size) const {
     ModelArch arch = (force_arch != ModelArch::UNKNOWN) ? force_arch : detect_arch_from_roq(roq_path);
     if (arch == ModelArch::UNKNOWN) {
         throw std::runtime_error("Could not auto-detect model architecture from .roq file: " + roq_path +
                                  " (pass --arch <name> to override)");
     }
     auto eng = create_engine(arch);
-    eng->load_roq(roq_path, tp_size, kv_codec, max_ctx, max_prefill_chunk);
+    if (pp_size > 1) {
+        if (tp_size > 1) {
+            throw std::runtime_error("Cannot combine --tp " + std::to_string(tp_size) +
+                                     " with --pp " + std::to_string(pp_size) +
+                                     " yet; pass --tp 1 --pp " + std::to_string(pp_size) + " for layer splitting.");
+        }
+        eng->load_roq_pp(roq_path, pp_size, kv_codec, max_ctx, max_prefill_chunk);
+    } else {
+        eng->load_roq(roq_path, tp_size, kv_codec, max_ctx, max_prefill_chunk);
+    }
     return eng;
 }
 

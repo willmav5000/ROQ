@@ -2400,21 +2400,33 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
                                     T, pos_start, nullptr, local_q, local_kv,
                                     ly.is_local ? cfg_.sliding_window : 0, stream);
             run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, T, false);
-            if (tp_size_ == 2) comm_.allreduce_sum(r, sc.d_sub_out, static_cast<int>(static_cast<size_t>(T) * H), stream);
-            launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
-                                           ly.d_post_attn_n, cfg_.post_norm_eps,
-                                           ly.d_pre_ffn_n, cfg_.rms_norm_eps,
-                                           sc.d_norm, T, H, stream);
+            if (tp_size_ == 2) {
+                comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                        ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                        ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                        sc.d_norm, H, stream, T);
+            } else {
+                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                               ly.d_post_attn_n, cfg_.post_norm_eps,
+                                               ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                               sc.d_norm, T, H, stream);
+            }
 
             run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, T);
             launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, T, I_local, stream);
             run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, T, false);
-            if (tp_size_ == 2) comm_.allreduce_sum(r, sc.d_sub_out, static_cast<int>(static_cast<size_t>(T) * H), stream);
             bool has_next = (l + 1 < cfg_.num_hidden_layers);
-            launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
-                                           ly.d_post_ffn_n, cfg_.post_norm_eps,
-                                           has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
-                                           has_next ? sc.d_norm : nullptr, T, H, stream);
+            if (tp_size_ == 2) {
+                comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                        ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                        has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                        has_next ? sc.d_norm : nullptr, H, stream, T);
+            } else {
+                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                               ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                               has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                               has_next ? sc.d_norm : nullptr, T, H, stream);
+            }
             if (do_dflash_ctx) capture_aux_hidden_rank(r, l, sc.d_res, T);
         }
 
@@ -2448,9 +2460,17 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
             }
         } else if (out_greedy_tok) {
             const float* last_h = sc.d_norm + static_cast<size_t>(T - 1) * H;
-            run_linear(r, last_h, rs.lm_head, sc.d_logits, 1, false);
-            launch_mg_logit_softcap(sc.d_logits, 1, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
-            launch_mg_argmax(sc.d_logits, 1, rs.vocab_count, sc.d_argmax_val, sc.d_argmax_idx, stream);
+            if (is_ft_codec(rs.lm_head.codec)) {
+                launch_roq_ft_lm_head_argmax(last_h, rs.lm_head.d_ptr, rs.lm_head.codec,
+                                             rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
+                                             1, rs.vocab_count, H,
+                                             sc.d_lm_blk_vals, sc.d_lm_blk_idx,
+                                             sc.d_argmax_val, sc.d_argmax_idx, stream);
+            } else {
+                run_linear(r, last_h, rs.lm_head, sc.d_logits, 1, false);
+                launch_mg_logit_softcap(sc.d_logits, 1, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
+                launch_mg_argmax(sc.d_logits, 1, rs.vocab_count, sc.d_argmax_val, sc.d_argmax_idx, stream);
+            }
             ROQ_HIP_CHECK(hipMemcpyAsync(&h_val[r], sc.d_argmax_val, 4, hipMemcpyDeviceToHost, stream));
             ROQ_HIP_CHECK(hipMemcpyAsync(&h_idx[r], sc.d_argmax_idx, 4, hipMemcpyDeviceToHost, stream));
         }
@@ -2617,21 +2637,33 @@ void MuseGlimmerEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                           kvc, ly.is_local, ly.is_local ? cfg_.sliding_window : 0,
                                           sc.d_attn_out, B, local_q, local_kv, stream);
             run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, B, false);
-            if (tp_size_ == 2) comm_.allreduce_sum(r, sc.d_sub_out, static_cast<int>(static_cast<size_t>(B) * H), stream);
-            launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
-                                           ly.d_post_attn_n, cfg_.post_norm_eps,
-                                           ly.d_pre_ffn_n, cfg_.rms_norm_eps,
-                                           sc.d_norm, B, H, stream);
+            if (tp_size_ == 2) {
+                comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                        ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                        ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                        sc.d_norm, H, stream, B);
+            } else {
+                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                               ly.d_post_attn_n, cfg_.post_norm_eps,
+                                               ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                               sc.d_norm, B, H, stream);
+            }
 
             run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, B);
             launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, B, I_local, stream);
             run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, B, false);
-            if (tp_size_ == 2) comm_.allreduce_sum(r, sc.d_sub_out, static_cast<int>(static_cast<size_t>(B) * H), stream);
             bool has_next = (l + 1 < L);
-            launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
-                                           ly.d_post_ffn_n, cfg_.post_norm_eps,
-                                           has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
-                                           has_next ? sc.d_norm : nullptr, B, H, stream);
+            if (tp_size_ == 2) {
+                comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                        ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                        has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                        has_next ? sc.d_norm : nullptr, H, stream, B);
+            } else {
+                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                               ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                               has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                               has_next ? sc.d_norm : nullptr, B, H, stream);
+            }
         }
 
         launch_mg_std_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, B, H, cfg_.rms_norm_eps, stream);

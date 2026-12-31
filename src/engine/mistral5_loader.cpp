@@ -1050,13 +1050,73 @@ void M5RankState::free_all() {
 }
 
 // ============================================================================
+// Exact DP Contiguous Block Partitioner (minimizes max VRAM across pp_size GPUs)
+// ============================================================================
+void compute_pp_partition(const std::vector<size_t>& block_bytes,
+                          size_t stage0_extra_bytes,
+                          size_t last_stage_extra_bytes,
+                          int pp_size,
+                          std::vector<int>& out_stage_start,
+                          std::vector<int>& out_stage_end) {
+    const int n = static_cast<int>(block_bytes.size());
+    const int P = std::max(1, std::min(pp_size, std::max(1, n)));
+    out_stage_start.assign(P, 0);
+    out_stage_end.assign(P, 0);
+    if (P == 1) {
+        out_stage_start[0] = 0;
+        out_stage_end[0] = n;
+        return;
+    }
+
+    std::vector<size_t> pref(n + 1, 0);
+    for (int i = 0; i < n; ++i) pref[i + 1] = pref[i] + block_bytes[i];
+
+    constexpr size_t kInf = ~size_t(0) / 2;
+    std::vector<std::vector<size_t>> dp(P + 1, std::vector<size_t>(n + 1, kInf));
+    std::vector<std::vector<int>> split(P + 1, std::vector<int>(n + 1, 0));
+
+    // Stage 0 covers [0 .. i)
+    for (int i = 1; i <= n - (P - 1); ++i) {
+        dp[1][i] = pref[i] + stage0_extra_bytes;
+        split[1][i] = 0;
+    }
+    for (int s = 2; s <= P; ++s) {
+        const size_t extra = (s == P) ? last_stage_extra_bytes : 0;
+        const int i_min = s;
+        const int i_max = (s == P) ? n : (n - (P - s));
+        for (int i = i_min; i <= i_max; ++i) {
+            for (int j = s - 1; j < i; ++j) {
+                size_t seg = (pref[i] - pref[j]) + extra;
+                size_t cand = std::max(dp[s - 1][j], seg);
+                if (cand < dp[s][i]) {
+                    dp[s][i] = cand;
+                    split[s][i] = j;
+                }
+            }
+        }
+    }
+
+    int cur = n;
+    for (int s = P; s >= 1; --s) {
+        int prev = split[s][cur];
+        out_stage_start[s - 1] = prev;
+        out_stage_end[s - 1] = cur;
+        cur = prev;
+    }
+}
+
+// ============================================================================
 // Mistral5SequenceState
 // ============================================================================
 void Mistral5SequenceState::allocate(const Mistral5Config& cfg, int tp, int max_ctx_tokens,
-                                     KVCodec kvc, bool with_mtp) {
+                                     KVCodec kvc, bool with_mtp,
+                                     int pp, const std::vector<int>* gdp_owners,
+                                     const std::vector<int>* dsa_owners) {
     free_all();
     state_id = g_m5_state_id_counter.fetch_add(1, std::memory_order_relaxed);
     tp_size = tp;
+    pp_size = std::max(1, pp);
+    num_ranks = (pp_size > 1) ? pp_size : tp_size;
     cur_pos = 0;
     max_ctx = max_ctx_tokens;
     kv_codec = kvc;
@@ -1064,17 +1124,20 @@ void Mistral5SequenceState::allocate(const Mistral5Config& cfg, int tp, int max_
     num_dsa = cfg.num_dsa_layers;
     gdp_local_heads = cfg.gdp_heads / tp;
     has_mtp = with_mtp;
+    gdp_owner = (pp_size > 1 && gdp_owners) ? *gdp_owners : std::vector<int>{};
+    dsa_owner = (pp_size > 1 && dsa_owners) ? *dsa_owners : std::vector<int>{};
 
     int initial_cap = std::min(max_ctx_tokens, 16384);
     kv_capacity = initial_cap;
 
-    for (int r = 0; r < tp_size; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& pr = ranks[r];
-        pr.d_gdp_S.resize(num_gdp, nullptr);
-        pr.d_gdp_conv.resize(num_gdp, nullptr);
+        pr.d_gdp_S.assign(num_gdp, nullptr);
+        pr.d_gdp_conv.assign(num_gdp, nullptr);
         pr.gdp_S_gtt.assign(num_gdp, false);
         pr.gdp_conv_gtt.assign(num_gdp, false);
+        pr.owned_gdp_count = 0;
         constexpr size_t kVramHeadroom = 512ULL << 20;
         size_t s_bytes = static_cast<size_t>(gdp_local_heads) * 64 * 128 * sizeof(float);
         size_t c_bytes = static_cast<size_t>(gdp_local_heads) * 3 * 704 * sizeof(float);
@@ -1090,6 +1153,7 @@ void Mistral5SequenceState::allocate(const Mistral5Config& cfg, int tp, int max_
             is_gtt = true;
         };
         for (int g = 0; g < num_gdp; ++g) {
+            if (pp_size > 1 && g < static_cast<int>(gdp_owner.size()) && gdp_owner[g] != r) continue;
             bool sg = false, cg = false;
             alloc_with_headroom(pr.d_gdp_S[g], s_bytes, sg);
             alloc_with_headroom(pr.d_gdp_conv[g], c_bytes, cg);
@@ -1097,12 +1161,15 @@ void Mistral5SequenceState::allocate(const Mistral5Config& cfg, int tp, int max_
             pr.gdp_conv_gtt[g] = cg;
             ROQ_HIP_CHECK(hipMemset(pr.d_gdp_S[g], 0, s_bytes));
             ROQ_HIP_CHECK(hipMemset(pr.d_gdp_conv[g], 0, c_bytes));
+            ++pr.owned_gdp_count;
         }
         pr.dsa_kv.resize(num_dsa);
         for (int d = 0; d < num_dsa; ++d) {
+            if (pp_size > 1 && d < static_cast<int>(dsa_owner.size()) && dsa_owner[d] != r) continue;
             pr.dsa_kv[d].allocate(initial_cap, max_ctx_tokens, kv_codec, true, r);
         }
-        if (has_mtp) {
+        const bool owns_mtp = (pp_size == 1) || (r == pp_size - 1);
+        if (has_mtp && owns_mtp) {
             pr.mtp_dsa_kv.allocate(initial_cap, max_ctx_tokens, kv_codec, true, r);
             pr.mtp_pos = 0;
         }
@@ -1113,12 +1180,12 @@ void Mistral5SequenceState::ensure_mtp_backup() {
     constexpr size_t kVramHeadroom = 512ULL << 20;
     const size_t s_snap_bytes = static_cast<size_t>(5) * gdp_local_heads * 64 * 128 * sizeof(float);
     const size_t c_snap_bytes = static_cast<size_t>(5) * gdp_local_heads * 3 * 704 * sizeof(float);
-    for (int r = 0; r < tp_size; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         auto& pr = ranks[r];
         if (!pr.d_gdp_S_snap.empty()) continue;
         ROQ_HIP_CHECK(hipSetDevice(r));
-        pr.d_gdp_S_snap.resize(num_gdp, nullptr);
-        pr.d_gdp_conv_snap.resize(num_gdp, nullptr);
+        pr.d_gdp_S_snap.assign(num_gdp, nullptr);
+        pr.d_gdp_conv_snap.assign(num_gdp, nullptr);
         pr.gdp_S_snap_gtt.assign(num_gdp, false);
         pr.gdp_conv_snap_gtt.assign(num_gdp, false);
         auto alloc_with_headroom = [&](float*& ptr, size_t bytes, bool& is_gtt) {
@@ -1132,21 +1199,33 @@ void Mistral5SequenceState::ensure_mtp_backup() {
             ROQ_HIP_CHECK(hipHostMalloc(&ptr, bytes, hipHostMallocMapped));
             is_gtt = true;
         };
+        std::vector<float*> s_ptrs, s_snap_ptrs, c_ptrs, c_snap_ptrs;
+        s_ptrs.reserve(num_gdp); s_snap_ptrs.reserve(num_gdp);
+        c_ptrs.reserve(num_gdp); c_snap_ptrs.reserve(num_gdp);
         for (int g = 0; g < num_gdp; ++g) {
+            if (!pr.d_gdp_S[g]) continue;
             bool sg = false, cg = false;
             alloc_with_headroom(pr.d_gdp_S_snap[g], s_snap_bytes, sg);
             alloc_with_headroom(pr.d_gdp_conv_snap[g], c_snap_bytes, cg);
             pr.gdp_S_snap_gtt[g] = sg;
             pr.gdp_conv_snap_gtt[g] = cg;
+            s_ptrs.push_back(pr.d_gdp_S[g]);
+            s_snap_ptrs.push_back(pr.d_gdp_S_snap[g]);
+            c_ptrs.push_back(pr.d_gdp_conv[g]);
+            c_snap_ptrs.push_back(pr.d_gdp_conv_snap[g]);
         }
-        ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_ptr_arr, num_gdp * sizeof(float*)));
-        ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_snap_ptr_arr, num_gdp * sizeof(float*)));
-        ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_conv_ptr_arr, num_gdp * sizeof(float*)));
-        ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_conv_snap_ptr_arr, num_gdp * sizeof(float*)));
-        ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_S_ptr_arr, pr.d_gdp_S.data(), num_gdp * sizeof(float*), hipMemcpyHostToDevice));
-        ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_S_snap_ptr_arr, pr.d_gdp_S_snap.data(), num_gdp * sizeof(float*), hipMemcpyHostToDevice));
-        ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_conv_ptr_arr, pr.d_gdp_conv.data(), num_gdp * sizeof(float*), hipMemcpyHostToDevice));
-        ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_conv_snap_ptr_arr, pr.d_gdp_conv_snap.data(), num_gdp * sizeof(float*), hipMemcpyHostToDevice));
+        pr.owned_gdp_count = static_cast<int>(s_ptrs.size());
+        if (pr.owned_gdp_count > 0) {
+            size_t pb = static_cast<size_t>(pr.owned_gdp_count) * sizeof(float*);
+            ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_ptr_arr, pb));
+            ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_S_snap_ptr_arr, pb));
+            ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_conv_ptr_arr, pb));
+            ROQ_HIP_CHECK(hipMalloc(&pr.d_gdp_conv_snap_ptr_arr, pb));
+            ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_S_ptr_arr, s_ptrs.data(), pb, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_S_snap_ptr_arr, s_snap_ptrs.data(), pb, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_conv_ptr_arr, c_ptrs.data(), pb, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_conv_snap_ptr_arr, c_snap_ptrs.data(), pb, hipMemcpyHostToDevice));
+        }
     }
 }
 
@@ -1154,9 +1233,10 @@ bool Mistral5SequenceState::ensure_capacity(int needed_tokens) {
     if (needed_tokens <= kv_capacity) return true;
     if (needed_tokens > max_ctx) return false;
     int new_cap = kv_capacity;
-    for (int r = 0; r < tp_size; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         for (auto& kv : ranks[r].dsa_kv) {
+            if (!kv.d_kv_data) continue;
             if (!kv.ensure_capacity(needed_tokens, r, nullptr)) return false;
             new_cap = kv.max_tokens;
         }
@@ -1173,10 +1253,11 @@ void Mistral5SequenceState::reset_state() {
     mtp_synced = false;
     snap_pos = -1;
     snap_mtp_synced = false;
-    for (int r = 0; r < tp_size; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& pr = ranks[r];
         for (int g = 0; g < num_gdp; ++g) {
+            if (!pr.d_gdp_S[g]) continue;
             ROQ_HIP_CHECK(hipMemset(pr.d_gdp_S[g], 0, static_cast<size_t>(gdp_local_heads) * 64 * 128 * sizeof(float)));
             ROQ_HIP_CHECK(hipMemset(pr.d_gdp_conv[g], 0, static_cast<size_t>(gdp_local_heads) * 3 * 704 * sizeof(float)));
         }
@@ -1192,21 +1273,25 @@ void Mistral5SequenceState::save_prefill_checkpoint(int hidden_size, const float
     if (cur_pos <= 0) return;
     const size_t s_elems = static_cast<size_t>(gdp_local_heads) * 64 * 128;
     const size_t c_elems = static_cast<size_t>(gdp_local_heads) * 3 * 704;
-    const float* d_hs[2] = {d_h_r0, d_h_r1};
-    for (int r = 0; r < tp_size; ++r) {
+    const int head_r = (pp_size > 1) ? (pp_size - 1) : 0;
+    for (int r = 0; r < num_ranks; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& pr = ranks[r];
         pr.snap_gdp_S.resize(static_cast<size_t>(num_gdp) * s_elems);
         pr.snap_gdp_conv.resize(static_cast<size_t>(num_gdp) * c_elems);
         for (int g = 0; g < num_gdp; ++g) {
+            if (!pr.d_gdp_S[g]) continue;
             ROQ_HIP_CHECK(hipMemcpy(pr.snap_gdp_S.data() + static_cast<size_t>(g) * s_elems,
                                     pr.d_gdp_S[g], s_elems * sizeof(float), hipMemcpyDeviceToHost));
             ROQ_HIP_CHECK(hipMemcpy(pr.snap_gdp_conv.data() + static_cast<size_t>(g) * c_elems,
                                     pr.d_gdp_conv[g], c_elems * sizeof(float), hipMemcpyDeviceToHost));
         }
-        if (mtp_ok && hidden_size > 0 && d_hs[r] != nullptr) {
+        const float* d_hr = (pp_size > 1)
+                                ? ((r == head_r) ? d_h_r0 : nullptr)
+                                : ((r == 0) ? d_h_r0 : d_h_r1);
+        if (mtp_ok && hidden_size > 0 && d_hr != nullptr) {
             pr.snap_mtp_last_h.resize(hidden_size);
-            ROQ_HIP_CHECK(hipMemcpy(pr.snap_mtp_last_h.data(), d_hs[r],
+            ROQ_HIP_CHECK(hipMemcpy(pr.snap_mtp_last_h.data(), d_hr,
                                     static_cast<size_t>(hidden_size) * sizeof(float), hipMemcpyDeviceToHost));
         } else {
             pr.snap_mtp_last_h.clear();
@@ -1231,10 +1316,11 @@ bool Mistral5SequenceState::truncate_to(int new_pos) {
     if (new_pos == snap_pos && snap_pos > 0) {
         const size_t s_elems = static_cast<size_t>(gdp_local_heads) * 64 * 128;
         const size_t c_elems = static_cast<size_t>(gdp_local_heads) * 3 * 704;
-        for (int r = 0; r < tp_size; ++r) {
+        for (int r = 0; r < num_ranks; ++r) {
             ROQ_HIP_CHECK(hipSetDevice(r));
             auto& pr = ranks[r];
             for (int g = 0; g < num_gdp; ++g) {
+                if (!pr.d_gdp_S[g]) continue;
                 ROQ_HIP_CHECK(hipMemcpy(pr.d_gdp_S[g],
                                         pr.snap_gdp_S.data() + static_cast<size_t>(g) * s_elems,
                                         s_elems * sizeof(float), hipMemcpyHostToDevice));
@@ -1243,7 +1329,7 @@ bool Mistral5SequenceState::truncate_to(int new_pos) {
                                         c_elems * sizeof(float), hipMemcpyHostToDevice));
             }
             for (auto& kv : pr.dsa_kv) kv.cur_tokens = snap_pos;
-            if (snap_mtp_synced) {
+            if (snap_mtp_synced && !pr.snap_mtp_last_h.empty()) {
                 pr.mtp_pos = snap_pos - 1;
                 pr.mtp_dsa_kv.cur_tokens = snap_pos - 1;
                 pr.mtp_last_h = pr.snap_mtp_last_h;
@@ -1265,7 +1351,7 @@ void Mistral5SequenceState::debug_populate_to_pos(int pos) {
         throw std::runtime_error("Mistral5SequenceState::debug_populate_to_pos OOM at pos=" + std::to_string(pos));
     }
     cur_pos = pos;
-    for (int r = 0; r < tp_size; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         for (auto& kv : ranks[r].dsa_kv) kv.cur_tokens = pos;
         ranks[r].mtp_dsa_kv.cur_tokens = pos;
         ranks[r].mtp_pos = pos;
@@ -1273,7 +1359,7 @@ void Mistral5SequenceState::debug_populate_to_pos(int pos) {
 }
 
 void Mistral5SequenceState::free_all() {
-    for (int r = 0; r < tp_size; ++r) {
+    for (int r = 0; r < num_ranks; ++r) {
         auto& pr = ranks[r];
         for (size_t g = 0; g < pr.d_gdp_S.size(); ++g) {
             if (!pr.d_gdp_S[g]) continue;
@@ -1315,6 +1401,7 @@ void Mistral5SequenceState::free_all() {
         pr.d_gdp_conv.clear();
         pr.d_gdp_S_snap.clear();
         pr.d_gdp_conv_snap.clear();
+        pr.owned_gdp_count = 0;
         for (auto& kv : pr.dsa_kv) kv.free_all(r);
         pr.dsa_kv.clear();
         pr.mtp_dsa_kv.free_all(r);
@@ -1574,13 +1661,28 @@ void Mistral5Engine::load_bf16_reference(const std::string& model_dir, int tp_si
 }
 
 // ============================================================================
-// Load Quantized .roq Checkpoint (TP=1 or TP=2, 3-Tier VRAM/GTT/Staged + MTP!)
+// Load Quantized .roq Checkpoint (TP=1/2 or PP=2..8 Layer Splitting + MTP!)
 // ============================================================================
 void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                               KVCodec kv_codec, int max_ctx, int max_prefill_chunk) {
+    load_roq_impl(roq_path, tp_size, 1, kv_codec, max_ctx, max_prefill_chunk);
+}
+
+void Mistral5Engine::load_roq_pp(const std::string& roq_path, int pp_size,
+                                 KVCodec kv_codec, int max_ctx, int max_prefill_chunk) {
+    if (pp_size < 1 || pp_size > kMaxStages) {
+        throw std::runtime_error("Mistral5Engine::load_roq_pp: pp_size must be in 1.." + std::to_string(kMaxStages));
+    }
+    load_roq_impl(roq_path, 1, pp_size, kv_codec, max_ctx, max_prefill_chunk);
+}
+
+void Mistral5Engine::load_roq_impl(const std::string& roq_path, int tp_size, int pp_size,
+                                   KVCodec kv_codec, int max_ctx, int max_prefill_chunk) {
     free_all();
-    verify_gfx1201_devices(tp_size);
-    tp_size_ = tp_size;
+    const int n_gpus = (pp_size > 1) ? pp_size : tp_size;
+    verify_gfx1201_devices(n_gpus);
+    tp_size_ = (pp_size > 1) ? 1 : tp_size;
+    pp_size_ = std::max(1, pp_size);
     max_ctx_ = max_ctx;
     max_prefill_chunk_ = max_prefill_chunk;
     kv_codec_ = kv_codec;
@@ -1599,17 +1701,83 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
     int L = cfg_.expert_latent_dim;
     bool large_model = (rd.header().total_file_bytes > 64ULL * 1024 * 1024 * 1024);
 
-    auto t_load0 = std::chrono::steady_clock::now();
-    printf("[Mistral5] Loading ROQ checkpoint %s (%.2f GB, TP=%d, MTP=%s, max_ctx=%d)...\n",
-           roq_path.c_str(), rd.header().total_file_bytes / 1e9, tp_size_,
-           has_mtp_ ? "ON" : "OFF", max_ctx_);
+    // Compute exact VRAM-balanced contiguous block partition across pp_size_ GPUs
+    const int n_blk = static_cast<int>(cfg_.blocks.size());
+    block_to_stage_.assign(n_blk, 0);
+    gdp_owner_stage_.assign(cfg_.num_gdp_layers, 0);
+    dsa_owner_stage_.assign(cfg_.num_dsa_layers, 0);
+    for (int s = 0; s < kMaxStages; ++s) { stage_block_start_[s] = 0; stage_block_end_[s] = 0; }
 
-    DualGpuAsyncUploader uploader(tp_size_);
-
-    // Pin tok_embeddings once in shared GTT on large models (saves 1.5-3.0 GB VRAM/GPU at 0 speed cost!)
     const TensorEntry* emb_te = rd.find_tensor("tok_embeddings.weight");
     if (!emb_te) throw std::runtime_error("Mistral5 .roq missing tok_embeddings.weight");
-    bool pin_emb = large_model || (tp_size_ == 1 && static_cast<Codec>(emb_te->codec) == Codec::BF16);
+    bool pin_emb = large_model || (pp_size_ > 1) || (tp_size_ == 1 && static_cast<Codec>(emb_te->codec) == Codec::BF16);
+
+    if (pp_size_ > 1) {
+        auto te_bytes = [&](const std::string& nm) -> size_t {
+            const auto* te = rd.find_tensor(nm);
+            return te ? te->data_bytes : 0;
+        };
+        std::vector<size_t> blk_b(n_blk, 0);
+        for (int bi = 0; bi < n_blk; ++bi) {
+            const auto& sp = cfg_.blocks[bi];
+            std::string lp = "layers." + std::to_string(sp.mixer_sub);
+            size_t bsz = te_bytes(lp + ".attention.wq.weight") + te_bytes(lp + ".attention.wk.weight") +
+                         te_bytes(lp + ".attention.wv.weight") + te_bytes(lp + ".attention.wo.weight") +
+                         te_bytes(lp + ".attention.wo_gate.weight") + te_bytes(lp + ".attention.indexer.wq_b.weight");
+            if (sp.ffn == M5FfnKind::DENSE) {
+                std::string fp = "layers." + std::to_string(sp.ffn_sub);
+                bsz += te_bytes(fp + ".ffn.ffn.w1.weight") + te_bytes(fp + ".ffn.ffn.w2.weight");
+            } else if (sp.ffn == M5FfnKind::MOE) {
+                std::string fp = "layers." + std::to_string(sp.ffn_sub);
+                bsz += te_bytes(fp + ".experts.w1") + te_bytes(fp + ".experts.w2") +
+                       te_bytes(fp + ".shared_experts.w1.weight") + te_bytes(fp + ".shared_experts.w2.weight") +
+                       te_bytes(fp + ".routed_expert_down_proj.weight") + te_bytes(fp + ".routed_expert_up_proj.weight");
+            }
+            blk_b[bi] = std::max<size_t>(bsz, 1ULL << 20);
+        }
+        size_t s0_extra = pin_emb ? 0 : emb_te->data_bytes;
+        size_t last_extra = te_bytes("output.weight");
+        if (has_mtp_) {
+            last_extra += te_bytes("mtp_linear.weight") + te_bytes("mtp_layers.0.experts.w1") +
+                          te_bytes("mtp_layers.0.experts.w2") + te_bytes("mtp_layers.0.shared_experts.w1.weight") +
+                          te_bytes("mtp_layers.0.shared_experts.w2.weight");
+        }
+        std::vector<int> starts, ends;
+        compute_pp_partition(blk_b, s0_extra, last_extra, pp_size_, starts, ends);
+        for (int s = 0; s < pp_size_; ++s) {
+            stage_block_start_[s] = starts[s];
+            stage_block_end_[s] = ends[s];
+            for (int bi = starts[s]; bi < ends[s]; ++bi) {
+                block_to_stage_[bi] = s;
+                if (cfg_.blocks[bi].mixer == M5MixerKind::GDP) gdp_owner_stage_[cfg_.blocks[bi].gdp_idx] = s;
+                else dsa_owner_stage_[cfg_.blocks[bi].dsa_idx] = s;
+            }
+        }
+    } else {
+        stage_block_start_[0] = 0;
+        stage_block_end_[0] = n_blk;
+    }
+
+    auto t_load0 = std::chrono::steady_clock::now();
+    if (pp_size_ > 1) {
+        printf("[Mistral5] Loading ROQ checkpoint %s (%.2f GB, PP=%d GPUs, MTP=%s, max_ctx=%d)...\n",
+               roq_path.c_str(), rd.header().total_file_bytes / 1e9, pp_size_,
+               has_mtp_ ? "ON" : "OFF", max_ctx_);
+        printf("[Mistral5] Optimal DP stage partition:");
+        for (int s = 0; s < pp_size_; ++s) {
+            printf(" GPU%d=[%d..%d]", s, stage_block_start_[s], stage_block_end_[s] - 1);
+        }
+        printf("\n");
+    } else {
+        printf("[Mistral5] Loading ROQ checkpoint %s (%.2f GB, TP=%d, MTP=%s, max_ctx=%d)...\n",
+               roq_path.c_str(), rd.header().total_file_bytes / 1e9, tp_size_,
+               has_mtp_ ? "ON" : "OFF", max_ctx_);
+    }
+
+    DualGpuAsyncUploader uploader(tp_size_);
+    DualGpuAsyncUploader* up_ptr = (pp_size_ > 1) ? nullptr : &uploader;
+
+    // Pin tok_embeddings once in shared GTT on large models or PP>1 (saves 0.8-3.0 GB VRAM/GPU at 0 speed cost!)
     void* pinned_emb = nullptr;
     if (pin_emb) {
         ROQ_HIP_CHECK(hipSetDevice(0));
@@ -1617,9 +1785,9 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         rd.read_tensor(*emb_te, pinned_emb, true);
     }
 
-    auto load_dsa_roq = [&](const std::string& prefix, bool has_ix, int r, size_t& vram,
+    auto load_dsa_roq = [&](const std::string& prefix, bool has_ix, int tp_r, int dev, size_t& vram,
                             M5DsaWeightsGPU& dsa, const M5FastTensorView* tv) {
-        int q0 = r * local_q * 256, qn = local_q * 256;
+        int q0 = tp_r * local_q * 256, qn = local_q * 256;
         std::vector<std::tuple<std::string, int, int>> parts = {
             {prefix + ".attention.wq.weight", q0, qn},
             {prefix + ".attention.wk.weight", 0, 256},
@@ -1628,36 +1796,36 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         dsa.has_indexer = has_ix;
         if (has_ix) {
             parts.emplace_back(prefix + ".attention.indexer.wk.weight", 0, cfg_.ix_dim);
-            dsa.d_q_input_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.weight", 0, H, r, vram, tv, &uploader);
-            dsa.d_q_input_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.bias", 0, H, r, vram, tv, &uploader);
-            dsa.ix_wq_b = load_roq_matrix(rd, prefix + ".attention.indexer.wq_b.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
-            dsa.d_k_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.weight", 0, cfg_.ix_dim, r, vram, tv, &uploader);
-            dsa.d_k_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.bias", 0, cfg_.ix_dim, r, vram, tv, &uploader);
-            dsa.ix_weights_proj = load_roq_matrix(rd, prefix + ".attention.indexer.weights_proj.weight", r, tp_size_, 0, r, vram, false, tv, &uploader);
+            dsa.d_q_input_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.weight", 0, H, dev, vram, tv, up_ptr);
+            dsa.d_q_input_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.q_input_norm.bias", 0, H, dev, vram, tv, up_ptr);
+            dsa.ix_wq_b = load_roq_matrix(rd, prefix + ".attention.indexer.wq_b.weight", tp_r, tp_size_, 0, dev, vram, true, tv, up_ptr);
+            dsa.d_k_norm_w = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.weight", 0, cfg_.ix_dim, dev, vram, tv, up_ptr);
+            dsa.d_k_norm_b = load_roq_fp32_vec(rd, prefix + ".attention.indexer.k_norm.bias", 0, cfg_.ix_dim, dev, vram, tv, up_ptr);
+            dsa.ix_weights_proj = load_roq_matrix(rd, prefix + ".attention.indexer.weights_proj.weight", tp_r, tp_size_, 0, dev, vram, false, tv, up_ptr);
         }
-        dsa.qkv_fused = load_roq_fused_rows(rd, parts, H, r, vram, tv, &uploader);
-        dsa.wo = load_roq_matrix(rd, prefix + ".attention.wo.weight", r, tp_size_, 2, r, vram, true, tv, &uploader);
+        dsa.qkv_fused = load_roq_fused_rows(rd, parts, H, dev, vram, tv, up_ptr);
+        dsa.wo = load_roq_matrix(rd, prefix + ".attention.wo.weight", tp_r, tp_size_, 2, dev, vram, true, tv, up_ptr);
     };
 
-    auto load_moe_meta_roq = [&](const std::string& prefix, bool has_wide_sc, int r, size_t& vram,
+    auto load_moe_meta_roq = [&](const std::string& prefix, bool has_wide_sc, int tp_r, int dev, size_t& vram,
                                  M5MoeWeightsGPU& moe, const M5FastTensorView* tv) {
         moe.has_shortcut = (rd.find_tensor(prefix + ".shortcut_moe_pre_norm.weight") != nullptr);
         if (moe.has_shortcut) {
             if (has_wide_sc) {
                 read_roq_wide_read(rd, prefix + ".shortcut_moe_reader.read_logit", moe.shortcut_rd, tv);
             }
-            moe.d_shortcut_norm = load_roq_fp32_vec(rd, prefix + ".shortcut_moe_pre_norm.weight", 0, H, r, vram, tv, &uploader);
+            moe.d_shortcut_norm = load_roq_fp32_vec(rd, prefix + ".shortcut_moe_pre_norm.weight", 0, H, dev, vram, tv, up_ptr);
         }
-        moe.gate = load_roq_matrix(rd, prefix + ".gate.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
-        moe.d_router_biases = load_roq_fp32_vec(rd, prefix + ".router_biases", 0, cfg_.num_experts, r, vram, tv, &uploader);
-        moe.down_proj = load_roq_matrix(rd, prefix + ".routed_expert_down_proj.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
-        moe.d_expert_norm = load_roq_fp32_vec(rd, prefix + ".routed_expert_norm.weight", 0, cfg_.expert_latent_dim, r, vram, tv, &uploader);
-        moe.up_proj = load_roq_matrix(rd, prefix + ".routed_expert_up_proj.weight", r, tp_size_, 0, r, vram, true, tv, &uploader);
+        moe.gate = load_roq_matrix(rd, prefix + ".gate.weight", tp_r, tp_size_, 0, dev, vram, true, tv, up_ptr);
+        moe.d_router_biases = load_roq_fp32_vec(rd, prefix + ".router_biases", 0, cfg_.num_experts, dev, vram, tv, up_ptr);
+        moe.down_proj = load_roq_matrix(rd, prefix + ".routed_expert_down_proj.weight", tp_r, tp_size_, 0, dev, vram, true, tv, up_ptr);
+        moe.d_expert_norm = load_roq_fp32_vec(rd, prefix + ".routed_expert_norm.weight", 0, cfg_.expert_latent_dim, dev, vram, tv, up_ptr);
+        moe.up_proj = load_roq_matrix(rd, prefix + ".routed_expert_up_proj.weight", tp_r, tp_size_, 0, dev, vram, true, tv, up_ptr);
 
         moe.has_shared = (cfg_.num_shared_experts > 0) && (rd.find_tensor(prefix + ".shared_experts.w1.weight") != nullptr);
         if (moe.has_shared) {
-            moe.shared_w1 = load_roq_matrix(rd, prefix + ".shared_experts.w1.weight", r, tp_size_, 1, r, vram, true, tv, &uploader);
-            moe.shared_w2 = load_roq_matrix(rd, prefix + ".shared_experts.w2.weight", r, tp_size_, 2, r, vram, true, tv, &uploader);
+            moe.shared_w1 = load_roq_matrix(rd, prefix + ".shared_experts.w1.weight", tp_r, tp_size_, 1, dev, vram, true, tv, up_ptr);
+            moe.shared_w2 = load_roq_matrix(rd, prefix + ".shared_experts.w2.weight", tp_r, tp_size_, 2, dev, vram, true, tv, up_ptr);
         }
     };
 
@@ -1727,8 +1895,10 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         return f;
     };
 
-    // Pass 1: Initialize ranks + load ALL non-expert weights + MTP in Read-Once block-batched io_uring order!
-    for (int r = 0; r < tp_size_; ++r) {
+    // Pass 1: Initialize ranks/stages + load ALL non-expert weights + MTP in Read-Once block-batched io_uring order!
+    const int n_ranks = active_ranks();
+    const int head_r  = head_rank();
+    for (int r = 0; r < n_ranks; ++r) {
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         rs.device_id = r;
@@ -1736,11 +1906,11 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         rs.codebooks.upload(rd.codebooks(), r);
         rs.codebooks.use_qt_v2 = (rd.header().flags & ROQ_FLAG_QT_V2) != 0;
         rs.vocab_count = cfg_.vocab_size / tp_size_;
-        rs.vocab_start = r * rs.vocab_count;
+        rs.vocab_start = (pp_size_ > 1) ? 0 : (r * rs.vocab_count);
         rs.blocks.resize(cfg_.blocks.size());
     }
 
-    // Global tensors (Read-Once for BOTH ranks!)
+    // Global tensors (Read-Once!)
     {
         M5FastTensorView tv_glob;
         std::vector<const TensorEntry*> gtes = {
@@ -1751,22 +1921,29 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         if (!pin_emb) gtes.push_back(emb_te);
         tv_glob.prefetch(rd, gtes);
 
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = 0; r < n_ranks; ++r) {
             auto& rs = ranks_[r];
-            if (pin_emb) {
-                rs.tok_emb.d_ptr = pinned_emb;
-                rs.tok_emb.bytes = emb_te->data_bytes;
-                rs.tok_emb.codec = static_cast<Codec>(emb_te->codec);
-                rs.tok_emb.rows = cfg_.vocab_size;
-                rs.tok_emb.cols = H;
-                rs.tok_emb.is_host_pinned = (r == 0);
-                if (r == 0) rs.gtt_bytes += emb_te->data_bytes;
-            } else {
-                rs.tok_emb = load_roq_matrix(rd, "tok_embeddings.weight", r, tp_size_, 0, r, rs.vram_bytes, false, &tv_glob, &uploader);
+            const bool needs_emb  = (pp_size_ == 1) || (r == 0) || (r == head_r && has_mtp_);
+            const bool needs_head = (pp_size_ == 1) || (r == head_r);
+            const int tp_r = (pp_size_ > 1) ? 0 : r;
+            if (needs_emb) {
+                if (pin_emb) {
+                    rs.tok_emb.d_ptr = pinned_emb;
+                    rs.tok_emb.bytes = emb_te->data_bytes;
+                    rs.tok_emb.codec = static_cast<Codec>(emb_te->codec);
+                    rs.tok_emb.rows = cfg_.vocab_size;
+                    rs.tok_emb.cols = H;
+                    rs.tok_emb.is_host_pinned = (r == 0);
+                    if (r == 0) rs.gtt_bytes += emb_te->data_bytes;
+                } else {
+                    rs.tok_emb = load_roq_matrix(rd, "tok_embeddings.weight", tp_r, tp_size_, 0, r, rs.vram_bytes, false, &tv_glob, up_ptr);
+                }
             }
-            read_roq_wide_read(rd, "wide_residual_readout.read_logit", rs.final_rd, &tv_glob);
-            rs.d_final_norm = load_roq_fp32_vec(rd, "norm.weight", 0, H, r, rs.vram_bytes, &tv_glob, &uploader);
-            rs.lm_head = load_roq_matrix(rd, "output.weight", r, tp_size_, 1, r, rs.vram_bytes, true, &tv_glob, &uploader);
+            if (needs_head) {
+                read_roq_wide_read(rd, "wide_residual_readout.read_logit", rs.final_rd, &tv_glob);
+                rs.d_final_norm = load_roq_fp32_vec(rd, "norm.weight", 0, H, r, rs.vram_bytes, &tv_glob, up_ptr);
+                rs.lm_head = load_roq_matrix(rd, "output.weight", tp_r, tp_size_, 1, r, rs.vram_bytes, true, &tv_glob, up_ptr);
+            }
         }
     }
 
@@ -1840,20 +2017,23 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         }
         tv_blk.prefetch(rd, btes);
 
-        for (int r = 0; r < tp_size_; ++r) {
+        const int r_begin = (pp_size_ > 1) ? block_to_stage_[bi] : 0;
+        const int r_end   = (pp_size_ > 1) ? (r_begin + 1) : tp_size_;
+        for (int r = r_begin; r < r_end; ++r) {
+            const int tp_r = (pp_size_ > 1) ? 0 : r;
             auto& rs = ranks_[r];
             auto& blk = rs.blocks[bi];
             blk.spec = spec;
-            blk.d_attn_norm = load_roq_fp32_vec(rd, lp + ".attention_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            blk.d_attn_norm = load_roq_fp32_vec(rd, lp + ".attention_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
             read_roq_wide_scales(rd, sub, "attention", cfg_.max_forget, blk.attn_ws, &tv_blk);
 
             if (spec.mixer == M5MixerKind::GDP) {
-                int q0 = r * local_h * 128, qn = local_h * 128;
-                int k0 = r * local_h * 384, kn = local_h * 384;
-                int v0 = r * local_h * 192, vn = local_h * 192;
-                int g0 = r * local_h * 64,  gn = local_h * 64;
-                int d0 = r * local_h,       dn = local_h;
-                int b0 = r * local_h * 3,   bn = local_h * 3;
+                int q0 = tp_r * local_h * 128, qn = local_h * 128;
+                int k0 = tp_r * local_h * 384, kn = local_h * 384;
+                int v0 = tp_r * local_h * 192, vn = local_h * 192;
+                int g0 = tp_r * local_h * 64,  gn = local_h * 64;
+                int d0 = tp_r * local_h,       dn = local_h;
+                int b0 = tp_r * local_h * 3,   bn = local_h * 3;
                 const TensorEntry* te_q = rd.find_tensor(lp + ".attention.wq.weight");
                 const TensorEntry* te_d = rd.find_tensor(lp + ".attention.w_decay.weight");
                 const TensorEntry* te_b = rd.find_tensor(lp + ".attention.w_beta.weight");
@@ -1868,11 +2048,11 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                         {lp + ".attention.wk.weight", k0, kn},
                         {lp + ".attention.wv.weight", v0, vn},
                         {lp + ".attention.wo_gate.weight", g0, gn},
-                    }, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                    }, H, r, rs.vram_bytes, &tv_blk, up_ptr);
                     blk.gdp.db_fused = load_roq_fused_rows(rd, {
                         {lp + ".attention.w_decay.weight", d0, dn},
                         {lp + ".attention.w_beta.weight", b0, bn},
-                    }, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                    }, H, r, rs.vram_bytes, &tv_blk, up_ptr);
                 } else {
                     blk.gdp.qkvg_fused = load_roq_fused_rows(rd, {
                         {lp + ".attention.wq.weight", q0, qn},
@@ -1881,32 +2061,32 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                         {lp + ".attention.wo_gate.weight", g0, gn},
                         {lp + ".attention.w_decay.weight", d0, dn},
                         {lp + ".attention.w_beta.weight", b0, bn},
-                    }, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                    }, H, r, rs.vram_bytes, &tv_blk, up_ptr);
                 }
-                blk.gdp.wo = load_roq_matrix(rd, lp + ".attention.wo.weight", r, tp_size_, 2, r, rs.vram_bytes, true, &tv_blk, &uploader);
-                blk.gdp.d_conv_q = load_roq_fp32_vec(rd, lp + ".attention.q_conv1d.weight", q0 * 4, qn * 4, r, rs.vram_bytes, &tv_blk, &uploader);
-                blk.gdp.d_conv_k = load_roq_fp32_vec(rd, lp + ".attention.k_conv1d.weight", k0 * 4, kn * 4, r, rs.vram_bytes, &tv_blk, &uploader);
-                blk.gdp.d_conv_v = load_roq_fp32_vec(rd, lp + ".attention.v_conv1d.weight", v0 * 4, vn * 4, r, rs.vram_bytes, &tv_blk, &uploader);
-                blk.gdp.d_A_log = load_roq_fp32_vec(rd, lp + ".attention.decay.A_log", d0, dn, r, rs.vram_bytes, &tv_blk, &uploader);
-                blk.gdp.d_dt_bias = load_roq_fp32_vec(rd, lp + ".attention.decay.dt_bias", d0, dn, r, rs.vram_bytes, &tv_blk, &uploader);
-                blk.gdp.d_o_norm = load_roq_fp32_vec(rd, lp + ".attention.o_norm.weight", g0, gn, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.gdp.wo = load_roq_matrix(rd, lp + ".attention.wo.weight", tp_r, tp_size_, 2, r, rs.vram_bytes, true, &tv_blk, up_ptr);
+                blk.gdp.d_conv_q = load_roq_fp32_vec(rd, lp + ".attention.q_conv1d.weight", q0 * 4, qn * 4, r, rs.vram_bytes, &tv_blk, up_ptr);
+                blk.gdp.d_conv_k = load_roq_fp32_vec(rd, lp + ".attention.k_conv1d.weight", k0 * 4, kn * 4, r, rs.vram_bytes, &tv_blk, up_ptr);
+                blk.gdp.d_conv_v = load_roq_fp32_vec(rd, lp + ".attention.v_conv1d.weight", v0 * 4, vn * 4, r, rs.vram_bytes, &tv_blk, up_ptr);
+                blk.gdp.d_A_log = load_roq_fp32_vec(rd, lp + ".attention.decay.A_log", d0, dn, r, rs.vram_bytes, &tv_blk, up_ptr);
+                blk.gdp.d_dt_bias = load_roq_fp32_vec(rd, lp + ".attention.decay.dt_bias", d0, dn, r, rs.vram_bytes, &tv_blk, up_ptr);
+                blk.gdp.d_o_norm = load_roq_fp32_vec(rd, lp + ".attention.o_norm.weight", g0, gn, r, rs.vram_bytes, &tv_blk, up_ptr);
             } else {
-                load_dsa_roq(lp, spec.has_indexer, r, rs.vram_bytes, blk.dsa, &tv_blk);
+                load_dsa_roq(lp, spec.has_indexer, tp_r, r, rs.vram_bytes, blk.dsa, &tv_blk);
             }
 
             if (spec.ffn == M5FfnKind::DENSE) {
                 blk.has_ffn = true;
                 std::string fp = "layers." + std::to_string(spec.ffn_sub);
-                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
                 read_roq_wide_scales(rd, spec.ffn_sub, "ffn", cfg_.max_forget, blk.ffn_ws, &tv_blk);
-                blk.dense.w1 = load_roq_matrix(rd, fp + ".ffn.ffn.w1.weight", r, tp_size_, 1, r, rs.vram_bytes, true, &tv_blk, &uploader);
-                blk.dense.w2 = load_roq_matrix(rd, fp + ".ffn.ffn.w2.weight", r, tp_size_, 2, r, rs.vram_bytes, true, &tv_blk, &uploader);
+                blk.dense.w1 = load_roq_matrix(rd, fp + ".ffn.ffn.w1.weight", tp_r, tp_size_, 1, r, rs.vram_bytes, true, &tv_blk, up_ptr);
+                blk.dense.w2 = load_roq_matrix(rd, fp + ".ffn.ffn.w2.weight", tp_r, tp_size_, 2, r, rs.vram_bytes, true, &tv_blk, up_ptr);
             } else if (spec.ffn == M5FfnKind::MOE) {
                 blk.has_ffn = true;
                 std::string fp = "layers." + std::to_string(spec.ffn_sub);
-                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+                blk.d_ffn_norm = load_roq_fp32_vec(rd, fp + ".ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
                 read_roq_wide_scales(rd, spec.ffn_sub, "ffn", cfg_.max_forget, blk.ffn_ws, &tv_blk);
-                load_moe_meta_roq(fp, true, r, rs.vram_bytes, blk.moe, &tv_blk);
+                load_moe_meta_roq(fp, true, tp_r, r, rs.vram_bytes, blk.moe, &tv_blk);
             }
         }
     }
@@ -1929,17 +2109,20 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         const TensorEntry* w2m = rd.find_tensor("mtp_layers.0.experts.w2");
         M5ExpertFlags mf = inspect_expert_flags(w1m, w2m);
 
-        for (int r = 0; r < tp_size_; ++r) {
+        const int mr_begin = (pp_size_ > 1) ? head_r : 0;
+        const int mr_end   = (pp_size_ > 1) ? (head_r + 1) : tp_size_;
+        for (int r = mr_begin; r < mr_end; ++r) {
+            const int tp_r = (pp_size_ > 1) ? 0 : r;
             auto& rs = ranks_[r];
             rs.mtp.present = true;
-            rs.mtp.d_norm_e = load_roq_fp32_vec(rd, "mtp_norm_e.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
-            rs.mtp.d_norm_h = load_roq_fp32_vec(rd, "mtp_norm_h.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
-            rs.mtp.linear = load_roq_matrix(rd, "mtp_linear.weight", r, tp_size_, 0, r, rs.vram_bytes, true, &tv_blk, &uploader);
-            rs.mtp.d_attn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.attention_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
-            load_dsa_roq("mtp_layers.0", true, r, rs.vram_bytes, rs.mtp.dsa, &tv_blk);
-            rs.mtp.d_ffn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
-            load_moe_meta_roq("mtp_layers.0", false, r, rs.vram_bytes, rs.mtp.moe, &tv_blk);
-            rs.mtp.d_final_norm = load_roq_fp32_vec(rd, "mtp_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, &uploader);
+            rs.mtp.d_norm_e = load_roq_fp32_vec(rd, "mtp_norm_e.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
+            rs.mtp.d_norm_h = load_roq_fp32_vec(rd, "mtp_norm_h.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
+            rs.mtp.linear = load_roq_matrix(rd, "mtp_linear.weight", tp_r, tp_size_, 0, r, rs.vram_bytes, true, &tv_blk, up_ptr);
+            rs.mtp.d_attn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.attention_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
+            load_dsa_roq("mtp_layers.0", true, tp_r, r, rs.vram_bytes, rs.mtp.dsa, &tv_blk);
+            rs.mtp.d_ffn_norm = load_roq_fp32_vec(rd, "mtp_layers.0.ffn_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
+            load_moe_meta_roq("mtp_layers.0", false, tp_r, r, rs.vram_bytes, rs.mtp.moe, &tv_blk);
+            rs.mtp.d_final_norm = load_roq_fp32_vec(rd, "mtp_norm.weight", 0, H, r, rs.vram_bytes, &tv_blk, up_ptr);
             rs.mtp.moe.w2_fast_qt_t158 = mf.w2_fast_qt_t158;
             rs.mtp.moe.w2_all_qt10     = mf.w2_all_qt10;
             rs.mtp.moe.w2_all_mxfp4    = mf.w2_all_mxfp4;
@@ -1957,38 +2140,61 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                 {w1m->data_offset, w1m->data_bytes, 0},
                 {w2m->data_offset, w2m->data_bytes, 1},
             };
-            size_t vram_arr[2] = {ranks_[0].vram_bytes, tp_size_ == 2 ? ranks_[1].vram_bytes : 0};
-            size_t gtt_arr[2]  = {ranks_[0].gtt_bytes,  tp_size_ == 2 ? ranks_[1].gtt_bytes  : 0};
-            AlignedHostBuf mtp_reuse[2];
-            RoqPrefetchPipeline::run(rd.fast_io(), std::move(mjobs),
-                [&](const PrefetchJob& j, const uint8_t* data, size_t /*bytes*/) {
-                    DeviceMatrix out_m[2];
-                    const TensorEntry* te = (j.tag == 0) ? w1m : w2m;
-                    slice_and_upload_roq_experts_both_ranks(te, data, tp_size_, j.tag == 0, false,
-                                                            uploader, mtp_reuse, out_m, vram_arr, gtt_arr);
-                    for (int r = 0; r < tp_size_; ++r) {
-                        if (j.tag == 0) ranks_[r].mtp.moe.experts_w1 = out_m[r];
-                        else            ranks_[r].mtp.moe.experts_w2 = out_m[r];
-                    }
-                }, 2ULL * 1024 * 1024 * 1024, true);
-            for (int r = 0; r < tp_size_; ++r) ranks_[r].vram_bytes = vram_arr[r];
+            if (pp_size_ > 1) {
+                RoqPrefetchPipeline::run(rd.fast_io(), std::move(mjobs),
+                    [&](const PrefetchJob& j, const uint8_t* data, size_t bytes) {
+                        const TensorEntry* te = (j.tag == 0) ? w1m : w2m;
+                        DeviceMatrix dm;
+                        dm.codec = static_cast<Codec>(te->codec);
+                        dm.hadamard_seed = te->hadamard_seed;
+                        dm.rows = static_cast<int>(te->shape[1]);
+                        dm.cols = static_cast<int>(te->shape[2]);
+                        dm.bytes = bytes;
+                        ROQ_HIP_CHECK(hipSetDevice(head_r));
+                        ROQ_HIP_CHECK(hipMalloc(&dm.d_ptr, bytes));
+                        ROQ_HIP_CHECK(hipMemcpy(dm.d_ptr, data, bytes, hipMemcpyHostToDevice));
+                        ranks_[head_r].vram_bytes += bytes;
+                        if (j.tag == 0) ranks_[head_r].mtp.moe.experts_w1 = dm;
+                        else            ranks_[head_r].mtp.moe.experts_w2 = dm;
+                    }, 2ULL * 1024 * 1024 * 1024, true);
+            } else {
+                size_t vram_arr[2] = {ranks_[0].vram_bytes, tp_size_ == 2 ? ranks_[1].vram_bytes : 0};
+                size_t gtt_arr[2]  = {ranks_[0].gtt_bytes,  tp_size_ == 2 ? ranks_[1].gtt_bytes  : 0};
+                AlignedHostBuf mtp_reuse[2];
+                RoqPrefetchPipeline::run(rd.fast_io(), std::move(mjobs),
+                    [&](const PrefetchJob& j, const uint8_t* data, size_t /*bytes*/) {
+                        DeviceMatrix out_m[2];
+                        const TensorEntry* te = (j.tag == 0) ? w1m : w2m;
+                        slice_and_upload_roq_experts_both_ranks(te, data, tp_size_, j.tag == 0, false,
+                                                                uploader, mtp_reuse, out_m, vram_arr, gtt_arr);
+                        for (int r = 0; r < tp_size_; ++r) {
+                            if (j.tag == 0) ranks_[r].mtp.moe.experts_w1 = out_m[r];
+                            else            ranks_[r].mtp.moe.experts_w2 = out_m[r];
+                        }
+                    }, 2ULL * 1024 * 1024 * 1024, true);
+                for (int r = 0; r < tp_size_; ++r) ranks_[r].vram_bytes = vram_arr[r];
+            }
         }
     }
 
-    uploader.sync_all();
-    for (int r = 0; r < tp_size_; ++r) {
+    if (up_ptr) uploader.sync_all();
+    for (int r = 0; r < n_ranks; ++r) {
         ranks_[r].scratch.allocate(cfg_, tp_size_, max_prefill_chunk_, r);
     }
 
-    // Pass 2: Plan exact 3-tier placement for all MoE routed experts upfront, then stream ALL VRAM + GTT experts
-    // in ONE Read-Once ascending-file-offset io_uring O_DIRECT (cold) / mmap (warm) PrefetchPipeline!
-    size_t vram_free0 = 0, vram_tot0 = 0;
-    ROQ_HIP_CHECK(hipSetDevice(0));
-    ROQ_HIP_CHECK(hipMemGetInfo(&vram_free0, &vram_tot0));
-    size_t vram_reserve = large_model ? (3500ULL * 1024 * 1024)
+    // Pass 2: Plan exact 3-tier placement for all MoE routed experts upfront (per-GPU VRAM budgets for PP>1!),
+    // then stream ALL VRAM + GTT experts in ONE Read-Once ascending-file-offset io_uring O_DIRECT PrefetchPipeline!
+    size_t vram_reserve = large_model ? ((pp_size_ > 1) ? (2200ULL * 1024 * 1024) : (3500ULL * 1024 * 1024))
                                       : ((cfg_.hidden_size >= 5000) ? (1000ULL * 1024 * 1024)
                                                                     : (1200ULL * 1024 * 1024));
-    size_t vram_budget = (vram_free0 > vram_reserve) ? (vram_free0 - vram_reserve) : 0;
+    size_t stage_vram_budget[kMaxStages]{};
+    for (int r = 0; r < n_ranks; ++r) {
+        size_t vf = 0, vt = 0;
+        ROQ_HIP_CHECK(hipSetDevice(r));
+        ROQ_HIP_CHECK(hipMemGetInfo(&vf, &vt));
+        stage_vram_budget[r] = (vf > vram_reserve) ? (vf - vram_reserve) : 0;
+    }
+    size_t vram_budget = stage_vram_budget[0];
     size_t used_emb_gtt = pin_emb ? emb_te->data_bytes : 0;
     size_t gtt_total_budget = (54ULL * 1024 * 1024 * 1024 > used_emb_gtt)
                                   ? (54ULL * 1024 * 1024 * 1024 - used_emb_gtt) : 0;
@@ -1996,6 +2202,7 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
 
     struct M5ExpJobMeta {
         size_t bi = 0;
+        int owner_stage = 0;
         bool is_w1 = true;
         bool to_gtt = false;
         const TensorEntry* te = nullptr;
@@ -2012,16 +2219,20 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         const TensorEntry* w2_te = rd.find_tensor(fp + ".experts.w2");
         if (!w1_te || !w2_te) throw std::runtime_error("Mistral5 .roq missing experts for " + fp);
 
+        const int owner = (pp_size_ > 1) ? block_to_stage_[bi] : 0;
         size_t est_rank_bytes = (w1_te->data_bytes + w2_te->data_bytes + static_cast<size_t>(tp_size_) * 65536) /
                                 static_cast<size_t>(tp_size_);
-        bool to_vram = (est_rank_bytes <= vram_budget);
+        size_t& cur_vb = (pp_size_ > 1) ? stage_vram_budget[owner] : vram_budget;
+        bool to_vram = (est_rank_bytes <= cur_vb);
         bool to_gtt = (!to_vram && est_rank_bytes <= gtt_budget_per_rank);
-        if (to_vram) { ++n_vram; vram_budget = (vram_budget > est_rank_bytes) ? (vram_budget - est_rank_bytes) : 0; }
+        if (to_vram) { ++n_vram; cur_vb = (cur_vb > est_rank_bytes) ? (cur_vb - est_rank_bytes) : 0; }
         else if (to_gtt) { ++n_gtt; gtt_budget_per_rank = (gtt_budget_per_rank > est_rank_bytes) ? (gtt_budget_per_rank - est_rank_bytes) : 0; }
         else { ++n_staged; has_host_staged_layers_ = true; }
 
         M5ExpertFlags fl = inspect_expert_flags(w1_te, w2_te);
-        for (int r = 0; r < tp_size_; ++r) {
+        const int er_begin = (pp_size_ > 1) ? owner : 0;
+        const int er_end   = (pp_size_ > 1) ? (owner + 1) : tp_size_;
+        for (int r = er_begin; r < er_end; ++r) {
             auto& moe = ranks_[r].blocks[bi].moe;
             moe.w2_fast_qt_t158 = fl.w2_fast_qt_t158;
             moe.w2_all_qt10     = fl.w2_all_qt10;
@@ -2034,7 +2245,14 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         }
 
         if (to_vram || to_gtt) {
-            if (tp_size_ == 1) {
+            if (pp_size_ > 1) {
+                uint32_t t1 = static_cast<uint32_t>(exp_metas.size());
+                exp_metas.push_back({bi, owner, true, to_gtt, w1_te});
+                exp_jobs.push_back({w1_te->data_offset, w1_te->data_bytes, t1});
+                uint32_t t2 = static_cast<uint32_t>(exp_metas.size());
+                exp_metas.push_back({bi, owner, false, to_gtt, w2_te});
+                exp_jobs.push_back({w2_te->data_offset, w2_te->data_bytes, t2});
+            } else if (tp_size_ == 1) {
                 auto plan_tp1 = [&](const TensorEntry* te, bool is_w1) {
                     DeviceMatrix& dm = is_w1 ? ranks_[0].blocks[bi].moe.experts_w1 : ranks_[0].blocks[bi].moe.experts_w2;
                     dm.codec = static_cast<Codec>(te->codec);
@@ -2057,16 +2275,16 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
                 plan_tp1(w2_te, false);
             } else {
                 uint32_t t1 = static_cast<uint32_t>(exp_metas.size());
-                exp_metas.push_back({bi, true, to_gtt, w1_te});
+                exp_metas.push_back({bi, 0, true, to_gtt, w1_te});
                 exp_jobs.push_back({w1_te->data_offset, w1_te->data_bytes, t1});
                 uint32_t t2 = static_cast<uint32_t>(exp_metas.size());
-                exp_metas.push_back({bi, false, to_gtt, w2_te});
+                exp_metas.push_back({bi, 0, false, to_gtt, w2_te});
                 exp_jobs.push_back({w2_te->data_offset, w2_te->data_bytes, t2});
             }
         } else {
             rd.advise_random(*w1_te);
             rd.advise_random(*w2_te);
-            for (int r = 0; r < tp_size_; ++r) {
+            for (int r = er_begin; r < er_end; ++r) {
                 auto& moe = ranks_[r].blocks[bi].moe;
                 moe.is_host_staged = true;
                 moe.h_w1_src = rd.tensor_ptr(*w1_te);
@@ -2085,6 +2303,31 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
     TransferStats exp_st{};
     if (!tp1_direct_xfers.empty()) {
         exp_st = uploader.stream_batch(rd.fast_io(), std::move(tp1_direct_xfers));
+    } else if (!exp_jobs.empty() && pp_size_ > 1) {
+        exp_st = RoqPrefetchPipeline::run(rd.fast_io(), std::move(exp_jobs),
+            [&](const PrefetchJob& j, const uint8_t* data, size_t bytes) {
+                const auto& m = exp_metas[j.tag];
+                const int dev = m.owner_stage;
+                DeviceMatrix dm;
+                dm.codec = static_cast<Codec>(m.te->codec);
+                dm.hadamard_seed = m.te->hadamard_seed;
+                dm.rows = static_cast<int>(m.te->shape[1]);
+                dm.cols = static_cast<int>(m.te->shape[2]);
+                dm.bytes = bytes;
+                dm.is_host_pinned = m.to_gtt;
+                ROQ_HIP_CHECK(hipSetDevice(dev));
+                if (m.to_gtt) {
+                    ROQ_HIP_CHECK(hipHostMalloc(&dm.d_ptr, bytes, hipHostMallocMapped));
+                    parallel_memcpy(dm.d_ptr, data, bytes);
+                    ranks_[dev].gtt_bytes += bytes;
+                } else {
+                    ROQ_HIP_CHECK(hipMalloc(&dm.d_ptr, bytes));
+                    ROQ_HIP_CHECK(hipMemcpy(dm.d_ptr, data, bytes, hipMemcpyHostToDevice));
+                    ranks_[dev].vram_bytes += bytes;
+                }
+                if (m.is_w1) ranks_[dev].blocks[m.bi].moe.experts_w1 = dm;
+                else         ranks_[dev].blocks[m.bi].moe.experts_w2 = dm;
+            }, 2ULL * 1024 * 1024 * 1024, true);
     } else if (!exp_jobs.empty()) {
         size_t vram_arr[2] = {ranks_[0].vram_bytes, ranks_[1].vram_bytes};
         size_t gtt_arr[2]  = {ranks_[0].gtt_bytes,  ranks_[1].gtt_bytes};
@@ -2123,7 +2366,7 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         size_t w1_cap = tbl_b + static_cast<size_t>(max_se) * max_w1_e;
         size_t w2_cap = tbl_b + static_cast<size_t>(max_se) * max_w2_e;
         size_t ids_cap = static_cast<size_t>(std::max(max_prefill_chunk_, 256)) * cfg_.top_k;
-        for (int r = 0; r < tp_size_; ++r) {
+        for (int r = 0; r < n_ranks; ++r) {
             ROQ_HIP_CHECK(hipSetDevice(r));
             auto& rs = ranks_[r];
             rs.stage_max_experts = max_se;
@@ -2135,18 +2378,27 @@ void Mistral5Engine::load_roq(const std::string& roq_path, int tp_size,
         }
     }
 
-    for (int r = 0; r < tp_size_; ++r) {
-        printf("[Mistral5] Rank %d loaded (%.2f GB VRAM, %.2f GB Pinned GTT)\n",
-               r, ranks_[r].vram_bytes / (1024.0 * 1024.0 * 1024.0),
-               ranks_[r].gtt_bytes / (1024.0 * 1024.0 * 1024.0));
+    for (int r = 0; r < n_ranks; ++r) {
+        if (pp_size_ > 1) {
+            printf("[Mistral5] Stage %d (GPU %d, blocks %d..%d) loaded (%.2f GB VRAM, %.2f GB Pinned GTT)\n",
+                   r, r, stage_block_start_[r], stage_block_end_[r] - 1,
+                   ranks_[r].vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                   ranks_[r].gtt_bytes / (1024.0 * 1024.0 * 1024.0));
+        } else {
+            printf("[Mistral5] Rank %d loaded (%.2f GB VRAM, %.2f GB Pinned GTT)\n",
+                   r, ranks_[r].vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                   ranks_[r].gtt_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
     }
-    if (n_gtt > 0 || n_staged > 0) {
+    if (n_gtt > 0 || n_staged > 0 || pp_size_ > 1) {
         printf("[Mistral5] MoE placement: %d/%d VRAM, %d/%d Pinned GTT Zero-Copy, %d/%d Host-Staged | HIP Graph: %s\n",
                n_vram, cfg_.num_moe_layers, n_gtt, cfg_.num_moe_layers, n_staged, cfg_.num_moe_layers,
                has_host_staged_layers_ ? "OFF (staged)" : "ON");
     }
 
-    if (tp_size_ == 2) {
+    if (pp_size_ > 1) {
+        pp_comm_.init(pp_size_, nullptr, static_cast<size_t>(max_prefill_chunk_) * cfg_.num_residuals * H);
+    } else if (tp_size_ == 2) {
         comm_.init(static_cast<size_t>(max_prefill_chunk_) * H);
         runner_.start();
     }
@@ -2169,14 +2421,25 @@ void Mistral5Engine::free_all() {
     if (!loaded_) return;
     destroy_decode_graphs();
     vision_.free_all();
-    if (tp_size_ == 2) {
+    if (pp_size_ > 1) {
+        pp_comm_.destroy();
+    } else if (tp_size_ == 2) {
         runner_.stop();
         comm_.destroy();
     }
-    for (int r = 0; r < tp_size_; ++r) ranks_[r].free_all();
+    const int n_ranks = active_ranks();
+    void* shared_emb = ranks_[0].tok_emb.is_host_pinned ? ranks_[0].tok_emb.d_ptr : nullptr;
+    for (int r = 1; r < n_ranks; ++r) {
+        if (shared_emb && ranks_[r].tok_emb.d_ptr == shared_emb) {
+            ranks_[r].tok_emb.d_ptr = nullptr;
+            ranks_[r].tok_emb.is_host_pinned = false;
+        }
+    }
+    for (int r = 0; r < n_ranks; ++r) ranks_[r].free_all();
     kept_roq_reader_.reset();
     kept_st_ref_.reset();
     has_host_staged_layers_ = false;
+    pp_size_ = 1;
     loaded_ = false;
 }
 
@@ -2203,14 +2466,17 @@ ModelMetadata Mistral5Engine::metadata() const {
 
 double Mistral5Engine::vram_used_gb() const {
     size_t tot = vision_.vram_bytes();
-    for (int r = 0; r < tp_size_; ++r) tot += ranks_[r].vram_bytes;
+    const int n_ranks = active_ranks();
+    for (int r = 0; r < n_ranks; ++r) tot += ranks_[r].vram_bytes;
     return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
 }
 
 std::unique_ptr<ISequenceState> Mistral5Engine::create_sequence_state(int max_ctx, KVCodec kvc) {
     int cap = (max_ctx > 0) ? max_ctx : max_ctx_;
     auto st = std::make_unique<Mistral5SequenceState>();
-    st->allocate(cfg_, tp_size_, cap, kvc, has_mtp_);
+    st->allocate(cfg_, tp_size_, cap, kvc, has_mtp_, pp_size_,
+                 (pp_size_ > 1) ? &gdp_owner_stage_ : nullptr,
+                 (pp_size_ > 1) ? &dsa_owner_stage_ : nullptr);
     return st;
 }
 
