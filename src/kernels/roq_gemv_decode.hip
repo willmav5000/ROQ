@@ -4641,12 +4641,10 @@ void hc_down_and_inject_batched_soa_m_tpl(const float* __restrict__ x_rot,
                 #pragma unroll
                 for (int q = 0; q < 2; ++q) {
                     const uint32_t wa = ws[q * 2 + 0], wb = ws[q * 2 + 1];
-                    uint32_t p0 = static_cast<uint32_t>(s_fp8_h16[(wa      ) & 0xFFu]) | (static_cast<uint32_t>(s_fp8_h16[(wa >>  8) & 0xFFu]) << 16);
-                    uint32_t p1 = static_cast<uint32_t>(s_fp8_h16[(wa >> 16) & 0xFFu]) | (static_cast<uint32_t>(s_fp8_h16[(wa >> 24) & 0xFFu]) << 16);
-                    uint32_t p2 = static_cast<uint32_t>(s_fp8_h16[(wb      ) & 0xFFu]) | (static_cast<uint32_t>(s_fp8_h16[(wb >>  8) & 0xFFu]) << 16);
-                    uint32_t p3 = static_cast<uint32_t>(s_fp8_h16[(wb >> 16) & 0xFFu]) | (static_cast<uint32_t>(s_fp8_h16[(wb >> 24) & 0xFFu]) << 16);
-                    f16x2_t w0, w1, w2, w3;
-                    memcpy(&w0, &p0, 4); memcpy(&w1, &p1, 4); memcpy(&w2, &p2, 4); memcpy(&w3, &p3, 4);
+                    const f16x2_t w0 = roq_fp8_lo_to_f16x2(wa, s_fp8_h16);
+                    const f16x2_t w1 = roq_fp8_hi_to_f16x2(wa, s_fp8_h16);
+                    const f16x2_t w2 = roq_fp8_lo_to_f16x2(wb, s_fp8_h16);
+                    const f16x2_t w3 = roq_fp8_hi_to_f16x2(wb, s_fp8_h16);
                     const int kq = kb + (q << 3);
                     #pragma unroll
                     for (int m = 0; m < M_TPL; ++m) {

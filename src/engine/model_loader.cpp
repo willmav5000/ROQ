@@ -310,13 +310,18 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
         const TensorEntry* ue = roq_reader_->find_tensor(pfx + "input_mix_weight_up.weight");
         if (!ue) throw std::runtime_error("Missing tensor in .roq: " + pfx + "input_mix_weight_up.weight");
         Codec uc = static_cast<Codec>(ue->codec);
-        auto up_inter = interleave_hc_up(tptr(*ue), uc, cfg_.hc_count, cfg_.hidden_size,
-                                         static_cast<int>(ue->shape[1]));
-        bool up_soa = codec_supports_soa(uc);
-        if (up_soa) repack_matrix_aos_to_soa(up_inter.data(), static_cast<size_t>(ue->shape[0]), static_cast<size_t>(ue->shape[1]), uc);
-        hc.up = {upload_buf<uint8_t>(up_inter.data(), up_inter.size(), r), up_inter.size(),
-                 uc, ue->hadamard_seed, static_cast<int>(ue->shape[0]), static_cast<int>(ue->shape[1]), false, up_soa};
-        hc.up_interleaved = true;
+        if (is_ft_codec(uc)) {
+            hc.up = load_mat_full(r, pfx + "input_mix_weight_up.weight", false);
+            hc.up_interleaved = false;
+        } else {
+            auto up_inter = interleave_hc_up(tptr(*ue), uc, cfg_.hc_count, cfg_.hidden_size,
+                                             static_cast<int>(ue->shape[1]));
+            bool up_soa = codec_supports_soa(uc);
+            if (up_soa) repack_matrix_aos_to_soa(up_inter.data(), static_cast<size_t>(ue->shape[0]), static_cast<size_t>(ue->shape[1]), uc);
+            hc.up = {upload_buf<uint8_t>(up_inter.data(), up_inter.size(), r), up_inter.size(),
+                     uc, ue->hadamard_seed, static_cast<int>(ue->shape[0]), static_cast<int>(ue->shape[1]), false, up_soa};
+            hc.up_interleaved = true;
+        }
         if (has_inject) hc.inject = load_mat_full(r, pfx + "block_inject_weight.weight");
         return hc;
     };
@@ -397,9 +402,11 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
                                              cfg_.moe_intermediate_size, cfg_.hidden_size, r, tp_size_, gu_codec);
             repack_experts_aos_to_soa(gus.data(), cfg_.num_experts,
                                       2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, gu_codec);
+            uint32_t gu_out_seed = (gue->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(gue->hadamard_seed) : 0u;
             lw.moe_experts_gu = {upload_buf<uint8_t>(gus.data(), gus.size(), r), gus.size(),
                                  gu_codec, gue->hadamard_seed,
-                                 2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, false, true};
+                                 2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, false,
+                                 !is_ft_codec(gu_codec), gu_out_seed};
 
             const TensorEntry* dne = roq_reader_->find_tensor(mp + "experts.down_proj");
             Codec dn_codec = Codec::EXPERT_MIXED;
@@ -407,9 +414,11 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
                                           cfg_.hidden_size, cfg_.moe_intermediate_size, r, tp_size_, dn_codec);
             repack_experts_aos_to_soa(dns.data(), cfg_.num_experts,
                                       cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, dn_codec);
+            uint32_t dn_out_seed = (dne->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(dne->hadamard_seed) : 0u;
             lw.moe_experts_dn = {upload_buf<uint8_t>(dns.data(), dns.size(), r), dns.size(),
                                  dn_codec, dne->hadamard_seed,
-                                 cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, false, true};
+                                 cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, false,
+                                 !is_ft_codec(dn_codec), dn_out_seed};
 
             if (lw.has_ple) {
                 std::string pp = pfx + "ple.";
@@ -457,18 +466,22 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
                                              cfg_.moe_intermediate_size, cfg_.hidden_size, r, tp_size_, gu_codec);
             repack_experts_aos_to_soa(gus.data(), cfg_.num_experts,
                                       2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, gu_codec);
+            uint32_t mgu_out_seed = (gue->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(gue->hadamard_seed) : 0u;
             m.layer0.moe_experts_gu = {upload_buf<uint8_t>(gus.data(), gus.size(), r), gus.size(),
                                        gu_codec, gue->hadamard_seed,
-                                       2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, false, true};
+                                       2 * (cfg_.moe_intermediate_size / tp_size_), cfg_.hidden_size, false,
+                                       !is_ft_codec(gu_codec), mgu_out_seed};
             const TensorEntry* dne = roq_reader_->find_tensor(mp + "mlp.experts.down_proj");
             Codec dn_codec = Codec::EXPERT_MIXED;
             auto dns = slice_experts_down(tptr(*dne), cfg_.num_experts,
                                           cfg_.hidden_size, cfg_.moe_intermediate_size, r, tp_size_, dn_codec);
             repack_experts_aos_to_soa(dns.data(), cfg_.num_experts,
                                       cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, dn_codec);
+            uint32_t mdn_out_seed = (dne->flags & TENSOR_FLAG_FWHT_OUT) ? ft_out_seed(dne->hadamard_seed) : 0u;
             m.layer0.moe_experts_dn = {upload_buf<uint8_t>(dns.data(), dns.size(), r), dns.size(),
                                        dn_codec, dne->hadamard_seed,
-                                       cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, false, true};
+                                       cfg_.hidden_size, cfg_.moe_intermediate_size / tp_size_, false,
+                                       !is_ft_codec(dn_codec), mdn_out_seed};
         }
 
         ws_[r].allocate(max_chunk_, local_vocab_[r], r);

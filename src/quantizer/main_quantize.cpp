@@ -102,20 +102,20 @@ TierRecipe get_recipe(const std::string& name) {
                 Codec::ROQ_L4_NF4, Codec::ROQ_L4_NF4, Codec::ROQ_L4_NF4,
                 Codec::ROQ_L4_NF4, Codec::ROQ_NG2, 4.25};
     } else if (name == "v4-pro") {
-        // ROQ v4 Pro: Algebraic Trellis FT50/FT40 + 2-Sided RHT on dense/attn/head + 3.30 bpw experts
+        // ROQ v4 Pro: Algebraic Trellis FT50/FT40/FT60 + 2-Sided RHT + homogeneous FT40 routed experts
         return {Tier::PRO, "v4-pro",
                 Codec::ROQ_FT50, Codec::ROQ_FT40, Codec::ROQ_FT60,
-                Codec::ROQ_FT40, Codec::ROQ_NG3, 3.30};
+                Codec::ROQ_FT40, Codec::ROQ_NG3, 4.00};
     } else if (name == "v4-turbo") {
-        // ROQ v4 Turbo: Algebraic Trellis FT40/FT35 + 2-Sided RHT on dense/attn/head + 2.85 bpw experts
+        // ROQ v4 Turbo: Algebraic Trellis FT40/FT35/FT50 + 2-Sided RHT + homogeneous FT30 routed experts
         return {Tier::PRO, "v4-turbo",
                 Codec::ROQ_FT40, Codec::ROQ_FT35, Codec::ROQ_FT50,
-                Codec::ROQ_FT35, Codec::ROQ_NG2, 2.85};
+                Codec::ROQ_FT35, Codec::ROQ_NG2, 3.00};
     } else if (name == "v4-ultra") {
-        // ROQ v4 Ultra: Algebraic Trellis FT30/FT25 + 2-Sided RHT on dense/attn/head + 2.25 bpw experts
+        // ROQ v4 Ultra: Algebraic Trellis FT30/FT25/FT40 + 2-Sided RHT + homogeneous FT25 routed experts
         return {Tier::ULTRA, "v4-ultra",
                 Codec::ROQ_FT30, Codec::ROQ_FT25, Codec::ROQ_FT40,
-                Codec::ROQ_FT25, Codec::ROQ_NG2, 2.25};
+                Codec::ROQ_FT25, Codec::ROQ_NG2, 2.50};
     }
     throw std::runtime_error("Unknown tier: " + name + " (expected ultra, pro, max, turbo, v4-ultra, v4-turbo, or v4-pro)");
 }
@@ -143,7 +143,7 @@ std::vector<uint8_t> quantize_mixed_experts_dual_gpu(
             const float* e_hdiag = per_expert_h_diag ? (per_expert_h_diag + static_cast<size_t>(e) * in_dim) : nullptr;
             if (is_ft_codec(c)) {
                 uint32_t os = (base_seed != 0u && (out_dim & 127) == 0) ? ft_out_seed(base_seed) : 0u;
-                per_expert[e] = quantize_matrix_ft_gpu(tmp_fp32.data(), out_dim, in_dim, c, base_seed, os, gpu_id);
+                per_expert[e] = quantize_matrix_ft_fast_gpu(tmp_fp32.data(), out_dim, in_dim, c, base_seed, os, gpu_id);
             } else if (is_qt_codec(c) || c == Codec::ROQ_T158) {
                 per_expert[e] = quantize_matrix_qt_gptq_gpu(tmp_fp32.data(), shared_plan, e_hdiag,
                                                             out_dim, in_dim, c, base_seed, dev_cb[gpu_id], gpu_id);
@@ -436,7 +436,18 @@ int main(int argc, char** argv) {
 
         // Solve global optimal bit allocation across all 10,240 experts
         auto tier_stats = all_expert_stats;
-        allocate_expert_codecs_knapsack(tier_stats, recipe.expert_target_bpw);
+        const bool use_ft_experts = is_ft_codec(recipe.dense_attn_codec);
+        if (use_ft_experts) {
+            Codec ec = (recipe.expert_target_bpw >= 3.75) ? Codec::ROQ_FT40
+                     : (recipe.expert_target_bpw >= 3.25) ? Codec::ROQ_FT35
+                     : (recipe.expert_target_bpw >= 2.75) ? Codec::ROQ_FT30
+                     : Codec::ROQ_FT25;
+            for (auto& s : tier_stats) s.chosen_codec = ec;
+            printf("  [ROQ-v4] Homogeneous routed MoE experts: %s (10,240 experts, 2-sided FWHT-128)\n",
+                   codec_name(ec));
+        } else {
+            allocate_expert_codecs_knapsack(tier_stats, recipe.expert_target_bpw);
+        }
 
         // ROQ v3: Optional per-layer MCKP dense allocation from `roq-calib --sensitivity` JSON!
         struct Q4LayerMckp {
@@ -640,6 +651,8 @@ int main(int argc, char** argv) {
             const uint16_t* gu_bf16 = static_cast<const uint16_t*>(st.data_ptr(gu_name));
             const uint16_t* dn_bf16 = static_cast<const uint16_t*>(st.data_ptr(dn_name));
 
+            uint32_t gu_flags = TENSOR_FLAG_TP_COL | TENSOR_FLAG_FWHT_IN |
+                                (use_ft_experts && (((2 * cfg.moe_intermediate_size) & 127) == 0) ? TENSOR_FLAG_FWHT_OUT : 0u);
             auto gu_packed = quantize_mixed_experts_dual_gpu(
                 gu_bf16, cfg.num_experts, 2 * cfg.moe_intermediate_size, cfg.hidden_size,
                 lstats, lseed + 40, has_calib ? &plan_moe_in[l] : nullptr, nullptr, dev_cb, num_gpus);
@@ -647,9 +660,10 @@ int main(int argc, char** argv) {
                               {static_cast<uint64_t>(cfg.num_experts),
                                static_cast<uint64_t>(2 * cfg.moe_intermediate_size),
                                static_cast<uint64_t>(cfg.hidden_size)},
-                              gu_packed.data(), gu_packed.size(), lseed + 40,
-                              TENSOR_FLAG_TP_COL | TENSOR_FLAG_FWHT_IN);
+                              gu_packed.data(), gu_packed.size(), lseed + 40, gu_flags);
 
+            uint32_t dn_flags = TENSOR_FLAG_TP_ROW | TENSOR_FLAG_FWHT_IN |
+                                (use_ft_experts && ((cfg.hidden_size & 127) == 0) ? TENSOR_FLAG_FWHT_OUT : 0u);
             auto dn_packed = quantize_mixed_experts_dual_gpu(
                 dn_bf16, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size,
                 lstats, lseed + 41, nullptr, has_calib ? calib.layers[l].H_moe_dn_diag.data() : nullptr, dev_cb, num_gpus);
@@ -657,8 +671,7 @@ int main(int argc, char** argv) {
                               {static_cast<uint64_t>(cfg.num_experts),
                                static_cast<uint64_t>(cfg.hidden_size),
                                static_cast<uint64_t>(cfg.moe_intermediate_size)},
-                              dn_packed.data(), dn_packed.size(), lseed + 41,
-                              TENSOR_FLAG_TP_ROW | TENSOR_FLAG_FWHT_IN);
+                              dn_packed.data(), dn_packed.size(), lseed + 41, dn_flags);
 
             // PLE layer weights (Layer 1 -> ple_layer_ids = [2])
             if (l + 1 == cfg.ple_layer_id) {
@@ -765,8 +778,11 @@ int main(int argc, char** argv) {
             write_2d(mp + "mlp.shared_expert.down_proj.weight", recipe.mtp_codec, mseed + 21, TENSOR_FLAG_TP_ROW, 0);
 
             // MTP routed experts
+            const bool mtp_is_ft = is_ft_codec(recipe.mtp_codec);
             std::vector<ExpertSensitivity> mstats(cfg.num_experts);
             for (int e = 0; e < cfg.num_experts; ++e) mstats[e].chosen_codec = recipe.mtp_codec;
+            uint32_t mgu_flags = TENSOR_FLAG_TP_COL | TENSOR_FLAG_FWHT_IN |
+                                 (mtp_is_ft && (((2 * cfg.moe_intermediate_size) & 127) == 0) ? TENSOR_FLAG_FWHT_OUT : 0u);
             auto mgu = quantize_mixed_experts_dual_gpu(
                 static_cast<const uint16_t*>(st.data_ptr(mp + "mlp.experts.gate_up_proj")),
                 cfg.num_experts, 2 * cfg.moe_intermediate_size, cfg.hidden_size,
@@ -775,8 +791,10 @@ int main(int argc, char** argv) {
                               {static_cast<uint64_t>(cfg.num_experts),
                                static_cast<uint64_t>(2 * cfg.moe_intermediate_size),
                                static_cast<uint64_t>(cfg.hidden_size)},
-                              mgu.data(), mgu.size(), mseed + 30, TENSOR_FLAG_TP_COL | TENSOR_FLAG_FWHT_IN);
+                              mgu.data(), mgu.size(), mseed + 30, mgu_flags);
 
+            uint32_t mdn_flags = TENSOR_FLAG_TP_ROW | TENSOR_FLAG_FWHT_IN |
+                                 (mtp_is_ft && ((cfg.hidden_size & 127) == 0) ? TENSOR_FLAG_FWHT_OUT : 0u);
             auto mdn = quantize_mixed_experts_dual_gpu(
                 static_cast<const uint16_t*>(st.data_ptr(mp + "mlp.experts.down_proj")),
                 cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size,
@@ -785,7 +803,7 @@ int main(int argc, char** argv) {
                               {static_cast<uint64_t>(cfg.num_experts),
                                static_cast<uint64_t>(cfg.hidden_size),
                                static_cast<uint64_t>(cfg.moe_intermediate_size)},
-                              mdn.data(), mdn.size(), mseed + 31, TENSOR_FLAG_TP_ROW | TENSOR_FLAG_FWHT_IN);
+                              mdn.data(), mdn.size(), mseed + 31, mdn_flags);
         }
 
         // --- D. Phase 2: Qwen4 27-Layer Vision Encoder (model.visual.*, ROQ-FP8M = ~0.47 GB!) ---

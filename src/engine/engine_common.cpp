@@ -172,14 +172,26 @@ std::vector<uint8_t> slice_experts_gate_up(const void* src, int num_experts, int
         } else {
             auto sg = slice_roq_rows(ep, 2 * full_inter, hidden, c, r * local_inter, local_inter);
             auto su = slice_roq_rows(ep, 2 * full_inter, hidden, c, full_inter + r * local_inter, local_inter);
-            size_t dst_rs = row_scales_padded_bytes(2 * local_inter, c);
-            size_t src_rs = row_scales_padded_bytes(local_inter, c);
-            size_t row_b  = static_cast<size_t>(hidden / ROQ_BLOCK_ELEMS) * block_bytes_for_codec(c);
-            per_e[e].assign(dst_rs + static_cast<size_t>(2 * local_inter) * row_b, 0);
-            std::memcpy(per_e[e].data(), sg.data(), local_inter * 4);
-            std::memcpy(per_e[e].data() + local_inter * 4, su.data(), local_inter * 4);
-            std::memcpy(per_e[e].data() + dst_rs, sg.data() + src_rs, local_inter * row_b);
-            std::memcpy(per_e[e].data() + dst_rs + local_inter * row_b, su.data() + src_rs, local_inter * row_b);
+            if (is_ft_codec(c)) {
+                size_t dst_rs = row_scales_padded_bytes(2 * local_inter, c);
+                size_t src_rs = row_scales_padded_bytes(local_inter, c);
+                size_t trow_b = static_cast<size_t>(hidden / 16) * ft_tile_bytes(c);
+                size_t half_t = static_cast<size_t>(local_inter / 16) * trow_b;
+                per_e[e].assign(dst_rs + 2 * half_t, 0);
+                std::memcpy(per_e[e].data(), sg.data(), static_cast<size_t>(local_inter) * 4);
+                std::memcpy(per_e[e].data() + static_cast<size_t>(local_inter) * 4, su.data(), static_cast<size_t>(local_inter) * 4);
+                std::memcpy(per_e[e].data() + dst_rs, sg.data() + src_rs, half_t);
+                std::memcpy(per_e[e].data() + dst_rs + half_t, su.data() + src_rs, half_t);
+            } else {
+                size_t dst_rs = row_scales_padded_bytes(2 * local_inter, c);
+                size_t src_rs = row_scales_padded_bytes(local_inter, c);
+                size_t row_b  = static_cast<size_t>(hidden / ROQ_BLOCK_ELEMS) * block_bytes_for_codec(c);
+                per_e[e].assign(dst_rs + static_cast<size_t>(2 * local_inter) * row_b, 0);
+                std::memcpy(per_e[e].data(), sg.data(), local_inter * 4);
+                std::memcpy(per_e[e].data() + local_inter * 4, su.data(), local_inter * 4);
+                std::memcpy(per_e[e].data() + dst_rs, sg.data() + src_rs, local_inter * row_b);
+                std::memcpy(per_e[e].data() + dst_rs + local_inter * row_b, su.data() + src_rs, local_inter * row_b);
+            }
         }
     }
 

@@ -7,7 +7,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="${REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 BIN="${BIN:-$REPO_DIR/build/roq-serve}"
 ROQ_DIR="${ROQ_DIR:-/mnt/models/roq}"
-TOKENIZER="${TOKENIZER:-/mnt/models/Qwen4-35B-A3B-BF16/tokenizer-compat/tokenizer.json}"
+if [[ -z "${TOKENIZER:-}" ]]; then
+  if [[ -f /mnt/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json ]]; then
+    TOKENIZER="/mnt/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json"
+  else
+    TOKENIZER="/mnt/models/Qwen4-35B-A3B-BF16/tokenizer-compat/tokenizer.json"
+  fi
+fi
 
 if [[ ! -x "$BIN" ]]; then
   echo "Missing ROQ server binary: $BIN" >&2
@@ -20,13 +26,13 @@ if [[ ! -f "$TOKENIZER" ]]; then
 fi
 
 # Optional shorthand positional arguments (in any order before extra flags):
-#   Tier    : ultra | turbo | pro | max   (default: max)
+#   Tier    : ultra | turbo | pro | max | v4-ultra | v4-turbo | v4-pro (default: max)
 #   Context : 256k | 512k | 1m            (default: 1m = 1,048,576; floor >= 250,000)
 #   GPUs    : tp1 | tp2                   (default: tp2)
 TIER="${TIER:-max}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    ultra|turbo|pro|max) TIER="$1"; shift ;;
+    ultra|turbo|pro|max|v4-ultra|v4-turbo|v4-pro) TIER="$1"; shift ;;
     256k|256K)           CONTEXT=262144;  shift ;;
     512k|512K)           CONTEXT=524288;  shift ;;
     1m|1M)               CONTEXT=1048576; shift ;;
