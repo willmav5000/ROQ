@@ -219,7 +219,7 @@ void MgScratchGPU::allocate(const MuseGlimmerConfig& cfg, int tp, int max_tok, i
     ROQ_HIP_CHECK(hipMalloc(&d_x_rot,      static_cast<size_t>(max_tok) * rot_dim * 4));
     ROQ_HIP_CHECK(hipMalloc(&d_qkvg,       static_cast<size_t>(max_tok) * qkvg_dim * 4));
     ROQ_HIP_CHECK(hipMalloc(&d_attn_out,   static_cast<size_t>(max_tok) * local_q * 128 * 4));
-    ROQ_HIP_CHECK(hipMalloc(&d_attn_split, static_cast<size_t>(4) * local_q * 64 * 130 * 4));
+    ROQ_HIP_CHECK(hipMalloc(&d_attn_split, static_cast<size_t>(16) * local_q * 64 * 130 * 4));
     ROQ_HIP_CHECK(hipMalloc(&d_sub_out,    static_cast<size_t>(max_tok) * H * 4));
     ROQ_HIP_CHECK(hipMalloc(&d_mlp_gu,     static_cast<size_t>(max_tok) * 2 * I_local * 4));
     ROQ_HIP_CHECK(hipMalloc(&d_mlp_act,    static_cast<size_t>(max_tok) * I_local * 4));
@@ -353,7 +353,16 @@ void MgDFlashScratchGPU::allocate(const MuseGlimmerConfig& cfg, const MuseGlimme
         ROQ_HIP_CHECK(hipMalloc(&d_sel_anchors,    static_cast<size_t>(MB) * sizeof(int32_t)));
         ROQ_HIP_CHECK(hipMalloc(&d_sel_temps,      static_cast<size_t>(MB) * sizeof(float)));
         ROQ_HIP_CHECK(hipMalloc(&d_sel_seeds,      static_cast<size_t>(MB) * sizeof(uint64_t)));
+        ROQ_HIP_CHECK(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_peer_topk_v),
+                                            2ull * kPeerTopkStride * sizeof(float), hipDeviceMallocFinegrained));
+        ROQ_HIP_CHECK(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_peer_topk_i),
+                                            2ull * kPeerTopkStride * sizeof(int32_t), hipDeviceMallocFinegrained));
+        ROQ_HIP_CHECK(hipExtMallocWithFlags(reinterpret_cast<void**>(&d_peer_topk_flag),
+                                            64, hipDeviceMallocFinegrained));
+        ROQ_HIP_CHECK(hipMemset(d_peer_topk_flag, 0, 64));
     }
+    ROQ_HIP_CHECK(hipMalloc(&d_p2p_topk_seq, 64));
+    ROQ_HIP_CHECK(hipMemset(d_p2p_topk_seq, 0, 64));
     ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_max,  static_cast<size_t>(BT) * 64 * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_v16_blk_sum,  static_cast<size_t>(BT) * 64 * sizeof(float)));
     ROQ_HIP_CHECK(hipMalloc(&d_v16_out_vals, static_cast<size_t>(BT) * 64 * sizeof(float)));
@@ -384,6 +393,8 @@ void MgDFlashScratchGPU::free_all(int dev) {
     free_ptr_on(dev, d_sel_unary);     free_ptr_on(dev, d_sel_draft_toks);
     free_ptr_on(dev, d_sel_scores);    free_ptr_on(dev, d_sel_anchors);
     free_ptr_on(dev, d_sel_temps);     free_ptr_on(dev, d_sel_seeds);
+    free_ptr_on(dev, d_peer_topk_v);   free_ptr_on(dev, d_peer_topk_i);
+    free_ptr_on(dev, d_peer_topk_flag); free_ptr_on(dev, d_p2p_topk_seq);
     free_ptr_on(dev, d_v16_blk_max);   free_ptr_on(dev, d_v16_blk_sum);
     free_ptr_on(dev, d_v16_out_vals);  free_ptr_on(dev, d_v16_out_idx);
     free_ptr_on(dev, d_v16_out_max);   free_ptr_on(dev, d_v16_out_sum);
@@ -467,6 +478,11 @@ void MuseGlimmerSequenceState::ensure_dflash_kv(const MuseGlimmerDFlashConfig& d
 void MuseGlimmerSequenceState::reset_state() {
     cur_pos = 0;
     dflash_synced_pos = 0;
+    spec_cur_B = 8;
+    spec_low_acc_streak = 0;
+    spec_lookup_cooldown = 0;
+    spec_hist.clear();
+    spec_ngram4.clear();
     for (int r = 0; r < tp_size; ++r) {
         for (auto& kv : ranks[r].kv) kv.clear(r);
         if (has_dflash_kv && ranks[r].d_df_k_ring) {
@@ -517,6 +533,22 @@ bool MuseGlimmerSequenceState::truncate_to(int new_pos) {
         }
     }
     cur_pos = new_pos;
+    spec_cur_B = 8;
+    spec_low_acc_streak = 0;
+    spec_lookup_cooldown = 0;
+    if (static_cast<int>(spec_hist.size()) > new_pos) {
+        spec_hist.resize(static_cast<size_t>(new_pos));
+        spec_ngram4.clear();
+        const int n_h = static_cast<int>(spec_hist.size());
+        const int i0 = std::max(3, n_h - 32768);
+        for (int i = i0; i < n_h - 1; ++i) {
+            uint64_t h = static_cast<uint32_t>(spec_hist[i - 3]);
+            h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(spec_hist[i - 2]);
+            h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(spec_hist[i - 1]);
+            h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(spec_hist[i]);
+            spec_ngram4[h ^ (h >> 31)] = i;
+        }
+    }
     return true;
 }
 
@@ -1482,6 +1514,14 @@ void MuseGlimmerEngine::run_qkvg(int r, const float* d_x, const MgLayerWeightsGP
                                         d_qkvg, ranks_[r].stream);
             return;
         }
+        if (T >= 5 && T <= 16) {
+            launch_roq_ft_qkvg_fused_wmma_m16(d_x, T, ly.wq.cols, ly.wq.hadamard_seed,
+                                              ly.wq.d_ptr, qn, ly.wq.codec, ly.wq.out_fwht_seed,
+                                              ly.wkv.d_ptr, 2 * kvn, ly.wkv.codec, ly.wkv.out_fwht_seed,
+                                              ly.wg.d_ptr, qn, ly.wg.codec, ly.wg.out_fwht_seed,
+                                              d_qkvg, ranks_[r].stream);
+            return;
+        }
         const void* ws[3] = {ly.wq.d_ptr, ly.wkv.d_ptr, ly.wg.d_ptr};
         float* ys[3]      = {d_qkvg, d_qkvg + qn, d_qkvg + qn + 2 * kvn};
         const int ns[3]   = {qn, 2 * kvn, qn};
@@ -1575,31 +1615,36 @@ void MuseGlimmerEngine::destroy_decode_graphs() {
             (void)hipGraphExecDestroy(decode_sample_graph_exec_[r]);
             decode_sample_graph_exec_[r] = nullptr;
         }
-        if (dflash_draft_graph_exec_[r]) {
-            (void)hipSetDevice(r);
-            (void)hipGraphExecDestroy(dflash_draft_graph_exec_[r]);
-            dflash_draft_graph_exec_[r] = nullptr;
-        }
-        if (dflash_verify_graph_exec_[r]) {
-            (void)hipSetDevice(r);
-            (void)hipGraphExecDestroy(dflash_verify_graph_exec_[r]);
-            dflash_verify_graph_exec_[r] = nullptr;
-        }
-        if (dflash_verify_sample_graph_exec_[r]) {
-            (void)hipSetDevice(r);
-            (void)hipGraphExecDestroy(dflash_verify_sample_graph_exec_[r]);
-            dflash_verify_sample_graph_exec_[r] = nullptr;
+        for (int sl = 0; sl < 2; ++sl) {
+            if (dflash_draft_graph_exec_[sl][r]) {
+                (void)hipSetDevice(r);
+                (void)hipGraphExecDestroy(dflash_draft_graph_exec_[sl][r]);
+                dflash_draft_graph_exec_[sl][r] = nullptr;
+            }
+            if (dflash_verify_graph_exec_[sl][r]) {
+                (void)hipSetDevice(r);
+                (void)hipGraphExecDestroy(dflash_verify_graph_exec_[sl][r]);
+                dflash_verify_graph_exec_[sl][r] = nullptr;
+            }
+            if (dflash_verify_sample_graph_exec_[sl][r]) {
+                (void)hipSetDevice(r);
+                (void)hipGraphExecDestroy(dflash_verify_sample_graph_exec_[sl][r]);
+                dflash_verify_sample_graph_exec_[sl][r] = nullptr;
+            }
         }
     }
     decode_graph_state_id_ = 0;
     decode_graph_kv_cap_ = 0;
+    ft_scratch_gen_captured_ = 0;
     decode_sample_graph_state_id_ = 0;
     decode_sample_graph_kv_cap_ = 0;
-    dflash_draft_graph_state_id_ = 0;
-    dflash_verify_graph_state_id_ = 0;
-    dflash_verify_graph_kv_cap_ = 0;
-    dflash_verify_sample_graph_state_id_ = 0;
-    dflash_verify_sample_graph_kv_cap_ = 0;
+    for (int sl = 0; sl < 2; ++sl) {
+        dflash_draft_graph_state_id_[sl] = 0;
+        dflash_verify_graph_state_id_[sl] = 0;
+        dflash_verify_graph_kv_cap_[sl] = 0;
+        dflash_verify_sample_graph_state_id_[sl] = 0;
+        dflash_verify_sample_graph_kv_cap_[sl] = 0;
+    }
 }
 
 // ============================================================================
@@ -1677,7 +1722,7 @@ void MuseGlimmerEngine::commit_dflash_ctx_kv(MuseGlimmerSequenceState& st,
     st.dflash_synced_pos = pos_start + n_tok;
 }
 
-void MuseGlimmerEngine::launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st) {
+void MuseGlimmerEngine::launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st, int B_eff) {
     auto& rs = ranks_[r];
     auto& sc = rs.scratch;
     const auto& df = rs.dflash;
@@ -1685,8 +1730,8 @@ void MuseGlimmerEngine::launch_dflash_draft_rank(int r, MuseGlimmerSequenceState
     hipStream_t stream = rs.stream;
     const auto& dfc = cfg_.dflash;
 
-    const int B = dfc.block_size;        // 16
-    const int S = dfc.num_spec_tokens(); // 15
+    const int B = B_eff;                 // 8 or 16
+    const int S = B_eff - 1;             // 7 or 15
     const int H = dfc.hidden_size;
     const int I_local = dfc.intermediate_size / tp_size_;
     const int local_q = dfc.num_attention_heads / tp_size_;
@@ -1726,7 +1771,7 @@ void MuseGlimmerEngine::launch_dflash_draft_rank(int r, MuseGlimmerSequenceState
                                    st.ranks[r].d_df_k_ring + static_cast<size_t>(l) * ring_layer_elems,
                                    st.ranks[r].d_df_v_ring + static_cast<size_t>(l) * ring_layer_elems,
                                    df_sc.d_df_attn_out, st.df_ring_cap, dfc.sliding_window,
-                                   B, 0, df_sc.d_df_pos, local_q, local_kv, stream);
+                                   B, 0, df_sc.d_df_pos, local_q, local_kv, stream, sc.d_attn_split);
         run_linear(r, df_sc.d_df_attn_out, dl.wo, df_sc.d_df_sub, B, false);
         if (tp_size_ == 2) comm_.allreduce_sum(r, df_sc.d_df_sub, B * H, stream);
         launch_mg_dflash_grouped_conv(df_sc.d_df_sub, df_sc.d_df_conv_coeff, dl.d_attn_conv_base,
@@ -1762,15 +1807,22 @@ void MuseGlimmerEngine::launch_dflash_draft_rank(int r, MuseGlimmerSequenceState
                             df_sc.d_df_topk_v, df_sc.d_df_topk_i, stream);
     if (r == 0) {
         run_linear(0, H_mask, df.sel_hidden_proj, df_sc.d_sel_h_proj, S, false);
+    } else if (tp_size_ == 2 && comm_.p2p_direct) {
+        // Device-side P2P push of Rank 1's [S, 16] top-k straight to GPU 0's fine-grained VRAM (zero host sync!)
+        auto& sc0 = ranks_[0].df_scratch;
+        launch_mg_dflash2_tp2_push_topk(df_sc.d_df_topk_v, df_sc.d_df_topk_i,
+                                        sc0.d_peer_topk_v, sc0.d_peer_topk_i,
+                                        sc0.d_peer_topk_flag, df_sc.d_p2p_topk_seq,
+                                        S, dfc.selector_top_k, MgDFlashScratchGPU::kPeerTopkStride, stream);
     }
 }
 
-void MuseGlimmerEngine::launch_dflash_verify_rank(int r, MuseGlimmerSequenceState& st, bool topk_mode) {
+void MuseGlimmerEngine::launch_dflash_verify_rank(int r, MuseGlimmerSequenceState& st, bool topk_mode, int B_eff) {
     auto& rs = ranks_[r];
     auto& sc = rs.scratch;
     auto& df_sc = rs.df_scratch;
     hipStream_t stream = rs.stream;
-    const int B = cfg_.dflash.block_size; // 16
+    const int B = B_eff; // 8 or 16
     const int H = cfg_.hidden_size;
     const int local_q = cfg_.num_attention_heads / tp_size_;
     const int local_kv = cfg_.num_key_value_heads / tp_size_;
@@ -1823,7 +1875,7 @@ void MuseGlimmerEngine::launch_dflash_verify_rank(int r, MuseGlimmerSequenceStat
     }
 
     launch_mg_std_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, B, H, cfg_.rms_norm_eps, stream);
-    // Single WMMA pass over lm_head for all B=16 verify rows (reads lm_head 1x instead of 4x!)
+    // Single WMMA pass over lm_head for all B verify rows (reads lm_head 1x!)
     run_linear(r, sc.d_norm, rs.lm_head, sc.d_logits, B, false);
     if (topk_mode) {
         launch_mg_logit_softcap(sc.d_logits, B, rs.vocab_count, cfg_.output_multiplier, cfg_.final_logit_softcapping, stream);
@@ -1838,12 +1890,13 @@ void MuseGlimmerEngine::launch_dflash_verify_rank(int r, MuseGlimmerSequenceStat
     }
 }
 
-void MuseGlimmerEngine::capture_dflash_draft_graphs(MuseGlimmerSequenceState& st) {
+void MuseGlimmerEngine::capture_dflash_draft_graphs(MuseGlimmerSequenceState& st, int B_eff) {
+    const int sl = (B_eff <= 8) ? 0 : 1;
     for (int r = 0; r < 2; ++r) {
-        if (dflash_draft_graph_exec_[r]) {
+        if (dflash_draft_graph_exec_[sl][r]) {
             (void)hipSetDevice(r);
-            (void)hipGraphExecDestroy(dflash_draft_graph_exec_[r]);
-            dflash_draft_graph_exec_[r] = nullptr;
+            (void)hipGraphExecDestroy(dflash_draft_graph_exec_[sl][r]);
+            dflash_draft_graph_exec_[sl][r] = nullptr;
         }
     }
     auto cap_rank = [&](int r) {
@@ -1851,19 +1904,21 @@ void MuseGlimmerEngine::capture_dflash_draft_graphs(MuseGlimmerSequenceState& st
         hipStream_t s = ranks_[r].stream;
         ROQ_HIP_CHECK(hipStreamSynchronize(s));
         ROQ_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
-        launch_dflash_draft_rank(r, st);
+        launch_dflash_draft_rank(r, st, B_eff);
         hipGraph_t g = nullptr;
         ROQ_HIP_CHECK(hipStreamEndCapture(s, &g));
-        ROQ_HIP_CHECK(hipGraphInstantiate(&dflash_draft_graph_exec_[r], g, nullptr, nullptr, 0));
+        ROQ_HIP_CHECK(hipGraphInstantiate(&dflash_draft_graph_exec_[sl][r], g, nullptr, nullptr, 0));
         ROQ_HIP_CHECK(hipGraphDestroy(g));
     };
     if (tp_size_ == 2) runner_.run_both(cap_rank);
     else cap_rank(0);
-    dflash_draft_graph_state_id_ = st.state_id;
+    dflash_draft_graph_state_id_[sl] = st.state_id;
+    ft_scratch_gen_captured_ = get_ft_act_scratch_gen(0) + (tp_size_ == 2 ? get_ft_act_scratch_gen(1) : 0);
 }
 
-void MuseGlimmerEngine::capture_dflash_verify_graphs(MuseGlimmerSequenceState& st, bool topk_mode) {
-    hipGraphExec_t* dst = topk_mode ? dflash_verify_sample_graph_exec_ : dflash_verify_graph_exec_;
+void MuseGlimmerEngine::capture_dflash_verify_graphs(MuseGlimmerSequenceState& st, bool topk_mode, int B_eff) {
+    const int sl = (B_eff <= 8) ? 0 : 1;
+    hipGraphExec_t* dst = topk_mode ? dflash_verify_sample_graph_exec_[sl] : dflash_verify_graph_exec_[sl];
     for (int r = 0; r < 2; ++r) {
         if (dst[r]) {
             (void)hipSetDevice(r);
@@ -1876,7 +1931,7 @@ void MuseGlimmerEngine::capture_dflash_verify_graphs(MuseGlimmerSequenceState& s
         hipStream_t s = ranks_[r].stream;
         ROQ_HIP_CHECK(hipStreamSynchronize(s));
         ROQ_HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
-        launch_dflash_verify_rank(r, st, topk_mode);
+        launch_dflash_verify_rank(r, st, topk_mode, B_eff);
         hipGraph_t g = nullptr;
         ROQ_HIP_CHECK(hipStreamEndCapture(s, &g));
         ROQ_HIP_CHECK(hipGraphInstantiate(&dst[r], g, nullptr, nullptr, 0));
@@ -1885,16 +1940,17 @@ void MuseGlimmerEngine::capture_dflash_verify_graphs(MuseGlimmerSequenceState& s
     if (tp_size_ == 2) runner_.run_both(cap_rank);
     else cap_rank(0);
     if (topk_mode) {
-        dflash_verify_sample_graph_state_id_ = st.state_id;
-        dflash_verify_sample_graph_kv_cap_ = st.kv_capacity;
+        dflash_verify_sample_graph_state_id_[sl] = st.state_id;
+        dflash_verify_sample_graph_kv_cap_[sl] = st.kv_capacity;
     } else {
-        dflash_verify_graph_state_id_ = st.state_id;
-        dflash_verify_graph_kv_cap_ = st.kv_capacity;
+        dflash_verify_graph_state_id_[sl] = st.state_id;
+        dflash_verify_graph_kv_cap_[sl] = st.kv_capacity;
     }
+    ft_scratch_gen_captured_ = get_ft_act_scratch_gen(0) + (tp_size_ == 2 ? get_ft_act_scratch_gen(1) : 0);
 }
 
 void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSequenceState& st,
-                                              float temperature, uint64_t rng_seed,
+                                              float temperature, uint64_t rng_seed, int B_eff,
                                               int32_t out_drafts[15],
                                               int32_t out_cand_ids[15][16],
                                               float out_realized_scores[15][16]) {
@@ -1903,8 +1959,9 @@ void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSeq
         return !(env && env[0] == '0');
     }();
     const auto& dfc = cfg_.dflash;
-    const int B = dfc.block_size;        // 16
-    const int S = dfc.num_spec_tokens(); // 15
+    const int B = B_eff;                 // 8 or 16
+    const int S = B_eff - 1;             // 7 or 15
+    const int sl = (B_eff <= 8) ? 0 : 1;
     const int K = dfc.selector_top_k;    // 16
     const int ctx_len = st.cur_pos;
 
@@ -1912,8 +1969,12 @@ void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSeq
     h_query[0] = anchor_tok;
     for (int i = 1; i < B; ++i) h_query[i] = dfc.mask_token_id;
 
-    if (use_graph && (dflash_draft_graph_exec_[0] == nullptr || dflash_draft_graph_state_id_ != st.state_id)) {
-        capture_dflash_draft_graphs(st);
+    const uint64_t cur_ft_gen = get_ft_act_scratch_gen(0) + (tp_size_ == 2 ? get_ft_act_scratch_gen(1) : 0);
+    if (ft_scratch_gen_captured_ != 0 && cur_ft_gen != ft_scratch_gen_captured_) {
+        destroy_decode_graphs();
+    }
+    if (use_graph && (dflash_draft_graph_exec_[sl][0] == nullptr || dflash_draft_graph_state_id_[sl] != st.state_id)) {
+        capture_dflash_draft_graphs(st, B_eff);
     }
 
     if (tp_size_ == 1) {
@@ -1924,8 +1985,8 @@ void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSeq
         hipStream_t s = rs.stream;
         ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_tokens, h_query, B * sizeof(int32_t), hipMemcpyHostToDevice, s));
         ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_pos, &ctx_len, sizeof(int32_t), hipMemcpyHostToDevice, s));
-        if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[0], s));
-        else launch_dflash_draft_rank(0, st);
+        if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[sl][0], s));
+        else launch_dflash_draft_rank(0, st, B_eff);
 
         const bool want_scores = (temperature > 1e-5f);
         launch_mg_dflash2_selector_walk(df_sc.d_df_topk_i, df_sc.d_df_topk_v, df_sc.d_sel_h_proj,
@@ -1942,7 +2003,43 @@ void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSeq
         return;
     }
 
-    // TP=2: run both GPUs in parallel -> merge Top-16 per step on host (~1 us) -> GPU 0 15-step selector walk (~15 us)
+    // TP=2 Fast Path (p2p_direct): 100% device-side P2P Top-16 merge + selector walk -> ONE host sync!
+    if (comm_.p2p_direct) {
+        const bool want_scores = (temperature > 1e-5f);
+        auto step_r = [&](int r) {
+            ROQ_HIP_CHECK(hipSetDevice(r));
+            auto& rs = ranks_[r];
+            auto& df_sc = rs.df_scratch;
+            hipStream_t s = rs.stream;
+            ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_tokens, h_query, B * sizeof(int32_t), hipMemcpyHostToDevice, s));
+            ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_pos, &ctx_len, sizeof(int32_t), hipMemcpyHostToDevice, s));
+            if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[sl][r], s));
+            else launch_dflash_draft_rank(r, st, B_eff);
+            if (r == 0) {
+                auto& df0 = rs.dflash;
+                launch_mg_dflash2_tp2_merge_selector_walk(
+                    df_sc.d_df_topk_v, df_sc.d_df_topk_i, ranks_[0].vocab_start,
+                    df_sc.d_peer_topk_v, df_sc.d_peer_topk_i, ranks_[1].vocab_start,
+                    df_sc.d_peer_topk_flag, df_sc.d_p2p_topk_seq, MgDFlashScratchGPU::kPeerTopkStride,
+                    df_sc.d_sel_h_proj, df0.d_pred_cb, df0.d_succ_cb, anchor_tok,
+                    S, K, dfc.selector_rank, cfg_.vocab_size, temperature, rng_seed,
+                    df_sc.d_sel_draft_toks,
+                    want_scores ? df_sc.d_sel_cand_ids : nullptr,
+                    want_scores ? df_sc.d_sel_scores   : nullptr, s);
+                ROQ_HIP_CHECK(hipMemcpyAsync(out_drafts, df_sc.d_sel_draft_toks, S * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                if (want_scores) {
+                    ROQ_HIP_CHECK(hipMemcpyAsync(out_cand_ids, df_sc.d_sel_cand_ids, static_cast<size_t>(S) * K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                    ROQ_HIP_CHECK(hipMemcpyAsync(out_realized_scores, df_sc.d_sel_scores, static_cast<size_t>(S) * K * sizeof(float), hipMemcpyDeviceToHost, s));
+                }
+                ROQ_HIP_CHECK(hipStreamSynchronize(s));
+            }
+            // Rank 1 needs zero host sync here: GPU 0's acquire on d_peer_topk_flag proves Rank 1 finished draft!
+        };
+        runner_.run_both(step_r);
+        return;
+    }
+
+    // TP=2 Fallback (!p2p_direct): host merge
     float   h_v[2][15][16]{};
     int32_t h_i[2][15][16]{};
     auto step_r = [&](int r) {
@@ -1952,8 +2049,8 @@ void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSeq
         hipStream_t s = rs.stream;
         ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_tokens, h_query, B * sizeof(int32_t), hipMemcpyHostToDevice, s));
         ROQ_HIP_CHECK(hipMemcpyAsync(df_sc.d_df_pos, &ctx_len, sizeof(int32_t), hipMemcpyHostToDevice, s));
-        if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[r], s));
-        else launch_dflash_draft_rank(r, st);
+        if (use_graph) ROQ_HIP_CHECK(hipGraphLaunch(dflash_draft_graph_exec_[sl][r], s));
+        else launch_dflash_draft_rank(r, st, B_eff);
         ROQ_HIP_CHECK(hipMemcpyAsync(h_v[r], df_sc.d_df_topk_v, static_cast<size_t>(S) * K * sizeof(float), hipMemcpyDeviceToHost, s));
         ROQ_HIP_CHECK(hipMemcpyAsync(h_i[r], df_sc.d_df_topk_i, static_cast<size_t>(S) * K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
         ROQ_HIP_CHECK(hipStreamSynchronize(s));
@@ -2002,7 +2099,7 @@ void MuseGlimmerEngine::run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSeq
     ROQ_HIP_CHECK(hipStreamSynchronize(s0));
 }
 
-void MuseGlimmerEngine::run_dflash_verify_step(const int32_t verify_ids[16], int n_drafts,
+void MuseGlimmerEngine::run_dflash_verify_step(const int32_t verify_ids[16], int n_drafts, int B_eff,
                                                MuseGlimmerSequenceState& st,
                                                float temperature, float top_p, std::mt19937& rng,
                                                const int32_t cand_ids[15][16],
@@ -2012,24 +2109,30 @@ void MuseGlimmerEngine::run_dflash_verify_step(const int32_t verify_ids[16], int
         const char* env = std::getenv("ROQ_GRAPH");
         return !(env && env[0] == '0');
     }();
-    const int B = cfg_.dflash.block_size; // 16
+    const int B = B_eff; // 8 or 16
+    const int sl = (B_eff <= 8) ? 0 : 1;
     const int K = cfg_.dflash.selector_top_k;
     const int pos = st.cur_pos;
     if (st.ensure_capacity(pos + B)) destroy_decode_graphs();
 
+    const uint64_t cur_ft_gen = get_ft_act_scratch_gen(0) + (tp_size_ == 2 ? get_ft_act_scratch_gen(1) : 0);
+    if (ft_scratch_gen_captured_ != 0 && cur_ft_gen != ft_scratch_gen_captured_) {
+        destroy_decode_graphs();
+    }
+
     const bool topk_mode = (temperature > 1e-5f);
     if (use_graph) {
         if (topk_mode) {
-            if (dflash_verify_sample_graph_exec_[0] == nullptr ||
-                dflash_verify_sample_graph_state_id_ != st.state_id ||
-                dflash_verify_sample_graph_kv_cap_ != st.kv_capacity) {
-                capture_dflash_verify_graphs(st, true);
+            if (dflash_verify_sample_graph_exec_[sl][0] == nullptr ||
+                dflash_verify_sample_graph_state_id_[sl] != st.state_id ||
+                dflash_verify_sample_graph_kv_cap_[sl] != st.kv_capacity) {
+                capture_dflash_verify_graphs(st, true, B_eff);
             }
         } else {
-            if (dflash_verify_graph_exec_[0] == nullptr ||
-                dflash_verify_graph_state_id_ != st.state_id ||
-                dflash_verify_graph_kv_cap_ != st.kv_capacity) {
-                capture_dflash_verify_graphs(st, false);
+            if (dflash_verify_graph_exec_[sl][0] == nullptr ||
+                dflash_verify_graph_state_id_[sl] != st.state_id ||
+                dflash_verify_graph_kv_cap_[sl] != st.kv_capacity) {
+                capture_dflash_verify_graphs(st, false, B_eff);
             }
         }
     }
@@ -2053,9 +2156,9 @@ void MuseGlimmerEngine::run_dflash_verify_step(const int32_t verify_ids[16], int
             ROQ_HIP_CHECK(hipMemcpyAsync(sc.topk_sc.d_inv_temp, &inv_temp, sizeof(float), hipMemcpyHostToDevice, s));
         }
         if (use_graph) {
-            ROQ_HIP_CHECK(hipGraphLaunch(topk_mode ? dflash_verify_sample_graph_exec_[r] : dflash_verify_graph_exec_[r], s));
+            ROQ_HIP_CHECK(hipGraphLaunch(topk_mode ? dflash_verify_sample_graph_exec_[sl][r] : dflash_verify_graph_exec_[sl][r], s));
         } else {
-            launch_dflash_verify_rank(r, st, topk_mode);
+            launch_dflash_verify_rank(r, st, topk_mode, B_eff);
         }
         if (!topk_mode) {
             ROQ_HIP_CHECK(hipMemcpyAsync(h_val[r], sc.d_argmax_val, B * sizeof(float), hipMemcpyDeviceToHost, s));
@@ -2259,6 +2362,7 @@ void MuseGlimmerEngine::capture_decode_graphs(MuseGlimmerSequenceState& st) {
     }
     decode_graph_state_id_ = st.state_id;
     decode_graph_kv_cap_ = st.kv_capacity;
+    ft_scratch_gen_captured_ = get_ft_act_scratch_gen(0) + (tp_size_ == 2 ? get_ft_act_scratch_gen(1) : 0);
 }
 
 void MuseGlimmerEngine::capture_decode_sample_graphs(MuseGlimmerSequenceState& st) {
@@ -2341,6 +2445,10 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
 
     // Fast Static HIP Graph path for T == 1 greedy decode across ALL contexts up to 1M (dynamic Split-K inside graph!)
     if (T == 1 && out_greedy_tok != nullptr && out_logits == nullptr && mm_vis_count_ == 0 && !capture_dflash_on_prefill_) {
+        const uint64_t cur_ft_gen = get_ft_act_scratch_gen(0) + (tp_size_ == 2 ? get_ft_act_scratch_gen(1) : 0);
+        if (ft_scratch_gen_captured_ != 0 && cur_ft_gen != ft_scratch_gen_captured_) {
+            destroy_decode_graphs();
+        }
         if (decode_graph_exec_[0] == nullptr || decode_graph_state_id_ != st.state_id || decode_graph_kv_cap_ != st.kv_capacity) {
             capture_decode_graphs(st);
         }
@@ -2707,6 +2815,7 @@ void MuseGlimmerEngine::prefill_for_spec(const std::vector<int32_t>& suffix_toke
                                          int /*checkpoint_rel_pos*/) {
     auto& mst = dynamic_cast<MuseGlimmerSequenceState&>(state);
     if (has_dflash_) mst.ensure_dflash_kv(cfg_.dflash);
+    const int prev_pos = mst.cur_pos;
     struct CapGuard {
         bool& flag;
         bool prev;
@@ -2714,6 +2823,29 @@ void MuseGlimmerEngine::prefill_for_spec(const std::vector<int32_t>& suffix_toke
     } cap_g{capture_dflash_on_prefill_, capture_dflash_on_prefill_};
     capture_dflash_on_prefill_ = has_dflash_;
     forward(suffix_tokens, state, out_logits, false);
+    if (has_dflash_) {
+        if (static_cast<int>(mst.spec_hist.size()) != prev_pos) {
+            mst.spec_hist.clear();
+            mst.spec_ngram4.clear();
+        }
+        if (static_cast<int>(mst.spec_hist.size()) == prev_pos) {
+            const int old_sz = static_cast<int>(mst.spec_hist.size());
+            mst.spec_hist.insert(mst.spec_hist.end(), suffix_tokens.begin(), suffix_tokens.end());
+            const int new_sz = static_cast<int>(mst.spec_hist.size());
+            const int i0 = std::max(3, std::max(old_sz - 1, new_sz - 32768));
+            if (mst.spec_ngram4.size() > 65536) mst.spec_ngram4.clear();
+            for (int i = i0; i < new_sz - 1; ++i) {
+                uint64_t h = static_cast<uint32_t>(mst.spec_hist[i - 3]);
+                h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(mst.spec_hist[i - 2]);
+                h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(mst.spec_hist[i - 1]);
+                h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(mst.spec_hist[i]);
+                mst.spec_ngram4[h ^ (h >> 31)] = i;
+            }
+        }
+        mst.spec_cur_B = 8;
+        mst.spec_low_acc_streak = 0;
+        mst.spec_lookup_cooldown = 0;
+    }
 }
 
 void MuseGlimmerEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& inputs,
@@ -2736,31 +2868,108 @@ void MuseGlimmerEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& 
     const int K = dfc.selector_top_k;    // 16
     const int max_spec = std::min(mtp_steps, S);
 
-    // Fast B == 1 path: delegates straight to existing Static-HIP-Graph DFlash-2 draft + verify (zero overhead!)
+    // Fast B == 1 path: Adaptive B=8 <-> B=16 Static-HIP-Graph DFlash-2 + zero-cost Prompt 4-gram Lookup!
     if (B == 1) {
         const auto& in = inputs[0];
         auto& mst = *dynamic_cast<MuseGlimmerSequenceState*>(in.state);
         mst.ensure_dflash_kv(dfc);
-        const int k_draft = std::min(max_spec, std::max(1, in.max_emit));
+        static const int env_fixed_b = []() {
+            const char* env = std::getenv("ROQ_DFLASH_FIXED_B");
+            if (!env) return 0;
+            int v = std::atoi(env);
+            return (v == 8 || v == 16) ? v : 0;
+        }();
+        static const bool allow_lookup = []() {
+            const char* env = std::getenv("ROQ_DFLASH_NO_LOOKUP");
+            return !(env && env[0] == '1');
+        }();
+        auto hash4 = [](int32_t a, int32_t b, int32_t c, int32_t d) -> uint64_t {
+            uint64_t h = static_cast<uint32_t>(a);
+            h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(b);
+            h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(c);
+            h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(d);
+            return h ^ (h >> 31);
+        };
+
+        int step_B = (env_fixed_b != 0) ? env_fixed_b : ((max_spec <= 7 || in.max_emit <= 7) ? 8 : mst.spec_cur_B);
+        int k_draft = std::min({max_spec, step_B - 1, std::max(1, in.max_emit)});
         int32_t drafts[15]{};
         int32_t verify_ids[16]{};
         int32_t cand_ids[15][16]{};
         float   realized_scores[15][16]{};
-        run_dflash_draft_step(in.last_tok, mst, in.temperature, in.rng_seed, drafts, cand_ids, realized_scores);
+        bool used_lookup = false;
+
+        const bool use_lookup = allow_lookup && (in.temperature <= 1e-5f) &&
+                                (static_cast<int>(mst.spec_hist.size()) == mst.cur_pos) &&
+                                (mst.spec_hist.size() >= 4) && (in.max_emit >= 3);
+        if (use_lookup && mst.spec_lookup_cooldown == 0) {
+            const int n_fed = static_cast<int>(mst.spec_hist.size());
+            const int32_t q0 = mst.spec_hist[n_fed - 3];
+            const int32_t q1 = mst.spec_hist[n_fed - 2];
+            const int32_t q2 = mst.spec_hist[n_fed - 1];
+            const int32_t q3 = in.last_tok;
+            auto it = mst.spec_ngram4.find(hash4(q0, q1, q2, q3));
+            if (it != mst.spec_ngram4.end()) {
+                const int mp = it->second;
+                if (mp >= 3 && mp + 3 < n_fed &&
+                    mst.spec_hist[mp - 3] == q0 && mst.spec_hist[mp - 2] == q1 &&
+                    mst.spec_hist[mp - 1] == q2 && mst.spec_hist[mp] == q3) {
+                    const int lk_cap = std::min({max_spec, 7, in.max_emit, n_fed - 1 - mp});
+                    if (lk_cap >= 3) {
+                        step_B = 8;
+                        k_draft = lk_cap;
+                        for (int i = 0; i < lk_cap; ++i) drafts[i] = mst.spec_hist[mp + 1 + i];
+                        for (int i = lk_cap; i < 7; ++i) drafts[i] = drafts[lk_cap - 1];
+                        used_lookup = true;
+                    }
+                }
+            }
+        }
+        if (!used_lookup) {
+            if (mst.spec_lookup_cooldown > 0) --mst.spec_lookup_cooldown;
+            run_dflash_draft_step(in.last_tok, mst, in.temperature, in.rng_seed, step_B, drafts, cand_ids, realized_scores);
+        }
+
         verify_ids[0] = in.last_tok;
-        for (int i = 0; i < S; ++i) verify_ids[i + 1] = drafts[i];
+        for (int i = 0; i < step_B - 1; ++i) verify_ids[i + 1] = drafts[i];
 
         const int verify_pos = mst.cur_pos;
         std::mt19937 rng(static_cast<uint32_t>(in.rng_seed ^ (in.rng_seed >> 32)));
         int n_acc = 0;
         int32_t bonus_next = 0;
-        run_dflash_verify_step(verify_ids, k_draft, mst, in.temperature, in.top_p, rng,
+        run_dflash_verify_step(verify_ids, k_draft, step_B, mst, in.temperature, in.top_p, rng,
                                cand_ids, realized_scores, n_acc, bonus_next);
+
+        if (used_lookup) {
+            if (n_acc == 0) mst.spec_lookup_cooldown = 2;
+        } else if (env_fixed_b == 0 && max_spec > 7) {
+            if (step_B == 8 && n_acc >= 5) {
+                mst.spec_cur_B = 16;
+                mst.spec_low_acc_streak = 0;
+            } else if (step_B == 16) {
+                if (n_acc <= 3) {
+                    if (++mst.spec_low_acc_streak >= 2) { mst.spec_cur_B = 8; mst.spec_low_acc_streak = 0; }
+                } else {
+                    mst.spec_low_acc_streak = 0;
+                }
+            }
+        }
 
         auto& res = out_results[0];
         res.drafted = k_draft;
         res.accepted = n_acc;
         res.fed_tokens.push_back(in.last_tok);
+        auto push_hist = [&](int32_t tok) {
+            if (static_cast<int>(mst.spec_hist.size()) != mst.cur_pos) return;
+            mst.spec_hist.push_back(tok);
+            if (mst.spec_hist.size() >= 5) {
+                const int i = static_cast<int>(mst.spec_hist.size()) - 2;
+                mst.spec_ngram4[hash4(mst.spec_hist[i - 3], mst.spec_hist[i - 2],
+                                      mst.spec_hist[i - 1], mst.spec_hist[i])] = i;
+            }
+        };
+        const bool hist_synced = (static_cast<int>(mst.spec_hist.size()) == verify_pos);
+        if (hist_synced) push_hist(in.last_tok);
         int n_commit = 1;
         bool stopped = false;
         for (int i = 0; i < n_acc; ++i) {
@@ -2773,6 +2982,14 @@ void MuseGlimmerEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& 
                 break;
             }
             res.fed_tokens.push_back(dt);
+            if (hist_synced) {
+                mst.spec_hist.push_back(dt);
+                if (mst.spec_hist.size() >= 5) {
+                    const int idx = static_cast<int>(mst.spec_hist.size()) - 2;
+                    mst.spec_ngram4[hash4(mst.spec_hist[idx - 3], mst.spec_hist[idx - 2],
+                                          mst.spec_hist[idx - 1], mst.spec_hist[idx])] = idx;
+                }
+            }
             n_commit = 2 + i;
         }
         if (!stopped) {
@@ -3371,6 +3588,48 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
     auto d0 = std::chrono::steady_clock::now();
     if (do_dflash) {
         const int max_spec = std::min(mtp_steps, cfg_.dflash.num_spec_tokens());
+        static const int env_fixed_b = []() {
+            const char* env = std::getenv("ROQ_DFLASH_FIXED_B");
+            if (!env) return 0;
+            int v = std::atoi(env);
+            return (v == 8 || v == 16) ? v : 0;
+        }();
+        static const bool allow_lookup = []() {
+            const char* env = std::getenv("ROQ_DFLASH_NO_LOOKUP");
+            return !(env && env[0] == '1');
+        }();
+
+        // Lightweight O(1) Prompt/History 4-gram lookup table (greedy mode only -> 0.00ms draft, 100% bit-exact!)
+        auto hash4 = [](int32_t a, int32_t b, int32_t c, int32_t d) -> uint64_t {
+            uint64_t h = static_cast<uint32_t>(a);
+            h = (h * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(b);
+            h = (h * 0xBF58476D1CE4E5B9ULL) ^ static_cast<uint32_t>(c);
+            h = (h * 0x94D049BB133111EBULL) ^ static_cast<uint32_t>(d);
+            return h ^ (h >> 31);
+        };
+        std::unordered_map<uint64_t, int> ngram4_last;
+        const bool use_lookup = allow_lookup && (temperature <= 1e-5f);
+        if (use_lookup && fed_tokens.size() >= 8) {
+            const int n_fed = static_cast<int>(fed_tokens.size());
+            const int i_start = std::max(3, n_fed - 32768);
+            ngram4_last.reserve(static_cast<size_t>(n_fed - i_start));
+            for (int i = i_start; i < n_fed - 1; ++i) {
+                ngram4_last[hash4(fed_tokens[i - 3], fed_tokens[i - 2], fed_tokens[i - 1], fed_tokens[i])] = i;
+            }
+        }
+        auto index_last_fed = [&]() {
+            if (!use_lookup || fed_tokens.size() < 5) return;
+            // Index the 4-gram ending at fed_tokens[sz - 2] (guaranteed to have >= 1 continuation token at sz - 1)
+            const int i = static_cast<int>(fed_tokens.size()) - 2;
+            ngram4_last[hash4(fed_tokens[i - 3], fed_tokens[i - 2], fed_tokens[i - 1], fed_tokens[i])] = i;
+        };
+
+        int cur_B = (env_fixed_b != 0) ? env_fixed_b : 8; // Start at fast B=8 (k=7); promote to B=16 when accept >= 5!
+        if (max_spec <= 7) cur_B = 8;
+        int low_acc_streak = 0;
+        int lookup_cooldown = 0;
+        int lookup_steps = 0;
+
         int32_t drafts[15]{};
         int32_t verify_ids[16]{};
         int32_t cand_ids[15][16]{};
@@ -3381,20 +3640,50 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
         while (static_cast<int>(gen.size()) < max_new_tokens) {
             if (next_tok == cfg_.eos_token_id || next_tok == cfg_.eot_token_id) break;
             const int remaining = max_new_tokens - static_cast<int>(gen.size());
-            const int k_draft = std::min(max_spec, remaining);
 
-            step_seed = step_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            // Try O(1) Prompt 4-gram Lookup Draft (0.00 ms GPU draft, verified via B=8 target graph!)
+            int step_B = cur_B;
+            int k_draft = std::min({max_spec, step_B - 1, remaining});
+            bool used_lookup = false;
             auto tp0 = df_prof ? std::chrono::steady_clock::now() : d0;
-            run_dflash_draft_step(next_tok, mst, temperature, step_seed, drafts, cand_ids, realized_scores);
+            if (use_lookup && lookup_cooldown == 0 && fed_tokens.size() >= 4 && remaining >= 3) {
+                const int n_fed = static_cast<int>(fed_tokens.size());
+                const int32_t q0 = fed_tokens[n_fed - 3];
+                const int32_t q1 = fed_tokens[n_fed - 2];
+                const int32_t q2 = fed_tokens[n_fed - 1];
+                const int32_t q3 = next_tok;
+                auto it = ngram4_last.find(hash4(q0, q1, q2, q3));
+                if (it != ngram4_last.end()) {
+                    const int mp = it->second;
+                    if (mp >= 3 && mp + 3 < n_fed &&
+                        fed_tokens[mp - 3] == q0 && fed_tokens[mp - 2] == q1 &&
+                        fed_tokens[mp - 1] == q2 && fed_tokens[mp] == q3) {
+                        const int lk_cap = std::min({max_spec, 7, remaining, n_fed - 1 - mp});
+                        if (lk_cap >= 3) {
+                            step_B = 8;
+                            k_draft = lk_cap;
+                            for (int i = 0; i < lk_cap; ++i) drafts[i] = fed_tokens[mp + 1 + i];
+                            for (int i = lk_cap; i < 7; ++i) drafts[i] = drafts[lk_cap - 1];
+                            used_lookup = true;
+                            ++lookup_steps;
+                        }
+                    }
+                }
+            }
+            if (!used_lookup) {
+                if (lookup_cooldown > 0) --lookup_cooldown;
+                step_seed = step_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                run_dflash_draft_step(next_tok, mst, temperature, step_seed, step_B, drafts, cand_ids, realized_scores);
+            }
             auto tp1 = df_prof ? std::chrono::steady_clock::now() : d0;
 
             verify_ids[0] = next_tok;
-            for (int i = 0; i < 15; ++i) verify_ids[i + 1] = drafts[i];
+            for (int i = 0; i < step_B - 1; ++i) verify_ids[i + 1] = drafts[i];
 
             const int verify_pos = mst.cur_pos;
             int n_acc = 0;
             int32_t bonus_next = 0;
-            run_dflash_verify_step(verify_ids, k_draft, mst, temperature, top_p, rng,
+            run_dflash_verify_step(verify_ids, k_draft, step_B, mst, temperature, top_p, rng,
                                    cand_ids, realized_scores, n_acc, bonus_next);
             auto tp2 = df_prof ? std::chrono::steady_clock::now() : d0;
 
@@ -3402,7 +3691,23 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
             mtp_accepted += n_acc;
             mtp_verify_steps += 1;
 
+            if (used_lookup) {
+                if (n_acc == 0) lookup_cooldown = 2;
+            } else if (env_fixed_b == 0 && max_spec > 7) {
+                if (step_B == 8 && n_acc >= 5) {
+                    cur_B = 16;
+                    low_acc_streak = 0;
+                } else if (step_B == 16) {
+                    if (n_acc <= 3) {
+                        if (++low_acc_streak >= 2) { cur_B = 8; low_acc_streak = 0; }
+                    } else {
+                        low_acc_streak = 0;
+                    }
+                }
+            }
+
             fed_tokens.push_back(next_tok);
+            index_last_fed();
             int n_commit = 1;
             bool stopped = false;
             for (int i = 0; i < n_acc; ++i) {
@@ -3415,6 +3720,7 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
                     break;
                 }
                 fed_tokens.push_back(dt);
+                index_last_fed();
                 n_commit = 2 + i;
             }
             if (!stopped) {
@@ -3441,8 +3747,8 @@ std::vector<int32_t> MuseGlimmerEngine::generate_with_state(const std::vector<in
         }
         if (df_prof && mtp_verify_steps > 1) {
             const int n = mtp_verify_steps - 1;
-            fprintf(stderr, "[DFlash2-Prof] warm steps=%d | avg draft=%.2f ms | avg verify=%.2f ms | avg commit=%.2f ms | total=%.2f ms/step\n",
-                    n, prof_draft_ms / n, prof_verify_ms / n, prof_commit_ms / n,
+            fprintf(stderr, "[DFlash2-Prof] warm steps=%d (lookup=%d) | avg draft=%.2f ms | avg verify=%.2f ms | avg commit=%.2f ms | total=%.2f ms/step\n",
+                    n, lookup_steps, prof_draft_ms / n, prof_verify_ms / n, prof_commit_ms / n,
                     (prof_draft_ms + prof_verify_ms + prof_commit_ms) / n);
         }
     } else {

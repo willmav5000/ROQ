@@ -116,6 +116,12 @@ struct MgDFlashScratchGPU {
     int32_t*  d_sel_anchors    = nullptr; // [kMaxSpecBatch]
     float*    d_sel_temps      = nullptr; // [kMaxSpecBatch]
     uint64_t* d_sel_seeds      = nullptr; // [kMaxSpecBatch]
+    // Device-side TP=2 P2P top-16 staging (allocated fine-grained on Rank 0; seq on both ranks)
+    static constexpr int kPeerTopkStride = 15 * 16;
+    float*    d_peer_topk_v    = nullptr; // [2 * 15 * 16] fine-grained on Rank 0
+    int32_t*  d_peer_topk_i    = nullptr; // [2 * 15 * 16] fine-grained on Rank 0
+    uint32_t* d_peer_topk_flag = nullptr; // [1] fine-grained on Rank 0
+    uint32_t* d_p2p_topk_seq   = nullptr; // [1] local VRAM on each rank
     // Verify stochastic Top-64 scratch (sized for kMaxSpecBatch * 16 = 128 rows!)
     float*   d_v16_blk_max   = nullptr; // [kMaxSpecBatch * 16 * 64]
     float*   d_v16_blk_sum   = nullptr; // [kMaxSpecBatch * 16 * 64]
@@ -198,6 +204,13 @@ struct MuseGlimmerSequenceState : public ISequenceState {
     int  df_ring_cap   = 4096;
     int  df_local_kv   = 0;
     int  dflash_synced_pos = 0;
+
+    // Adaptive DFlash-2 width (B=8 <-> B=16) & prompt 4-gram lookup state for roq-serve decode_batch_spec
+    int  spec_cur_B = 8;
+    int  spec_low_acc_streak = 0;
+    int  spec_lookup_cooldown = 0;
+    std::vector<int32_t> spec_hist;
+    std::unordered_map<uint64_t, int> spec_ngram4;
 
     struct PerRank {
         std::vector<MuseGlimmerLayerKVCache> kv;
@@ -343,16 +356,16 @@ private:
     void capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T);
     void commit_dflash_ctx_kv_rank(int r, MuseGlimmerSequenceState& st, int pos_start, int n_tok);
     void commit_dflash_ctx_kv(MuseGlimmerSequenceState& st, int pos_start, int n_tok, bool sync = false);
-    void launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st);
-    void launch_dflash_verify_rank(int r, MuseGlimmerSequenceState& st, bool topk_mode);
-    void capture_dflash_draft_graphs(MuseGlimmerSequenceState& st);
-    void capture_dflash_verify_graphs(MuseGlimmerSequenceState& st, bool topk_mode);
+    void launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st, int B_eff);
+    void launch_dflash_verify_rank(int r, MuseGlimmerSequenceState& st, bool topk_mode, int B_eff);
+    void capture_dflash_draft_graphs(MuseGlimmerSequenceState& st, int B_eff);
+    void capture_dflash_verify_graphs(MuseGlimmerSequenceState& st, bool topk_mode, int B_eff);
     void run_dflash_draft_step(int32_t anchor_tok, MuseGlimmerSequenceState& st,
-                               float temperature, uint64_t rng_seed,
+                               float temperature, uint64_t rng_seed, int B_eff,
                                int32_t out_drafts[15],
                                int32_t out_cand_ids[15][16],
                                float out_realized_scores[15][16]);
-    void run_dflash_verify_step(const int32_t verify_ids[16], int n_drafts,
+    void run_dflash_verify_step(const int32_t verify_ids[16], int n_drafts, int B_eff,
                                 MuseGlimmerSequenceState& st,
                                 float temperature, float top_p, std::mt19937& rng,
                                 const int32_t cand_ids[15][16],
@@ -383,21 +396,23 @@ private:
     hipGraphExec_t decode_graph_exec_[2] = {nullptr, nullptr};
     uint64_t decode_graph_state_id_ = 0;
     int decode_graph_kv_cap_ = 0;
+    uint64_t ft_scratch_gen_captured_ = 0;
 
     hipGraphExec_t decode_sample_graph_exec_[2] = {nullptr, nullptr};
     uint64_t decode_sample_graph_state_id_ = 0;
     int decode_sample_graph_kv_cap_ = 0;
 
-    hipGraphExec_t dflash_draft_graph_exec_[2] = {nullptr, nullptr};
-    uint64_t dflash_draft_graph_state_id_ = 0;
+    // Dual-width Static HIP Graph slots: [0] = Block-8 (k=7), [1] = Block-16 (k=15)
+    hipGraphExec_t dflash_draft_graph_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    uint64_t dflash_draft_graph_state_id_[2] = {0, 0};
 
-    hipGraphExec_t dflash_verify_graph_exec_[2] = {nullptr, nullptr};
-    uint64_t dflash_verify_graph_state_id_ = 0;
-    int dflash_verify_graph_kv_cap_ = 0;
+    hipGraphExec_t dflash_verify_graph_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    uint64_t dflash_verify_graph_state_id_[2] = {0, 0};
+    int dflash_verify_graph_kv_cap_[2] = {0, 0};
 
-    hipGraphExec_t dflash_verify_sample_graph_exec_[2] = {nullptr, nullptr};
-    uint64_t dflash_verify_sample_graph_state_id_ = 0;
-    int dflash_verify_sample_graph_kv_cap_ = 0;
+    hipGraphExec_t dflash_verify_sample_graph_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    uint64_t dflash_verify_sample_graph_state_id_[2] = {0, 0};
+    int dflash_verify_sample_graph_kv_cap_[2] = {0, 0};
 };
 
 } // namespace roq

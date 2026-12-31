@@ -158,6 +158,7 @@ void launch_ft_quantize_act_i8(const void* x, int8_t* x_i8, float* x_scale, floa
 // Reusable per-device A8 scratch buffers (HIP-Graph safe, 32 MB upfront) for fused Norm/Act + INT8 Quant
 void get_ft_act_scratch_ptrs(int dev, size_t need_elems, size_t need_rows,
                              int8_t*& out_x_i8, float*& out_x_scale, float*& out_x_sum);
+uint64_t get_ft_act_scratch_gen(int dev);
 
 // Fused M=1 Multi-Block Split-K ROQ-FT GEMV + [post_norm] + residual_add + next_norm + [d_norm_out] + INT8 Quant
 // Eliminates separate splitk_s2 AND postnorm_nextnorm_quant kernels (100% L2-resident partials!)
@@ -211,6 +212,13 @@ void launch_roq_ft_qkvg_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
                                  const void* wkv, int nkv, Codec ckv, uint32_t okv,
                                  const void* wg, int ng, Codec cg, uint32_t og,
                                  float* y_qkvg, hipStream_t stream);
+
+// Single-pair Split-K WMMA fused Q+KV+G for M = 5..16 (Muse-Glimmer speculative verify: 6 launches -> 2 launches!)
+void launch_roq_ft_qkvg_fused_wmma_m16(const float* x, int M, int K, uint32_t in_fwht_seed,
+                                       const void* wq, int nq, Codec cq, uint32_t oq,
+                                       const void* wkv, int nkv, Codec ckv, uint32_t okv,
+                                       const void* wg, int ng, Codec cg, uint32_t og,
+                                       float* y_qkvg, hipStream_t stream);
 
 // Single-launch fused 3-projection M=1 ROQ-FT GEMV writing to 3 independent outputs (y0, y1, y2).
 // Cuts 6 split-K launches + 2 redundant x_i8 reads -> 1 launch (used by Hy4.1-flash MLA & MoE!).

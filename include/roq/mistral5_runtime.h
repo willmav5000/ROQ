@@ -294,6 +294,7 @@ public:
     bool truncate_to(int new_pos) override;
     bool is_mtp_synced() const override { return mtp_synced; }
     int best_reusable_prefix(int lcp, bool want_mtp) const override;
+    bool needs_prefill_checkpoint() const override { return true; }
     void save_checkpoint() override { save_prefill_checkpoint(0, nullptr, nullptr, false); }
     void debug_populate_to_pos(int pos) override;
 };

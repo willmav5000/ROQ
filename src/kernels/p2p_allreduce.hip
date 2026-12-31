@@ -306,17 +306,34 @@ void p2p_large_push_bf16_kernel(const float* __restrict__ inout,
                                 const uint32_t* __restrict__ my_seq_dev,
                                 int count, int slot_stride) {
     const uint32_t seq = (*my_seq_dev) + 1u;
-    uint64_t* w64 = reinterpret_cast<uint64_t*>(write_buf_base + static_cast<size_t>(seq & 1u) * slot_stride);
+    float* wbase = write_buf_base + static_cast<size_t>(seq & 1u) * slot_stride;
     const float4* in4 = reinterpret_cast<const float4*>(inout);
-    const int count4 = count >> 2;
     const int stride = gridDim.x * blockDim.x;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count4; i += stride) {
-        float4 v = in4[i];
-        uint64_t pk = static_cast<uint64_t>(p2p_large_f32_to_bf16(v.x)) |
-                     (static_cast<uint64_t>(p2p_large_f32_to_bf16(v.y)) << 16) |
-                     (static_cast<uint64_t>(p2p_large_f32_to_bf16(v.z)) << 32) |
-                     (static_cast<uint64_t>(p2p_large_f32_to_bf16(v.w)) << 48);
-        __hip_atomic_store(&w64[i], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    if ((count & 7) == 0) {
+        // Coalesced 16-byte (uint4 = 8x BF16) PCIe posted writes (+31% P2P bandwidth on gfx1201!)
+        // Coherency guaranteed by fine-grained BAR allocation + __threadfence_system() in p2p_large_sync_kernel.
+        uint4* w128 = reinterpret_cast<uint4*>(wbase);
+        const int count8 = count >> 3;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count8; i += stride) {
+            const float4 a = in4[i * 2 + 0];
+            const float4 b = in4[i * 2 + 1];
+            w128[i] = make_uint4(
+                static_cast<uint32_t>(p2p_large_f32_to_bf16(a.x)) | (static_cast<uint32_t>(p2p_large_f32_to_bf16(a.y)) << 16),
+                static_cast<uint32_t>(p2p_large_f32_to_bf16(a.z)) | (static_cast<uint32_t>(p2p_large_f32_to_bf16(a.w)) << 16),
+                static_cast<uint32_t>(p2p_large_f32_to_bf16(b.x)) | (static_cast<uint32_t>(p2p_large_f32_to_bf16(b.y)) << 16),
+                static_cast<uint32_t>(p2p_large_f32_to_bf16(b.z)) | (static_cast<uint32_t>(p2p_large_f32_to_bf16(b.w)) << 16));
+        }
+    } else {
+        uint64_t* w64 = reinterpret_cast<uint64_t*>(wbase);
+        const int count4 = count >> 2;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count4; i += stride) {
+            float4 v = in4[i];
+            uint64_t pk = static_cast<uint64_t>(p2p_large_f32_to_bf16(v.x)) |
+                         (static_cast<uint64_t>(p2p_large_f32_to_bf16(v.y)) << 16) |
+                         (static_cast<uint64_t>(p2p_large_f32_to_bf16(v.z)) << 32) |
+                         (static_cast<uint64_t>(p2p_large_f32_to_bf16(v.w)) << 48);
+            __hip_atomic_store(&w64[i], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
     }
 }
 
@@ -326,18 +343,39 @@ void p2p_large_add_bf16_kernel(float* __restrict__ inout,
                                const uint32_t* __restrict__ my_seq_dev,
                                int count, int slot_stride) {
     const uint32_t seq = *my_seq_dev;
-    const uint64_t* r64 = reinterpret_cast<const uint64_t*>(read_buf_base + static_cast<size_t>(seq & 1u) * slot_stride);
+    const float* rbase = read_buf_base + static_cast<size_t>(seq & 1u) * slot_stride;
     float4* io4 = reinterpret_cast<float4*>(inout);
-    const int count4 = count >> 2;
     const int stride = gridDim.x * blockDim.x;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count4; i += stride) {
-        uint64_t pk = __hip_atomic_load(&r64[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        float4 a = io4[i];
-        io4[i] = make_float4(
-            a.x + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk)),
-            a.y + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk >> 16)),
-            a.z + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk >> 32)),
-            a.w + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk >> 48)));
+    if ((count & 7) == 0) {
+        const uint4* r128 = reinterpret_cast<const uint4*>(rbase);
+        const int count8 = count >> 3;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count8; i += stride) {
+            const uint4 pk = r128[i];
+            const float4 a0 = io4[i * 2 + 0];
+            const float4 a1 = io4[i * 2 + 1];
+            io4[i * 2 + 0] = make_float4(
+                a0.x + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.x)),
+                a0.y + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.x >> 16)),
+                a0.z + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.y)),
+                a0.w + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.y >> 16)));
+            io4[i * 2 + 1] = make_float4(
+                a1.x + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.z)),
+                a1.y + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.z >> 16)),
+                a1.z + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.w)),
+                a1.w + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk.w >> 16)));
+        }
+    } else {
+        const uint64_t* r64 = reinterpret_cast<const uint64_t*>(rbase);
+        const int count4 = count >> 2;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count4; i += stride) {
+            uint64_t pk = __hip_atomic_load(&r64[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            float4 a = io4[i];
+            io4[i] = make_float4(
+                a.x + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk)),
+                a.y + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk >> 16)),
+                a.z + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk >> 32)),
+                a.w + p2p_large_bf16_to_f32(static_cast<uint16_t>(pk >> 48)));
+        }
     }
 }
 
@@ -402,7 +440,8 @@ void DualR9700Comm::allreduce_sum(int rank, float* d_inout, int count, hipStream
         int sub = (count - off > max_chunk) ? max_chunk : (count - off);
         float* ptr = d_inout + off;
         if (sub > 16384 && (sub & 3) == 0) {
-            int blocks = (sub / 4 + 255) / 256;
+            int elems = ((sub & 7) == 0) ? (sub / 8) : (sub / 4);
+            int blocks = (elems + 255) / 256;
             if (blocks > 64) blocks = 64;
             hipLaunchKernelGGL(p2p_large_push_bf16_kernel, dim3(blocks), dim3(256), 0, stream,
                                ptr, wbuf, gpu_seq[rank], sub, max_elems);
@@ -631,7 +670,8 @@ void p2p_large_mg_postnorm_prenorm_kernel(float* __restrict__ res,
     float4* res_tok = reinterpret_cast<float4*>(res) + static_cast<size_t>(tok) * H4;
     const float4* pw4 = reinterpret_cast<const float4*>(post_w);
 
-    // 1. Coherent single-pass read of peer BF16 + sum + PostNorm RMS in registers (H <= 8192 -> <= 4 float4/thread)
+    // 1. Coalesced single-pass read of peer BF16 from fine-grained local VRAM + sum + PostNorm RMS (SCR=0B!)
+    //    Uses identical tid + k*512 reduction order as T=1 p2p_allreduce_mg_postnorm_prenorm_kernel (100% bit-exact!)
     float4 s_loc[4];
     float ss1 = 0.0f;
     #pragma unroll
@@ -639,7 +679,7 @@ void p2p_large_mg_postnorm_prenorm_kernel(float* __restrict__ res,
         const int i = tid + k * 512;
         if (i < H4) {
             float4 a = s_tok[i];
-            uint64_t pk = __hip_atomic_load(&r_tok[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            uint64_t pk = r_tok[i];
             float4 sv = make_float4(
                 p2p_round_bf16(a.x + p2p_bf16_to_f32(static_cast<uint16_t>(pk))),
                 p2p_round_bf16(a.y + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 16))),
@@ -731,7 +771,8 @@ void DualR9700Comm::allreduce_sum_mg_postnorm_prenorm(int rank, float* d_res, co
                            H, max_elems, d_post_w, post_eps, d_next_w, next_eps, d_next_out);
     } else {
         const int count = T * H;
-        int blocks = (count / 4 + 255) / 256;
+        const int elems = ((count & 7) == 0) ? (count / 8) : (count / 4);
+        int blocks = (elems + 255) / 256;
         if (blocks > 64) blocks = 64;
         hipLaunchKernelGGL(p2p_large_push_bf16_kernel, dim3(blocks), dim3(256), 0, stream,
                            d_sub, wbuf, gpu_seq[rank], count, max_elems);

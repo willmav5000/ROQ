@@ -148,11 +148,13 @@ void launch_mg_dflash_qkv_norm_rope(float* d_qkv,
 
 // 12e. Native gfx1201 BF16->FP32 WMMA Non-Causal Sliding-2048 GQA Attention for DFlash-2 (T_q <= 16, HD=128)
 //      Attends to committed context KVs in [ring_cap] BF16 ring AND all T_q query KVs in d_qkv bidirectionally!
+//      When d_split_scratch != nullptr, uses 128-block Split-K WMMA to saturate all 64 R9700 CUs!
 void launch_mg_dflash_attn_wmma(const float* d_qkv,
                                 const uint16_t* d_k_ring_layer, const uint16_t* d_v_ring_layer,
                                 float* d_out, int ring_cap, int sliding_window,
                                 int T_q, int ctx_len_static, const int32_t* d_ctx_len_ptr,
-                                int local_q, int local_kv, hipStream_t stream);
+                                int local_q, int local_kv, hipStream_t stream,
+                                float* d_split_scratch = nullptr);
 
 // 12f. Exact 2-stage Descending Top-16 Extractor over [M, V_local] (zero expf, 32-block stage1 -> 1-block stage2)
 //      d_blk_vals / d_blk_idx must hold at least M * 32 * 16 elements.
@@ -174,6 +176,27 @@ void launch_mg_dflash2_selector_walk(const int32_t* d_cand_ids,
                                      int32_t* d_draft_tokens,
                                      float* d_realized_scores,
                                      hipStream_t stream);
+
+// 12h. Device-Side TP=2 P2P Top-16 Push (Rank 1, HIP-Graph-safe) + Fused Top-16 Merge & Selector Walk (Rank 0)
+//      Eliminates Rank 1 host sync, CPU merge, and H2D round-trip between draft & selector!
+void launch_mg_dflash2_tp2_push_topk(const float* d_src_vals, const int32_t* d_src_idx,
+                                     float* d_peer_vals_base, int32_t* d_peer_idx_base,
+                                     uint32_t* d_peer_flag, uint32_t* d_my_seq,
+                                     int num_steps, int top_k, int slot_stride,
+                                     hipStream_t stream);
+
+void launch_mg_dflash2_tp2_merge_selector_walk(const float* d_v0, const int32_t* d_i0, int vocab_start0,
+                                               const float* d_peer_v_base, const int32_t* d_peer_i_base, int vocab_start1,
+                                               const uint32_t* d_local_flag, uint32_t* d_my_seq, int slot_stride,
+                                               const float* d_hidden_proj,
+                                               const uint16_t* d_pred_cb, const uint16_t* d_succ_cb,
+                                               int32_t anchor_token,
+                                               int num_steps, int top_k, int rank, int vocab_size,
+                                               float temperature, uint64_t rng_seed,
+                                               int32_t* d_draft_tokens,
+                                               int32_t* d_out_cand_ids,
+                                               float* d_realized_scores,
+                                               hipStream_t stream);
 
 // ============================================================================
 // 13. Batched Speculative DFlash-2 Kernels (B = 1..8 concurrent sequences, SCR=0B)

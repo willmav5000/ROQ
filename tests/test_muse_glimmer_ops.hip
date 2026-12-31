@@ -470,6 +470,18 @@ int main() {
         float err = 0.0f;
         for (size_t i = 0; i < got.size(); ++i) err = std::max(err, std::fabs(got[i] - ref_out[i]));
         check(err < 1.5e-2f, "DFlash-2 Ring Store + QKV Norm/RoPE + Non-Causal SWA WMMA Attn parity", err);
+
+        // 7b. Split-K DFlash-2 WMMA Attention parity (128-block Split-K vs CPU ref!)
+        float* d_df_split = nullptr;
+        ROQ_HIP_CHECK(hipMalloc(&d_df_split, static_cast<size_t>(16) * local_q * 8 * 130 * 4));
+        launch_mg_dflash_attn_wmma(d_qkv, d_kr + layer_off, d_vr + layer_off, d_out,
+                                   ring_cap, sw, T_q, 0, d_pos, local_q, local_kv, stream, d_df_split);
+        ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+        ROQ_HIP_CHECK(hipMemcpy(got.data(), d_out, got.size() * 4, hipMemcpyDeviceToHost));
+        float sk_err = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) sk_err = std::max(sk_err, std::fabs(got[i] - ref_out[i]));
+        check(sk_err < 1.5e-2f, "DFlash-2 Split-K Non-Causal SWA WMMA Attn parity", sk_err);
+        (void)hipFree(d_df_split);
         (void)hipFree(d_ctx_kv); (void)hipFree(d_qkv); (void)hipFree(d_knorms); (void)hipFree(d_qnorm);
         (void)hipFree(d_out); (void)hipFree(d_kr); (void)hipFree(d_vr); (void)hipFree(d_pos);
     }
@@ -509,6 +521,81 @@ int main() {
         check(err < 1.5e-2f, "Target T=16 WMMA FA2 dynamic d_pos_ptr parity", err);
         kv.free_all(0);
         (void)hipFree(dq); (void)hipFree(dwmma); (void)hipFree(dref); (void)hipFree(dpos);
+    }
+
+    // 8B. GQA-16 Packed Split-K FP16->FP32 WMMA: BIT-EXACT (0.000000) T=1 == T=8 == T=16 parity + FP32 reference!
+    {
+        struct Case { const char* name; KVCodec kvc; bool is_local; int cap; int swa; float rope; int pos0; };
+        const Case cases[] = {
+            {"GQA16_SplitK_FP8_SWA_Pow2",   KVCodec::FP8,  true,  128, 64, 500000.0f, 170},
+            {"GQA16_SplitK_FP8_Global",     KVCodec::FP8,  false, 512,  0,      0.0f, 300},
+            {"GQA16_SplitK_BF16_Global",    KVCodec::BF16, false, 512,  0,      0.0f, 300},
+        };
+        const int local_q = 16, local_kv = 1, T16 = 16, T8 = 8;
+        const int stride = (local_q * 2 + local_kv * 2) * 128;
+        float* dsplit = nullptr;
+        ROQ_HIP_CHECK(hipMalloc(&dsplit, static_cast<size_t>(16) * local_q * 64 * 130 * 4));
+        for (const auto& cs : cases) {
+            std::vector<float> qkvg(static_cast<size_t>(cs.pos0 + T16) * stride);
+            for (auto& v : qkvg) v = rbf16(0.25f * dist(rng));
+            MuseGlimmerLayerKVCache kv;
+            kv.allocate(cs.cap, cs.cap, local_kv, cs.is_local, cs.kvc, 0);
+            float *dq, *do1, *do8, *do16, *dref; int32_t *dpos;
+            ROQ_HIP_CHECK(hipMalloc(&dq,   qkvg.size() * 4));
+            ROQ_HIP_CHECK(hipMalloc(&do1,  static_cast<size_t>(T16) * local_q * 128 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&do8,  static_cast<size_t>(T8)  * local_q * 128 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&do16, static_cast<size_t>(T16) * local_q * 128 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dref, static_cast<size_t>(T16) * local_q * 128 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dpos, sizeof(int32_t)));
+            ROQ_HIP_CHECK(hipMemcpy(dq, qkvg.data(), qkvg.size() * 4, hipMemcpyHostToDevice));
+            ROQ_HIP_CHECK(hipMemcpy(dpos, &cs.pos0, sizeof(int32_t), hipMemcpyHostToDevice));
+
+            launch_mg_qkv_prep_and_kv_write(dq, kv, cs.pos0, 0, nullptr, local_q, local_kv, 1e-5f, 3.87f, cs.rope, stream);
+            launch_mg_qkv_prep_and_kv_write(dq + static_cast<size_t>(cs.pos0) * stride, kv, T16, 0, dpos,
+                                            local_q, local_kv, 1e-5f, 3.87f, cs.rope, stream);
+
+            // T=16, T=8, T=1 via GQA-16 Split-K WMMA, and scalar FP32 reference (d_split=nullptr)
+            launch_mg_gqa_attn_gate(dq + static_cast<size_t>(cs.pos0) * stride, kv, do16, dsplit,
+                                    T16, 0, dpos, local_q, local_kv, cs.swa, stream);
+            launch_mg_gqa_attn_gate(dq + static_cast<size_t>(cs.pos0) * stride, kv, do8, dsplit,
+                                    T8, 0, dpos, local_q, local_kv, cs.swa, stream);
+            for (int t = 0; t < T16; ++t) {
+                launch_mg_gqa_attn_gate(dq + static_cast<size_t>(cs.pos0 + t) * stride, kv,
+                                        do1 + static_cast<size_t>(t) * local_q * 128, dsplit,
+                                        1, cs.pos0 + t, nullptr, local_q, local_kv, cs.swa, stream);
+                launch_mg_gqa_attn_gate(dq + static_cast<size_t>(cs.pos0 + t) * stride, kv,
+                                        dref + static_cast<size_t>(t) * local_q * 128, nullptr,
+                                        1, cs.pos0 + t, nullptr, local_q, local_kv, cs.swa, stream);
+            }
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> o1(static_cast<size_t>(T16) * local_q * 128), o8(static_cast<size_t>(T8) * local_q * 128),
+                               o16(o1.size()), oref(o1.size());
+            ROQ_HIP_CHECK(hipMemcpy(o1.data(),   do1,  o1.size() * 4,   hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(o8.data(),   do8,  o8.size() * 4,   hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(o16.data(),  do16, o16.size() * 4,  hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(oref.data(), dref, oref.size() * 4, hipMemcpyDeviceToHost));
+
+            float bit_err16 = 0.0f, bit_err8 = 0.0f, ref_err = 0.0f;
+            for (size_t i = 0; i < o1.size(); ++i) {
+                if (std::memcmp(&o1[i], &o16[i], 4) != 0) bit_err16 = std::max(bit_err16, std::fabs(o1[i] - o16[i]) + 1e-9f);
+                ref_err = std::max(ref_err, std::fabs(o16[i] - oref[i]));
+            }
+            for (size_t i = 0; i < o8.size(); ++i) {
+                if (std::memcmp(&o1[i], &o8[i], 4) != 0) bit_err8 = std::max(bit_err8, std::fabs(o1[i] - o8[i]) + 1e-9f);
+            }
+            char lbl[128];
+            snprintf(lbl, sizeof(lbl), "%s bit-exact T=1==T=16", cs.name);
+            check(bit_err16 == 0.0f, lbl, bit_err16);
+            snprintf(lbl, sizeof(lbl), "%s bit-exact T=1==T=8", cs.name);
+            check(bit_err8 == 0.0f, lbl, bit_err8);
+            snprintf(lbl, sizeof(lbl), "%s vs FP32 ref", cs.name);
+            check(ref_err < 1e-2f, lbl, ref_err);
+
+            kv.free_all(0);
+            (void)hipFree(dq); (void)hipFree(do1); (void)hipFree(do8); (void)hipFree(do16);
+            (void)hipFree(dref); (void)hipFree(dpos);
+        }
+        (void)hipFree(dsplit);
     }
 
     // 9. Exact Top-16 Extractor + Single-Launch 512-Thread Rank-256 Sequential 15-Step Candidate Selector Walk
