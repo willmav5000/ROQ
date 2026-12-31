@@ -29,7 +29,8 @@ def load_eval_matrix():
         ("ultra", "ROQ-Ultra",     "2.52 bpw · 17.92 GB",   17.92,  2.52, "#8b5cf6"),
     ]
     data = {k: json.loads((BENCH / f"qwen4_{k}_eval.json").read_text()) for k, *_ in specs}
-    suites = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025", "tools"]
+    suites5 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025"]
+    suites = suites5 + ["tools"]
     ref_ids = {s: {d["id"] for d in data["bf16"]["suites"][s]["details"]} for s in suites}
 
     rows = []
@@ -38,6 +39,7 @@ def load_eval_matrix():
         scores = {}
         tot_tok = 0
         tot_s = 0.0
+        p5 = t5 = 0
         for s in suites:
             matched = [d for d in ms[s]["details"] if d["id"] in ref_ids[s]]
             p = sum(1 for d in matched if d["passed"])
@@ -45,10 +47,15 @@ def load_eval_matrix():
             scores[s] = (p, n, 100.0 * p / n)
             tot_tok += ms[s]["total_tokens"]
             tot_s += ms[s]["elapsed_s"]
+            if s != "tools":
+                p5 += p
+                t5 += n
+        mean5_pct = sum(scores[s][2] for s in suites5) / len(suites5)
         mean_pct = sum(scores[s][2] for s in suites) / len(suites)
         rows.append({
             "key": key, "name": name, "sub": sub, "gb": gb, "bpw": bpw,
-            "color": color, "scores": scores, "mean": mean_pct,
+            "color": color, "scores": scores, "mean": mean5_pct, "mean6": mean_pct,
+            "pooled5": 100.0 * p5 / max(1, t5),
             "agg_tps": tot_tok / max(0.1, tot_s),
         })
     return rows
@@ -91,8 +98,8 @@ def make_capability_chart(rows):
         ("mmlu_pro",     "MMLU-Pro (50)"),
         ("gpqa_diamond", "GPQA-Diamond (20)"),
         ("aime2025",     "AIME 2025 (10)"),
-        ("tools",        "Tool-Calling (6)"),
-        ("mean",         "6-Suite Mean"),
+        ("mean",         "5-Suite Mean"),
+        ("tools",        "Tools (6)*"),
     ]
     bf16 = rows[0]
     rmax = rows[1]
@@ -123,7 +130,7 @@ def make_capability_chart(rows):
 
     # 4 KPI Cards
     kpis = [
-        ("ROQ-MAX 6-SUITE MEAN", f"{rmax['mean']:.2f}%", f"vs {bf16['mean']:.2f}% BF16 ({rmax['mean']-bf16['mean']:+.2f} pt)", True),
+        ("ROQ-MAX 5-SUITE RAW", f"{rmax['mean']:.1f}%", f"vs {bf16['mean']:.1f}% BF16 · {rmax['pooled5']:.1f}% pooled", True),
         ("COMPRESSION (MAX / ULTRA)", "3.80× / 6.34×", "29.94 GB (4.21 bpw) · 17.92 GB (2.52 bpw)", False),
         ("LIVE BATCHED SPEEDUP", f"{rmax['agg_tps']/bf16['agg_tps']:.1f}× Faster", f"{rmax['agg_tps']:.1f} vs {bf16['agg_tps']:.1f} tok/s (BF16)", False),
         ("MTP-3 SINGLE-STREAM", "209–226 tok/s", "91% MTP accept on ROQ-Max · Full 1M ctx", False),
@@ -166,9 +173,11 @@ def make_capability_chart(rows):
 
     for gi, (sk, slbl) in enumerate(suites):
         gx = px0 + gi * grp_w + (grp_w - total_bw) / 2.0
-        # Subtle highlight behind 6-Suite Mean
         if sk == "mean":
             svg.append(f'<rect x="{px0 + gi * grp_w + 4:.1f}" y="{py0}" width="{grp_w - 8:.1f}" height="{ph}" fill="#fef2f2" opacity="0.65"/>')
+        if sk == "tools":
+            dx_sep = px0 + gi * grp_w
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{py0}" x2="{dx_sep:.1f}" y2="{py0+ph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         for ri, r in enumerate(rows):
             val = r["mean"] if sk == "mean" else r["scores"][sk][2]
             bh = (val / 100.0) * ph
@@ -180,7 +189,7 @@ def make_capability_chart(rows):
         tx = px0 + gi * grp_w + grp_w / 2.0
         svg.append(f'<text x="{tx:.1f}" y="{py0 + ph + 24}" text-anchor="middle" class="cat">{esc(slbl)}</text>')
 
-    svg.append(f'<text x="36" y="{H-18}" class="foot">Reference: Qwen/Qwen4-35B-A3B BF16 (113.65 GB) · Official Qwen4 tokenizer &amp; chat encoding · Temp 0.0 · 2× AMD R9700</text>')
+    svg.append(f'<text x="36" y="{H-18}" class="foot">Ref: Qwen4-35B-A3B BF16 (113.65 GB) · Raw acc (truncations = wrong) · *Tools (6) excl. from 5-suite mean</text>')
     svg.append(f'<text x="{W-36}" y="{H-18}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "qwen4_capability_vs_bf16.svg").write_text("\n".join(svg))
@@ -322,10 +331,10 @@ def make_frontier_chart(rows):
         '<text x="36" y="62" class="title">Compression vs Accuracy &amp; Live Decode Throughput vs Original BF16</text>',
     ]
 
-    # Left panel: Size (GB) vs 6-Suite Mean Accuracy (%)
+    # Left panel: Size (GB) vs 5-Suite Raw Accuracy (%)
     lx0, ly0, lw, lh = 36, 84, 510, 356
     svg.append(f'<rect x="{lx0}" y="{ly0}" width="{lw}" height="{lh}" class="card"/>')
-    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Footprint (GB) vs 6-Suite Mean Accuracy (%)</text>')
+    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Footprint (GB) vs 5-Suite Raw Accuracy (%, 180 Tasks)</text>')
 
     px0, py0, pw, ph = lx0 + 58, ly0 + 48, lw - 84, 256
     for yv in [70, 75, 80, 85, 90, 95]:
@@ -380,7 +389,7 @@ def make_frontier_chart(rows):
         svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w:.1f}" height="20" rx="4" fill="{col}"/>')
         svg.append(f'<text x="{bx0+w+6:.1f}" y="{y+16}" class="lbl">{tps:.1f}</text>')
 
-    svg.append(f'<text x="36" y="{H-16}" class="foot">ROQ-Max (4.21 bpw · 29.94 GB): 3.80× smaller · 5.0× faster batched (227.3 vs 45.5 tok/s) · +1.50 pt vs BF16</text>')
+    svg.append(f'<text x="36" y="{H-16}" class="foot">ROQ-Max (29.94 GB): 3.80× smaller · 5.0× faster batched · 87.4% vs 85.6% BF16 5-suite raw (89.4% vs 90.0% pooled)</text>')
     svg.append(f'<text x="{W-36}" y="{H-16}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "qwen4_size_speed_quality.svg").write_text("\n".join(svg))
@@ -395,7 +404,8 @@ def load_mistral5_eval_matrix():
         ("ultra",  "ROQ-Ultra",       "2.53 bpw · 31.21 GB", 31.21, 2.53, "#8b5cf6"),
     ]
     data = {k: json.loads((BENCH / f"mistral5_{k}_eval.json").read_text()) for k, *_ in specs}
-    suites = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025", "tools"]
+    suites5 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025"]
+    suites = suites5 + ["tools"]
     rows = []
     for key, name, sub, gb, bpw, color in specs:
         ms = data[key]["suites"]
@@ -403,18 +413,24 @@ def load_mistral5_eval_matrix():
         fin_scores = {}
         tot_tok = 0
         tot_s = 0.0
+        p5 = t5 = 0
         for s in suites:
             sv = ms[s]
             scores[s] = (sv["passed"], sv["total"], sv["accuracy_pct"])
             fin_scores[s] = (sv["finished_passed"], sv["finished"], sv["finished_accuracy_pct"])
             tot_tok += sv["total_tokens"]
             tot_s += sv["elapsed_s"]
+            if s != "tools":
+                p5 += sv["passed"]
+                t5 += sv["total"]
+        mean5_pct = sum(scores[s][2] for s in suites5) / len(suites5)
         mean_pct = sum(scores[s][2] for s in suites) / len(suites)
         fin_mean = sum(fin_scores[s][2] for s in suites) / len(suites)
         rows.append({
             "key": key, "name": name, "sub": sub, "gb": gb, "bpw": bpw,
             "color": color, "scores": scores, "fin_scores": fin_scores,
-            "mean": mean_pct, "fin_mean": fin_mean,
+            "mean": mean5_pct, "mean6": mean_pct, "fin_mean": fin_mean,
+            "pooled5": 100.0 * p5 / max(1, t5),
             "agg_tps": tot_tok / max(0.1, tot_s),
         })
     return rows
@@ -457,8 +473,8 @@ def make_mistral5_capability_chart(rows):
         ("mmlu_pro",     "MMLU-Pro (50)"),
         ("gpqa_diamond", "GPQA-Diamond (20)"),
         ("aime2025",     "AIME 2025 (10)"),
-        ("tools",        "Tool-Calling (6)"),
-        ("mean",         "6-Suite Mean"),
+        ("mean",         "5-Suite Mean"),
+        ("tools",        "Tools (6)*"),
     ]
     nat = rows[0]
     rmax = rows[1]
@@ -489,8 +505,8 @@ def make_mistral5_capability_chart(rows):
     ]
 
     kpis = [
-        ("ROQ-PRO RAW MEAN", f"{rpro['mean']:.2f}%", f"vs {nat['mean']:.2f}% Native ({rpro['mean']-nat['mean']:+.2f} pt) · 100% GPQA", True),
-        ("ROQ-MAX FINISHED ACC", f"{rmax['fin_mean']:.2f}%", f"vs {nat['fin_mean']:.2f}% Native ({rmax['fin_mean']-nat['fin_mean']:+.2f} pt) · 0.007 KL", False),
+        ("ROQ-MAX 5-SUITE RAW", f"{rmax['mean']:.1f}%", f"{rmax['pooled5']:.1f}% pooled (tie vs Native) · 0.007 KL", True),
+        ("ROQ-PRO 5-SUITE RAW", f"{rpro['mean']:.1f}%", f"vs {nat['mean']:.1f}% Native · {rpro['pooled5']:.1f}% pooled · 0.025 KL", False),
         ("FOOTPRINT (TURBO / ULTRA)", "34.7 / 29.1 GiB", "Turbo < OXIL 34.9 GiB · Ultra fits 1× 32GB R9700", False),
         ("LIVE BATCHED SPEED", "822.3 tok/s", "B=32 Ultra · 120.5 Raw / 143.6 MTP-2 · Full 1M ctx", False),
     ]
@@ -531,18 +547,21 @@ def make_mistral5_capability_chart(rows):
         gx = px0 + gi * grp_w + (grp_w - total_bw) / 2.0
         if sk == "mean":
             svg.append(f'<rect x="{px0 + gi * grp_w + 4:.1f}" y="{py0}" width="{grp_w - 8:.1f}" height="{ph}" fill="#fef2f2" opacity="0.65"/>')
+        if sk == "tools":
+            dx_sep = px0 + gi * grp_w
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{py0}" x2="{dx_sep:.1f}" y2="{py0+ph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         for ri, r in enumerate(rows):
             val = r["mean"] if sk == "mean" else r["scores"][sk][2]
             bh = (val / 100.0) * ph
             bx = gx + ri * (bar_w + gap)
             by = py0 + ph - bh
             svg.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w}" height="{bh:.1f}" rx="3" fill="{r["color"]}"/>')
-            if ri in (0, 2) or sk == "mean":
+            if ri in (0, 1) or sk == "mean":
                 svg.append(f'<text x="{bx + bar_w/2:.1f}" y="{by - 5:.1f}" text-anchor="middle" class="val">{val:.0f}</text>')
         tx = px0 + gi * grp_w + grp_w / 2.0
         svg.append(f'<text x="{tx:.1f}" y="{py0 + ph + 24}" text-anchor="middle" class="cat">{esc(slbl)}</text>')
 
-    svg.append(f'<text x="36" y="{H-18}" class="foot">Reference: mistralai/NemoChonk-Nano-95B-A7B-Preview (59.98 GB Lang+MTP / 63.29 GB total) · Tekken v15 · Temp 0.0 · 2× AMD R9700</text>')
+    svg.append(f'<text x="36" y="{H-18}" class="foot">Ref: NemoChonk-Nano-95B (59.98 GB) · Raw acc (truncations = wrong) · *Tools (6) excl. from 5-suite mean</text>')
     svg.append(f'<text x="{W-36}" y="{H-18}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "mistral5_capability_vs_native.svg").write_text("\n".join(svg))
@@ -679,16 +698,16 @@ def make_mistral5_frontier_chart(rows):
         '</style></defs>',
         f'<rect width="{W}" height="{H}" class="bg"/>',
         '<text x="36" y="34" class="eyebrow">ROQ · MISTRAL-5 NANO 95B-A7B SIZE, QUALITY &amp; THROUGHPUT FRONTIER (AMD R9700)</text>',
-        '<text x="36" y="62" class="title">Compression vs Finished-Only Accuracy &amp; Live Throughput on 1× and 2× AMD R9700</text>',
+        '<text x="36" y="62" class="title">Compression vs Raw 5-Suite Accuracy &amp; Live Throughput on 1× and 2× AMD R9700</text>',
     ]
 
     lx0, ly0, lw, lh = 36, 84, 510, 356
     svg.append(f'<rect x="{lx0}" y="{ly0}" width="{lw}" height="{lh}" class="card"/>')
-    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Size (GB) vs 6-Suite Finished-Only Accuracy (%)</text>')
+    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Size (GB) vs 5-Suite Raw Accuracy (%, 180 Tasks)</text>')
 
     px0, py0, pw, ph = lx0 + 58, ly0 + 48, lw - 84, 256
-    for yv in [80, 84, 88, 92, 96]:
-        y = py0 + ph - ((yv - 80) / 16.0) * ph
+    for yv in [78, 82, 86, 90, 94]:
+        y = py0 + ph - ((yv - 78) / 16.0) * ph
         svg.append(f'<line x1="{px0}" y1="{y:.1f}" x2="{px0+pw}" y2="{y:.1f}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{px0-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{yv}%</text>')
     for xv in [25, 35, 45, 55, 65]:
@@ -696,23 +715,23 @@ def make_mistral5_frontier_chart(rows):
         svg.append(f'<line x1="{x:.1f}" y1="{py0}" x2="{x:.1f}" y2="{py0+ph}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{x:.1f}" y="{py0+ph+18}" text-anchor="middle" class="axis">{xv} GB</text>')
 
-    nat_y = py0 + ph - ((rows[0]["fin_mean"] - 80) / 16.0) * ph
+    nat_y = py0 + ph - ((rows[0]["mean"] - 78) / 16.0) * ph
     svg.append(f'<line x1="{px0}" y1="{nat_y:.1f}" x2="{px0+pw}" y2="{nat_y:.1f}" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>')
 
     offsets = {
-        "native": (-120, 18),
-        "max":    (-135, -18),
-        "pro":    (-128, 16),
-        "turbo":  (12, -10),
-        "ultra":  (12, 4),
+        "native": (-134, -20),
+        "max":    (-134, 16),
+        "pro":    (-128, -4),
+        "turbo":  (12, -16),
+        "ultra":  (12, 12),
     }
     for r in rows:
         x = px0 + ((r["gb"] - 25) / 40.0) * pw
-        y = py0 + ph - ((r["fin_mean"] - 80) / 16.0) * ph
+        y = py0 + ph - ((r["mean"] - 78) / 16.0) * ph
         rad = 9 if r["key"] in ("max", "pro") else 7
         svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rad}" fill="{r["color"]}" stroke="#ffffff" stroke-width="2"/>')
         dx, dy = offsets[r["key"]]
-        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["fin_mean"]:.1f}%)</text>')
+        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["mean"]:.1f}%)</text>')
         svg.append(f'<text x="{x+dx:.1f}" y="{y+dy+13:.1f}" class="sub">{esc(r["sub"])}</text>')
 
     rx0, ry0, rw, rh = 566, 84, 518, 356
@@ -737,7 +756,7 @@ def make_mistral5_frontier_chart(rows):
         svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w:.1f}" height="20" rx="4" fill="{col}"/>')
         svg.append(f'<text x="{bx0+w+6:.1f}" y="{y+16}" class="lbl">{tps:.1f}</text>')
 
-    svg.append(f'<text x="36" y="{H-16}" class="foot">ROQ-Max (0.00699 KL · 100% Top-5) · ROQ-Pro (+2.00 pt raw vs Native) · ROQ-Ultra (1× 32GB R9700 @ 97.1 tok/s · 2× B=32 @ 822.3 tok/s)</text>')
+    svg.append(f'<text x="36" y="{H-16}" class="foot">ROQ-Max (0.00699 KL · 100% T5 · 90.0% pooled raw) · ROQ-Ultra (1× R9700 @ 97.1 tok/s · 2× B=32 @ 822.3)</text>')
     svg.append(f'<text x="{W-36}" y="{H-16}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "mistral5_size_speed_quality.svg").write_text("\n".join(svg))
@@ -752,7 +771,8 @@ def load_inkling2_eval_matrix():
         ("ultra",  "ROQ-Ultra",       "2.72 bpw · 8.85 GB",   8.85, 2.72, "#8b5cf6"),
     ]
     data = {k: json.loads((BENCH / f"inkling2_{k}_eval.json").read_text()) for k, *_ in specs}
-    suites = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025", "tools"]
+    suites5 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025"]
+    suites = suites5 + ["tools"]
     rows = []
     for key, name, sub, gb, bpw, color in specs:
         ms = data[key]["suites"]
@@ -760,18 +780,24 @@ def load_inkling2_eval_matrix():
         fin_scores = {}
         tot_tok = 0
         tot_s = 0.0
+        p5 = t5 = 0
         for s in suites:
             sv = ms[s]
             scores[s] = (sv["passed"], sv["total"], sv["accuracy_pct"])
             fin_scores[s] = (sv["finished_passed"], sv["finished"], sv["finished_accuracy_pct"])
             tot_tok += sv["total_tokens"]
             tot_s += sv["elapsed_s"]
+            if s != "tools":
+                p5 += sv["passed"]
+                t5 += sv["total"]
+        mean5_pct = sum(scores[s][2] for s in suites5) / len(suites5)
         mean_pct = sum(scores[s][2] for s in suites) / len(suites)
         fin_mean = sum(fin_scores[s][2] for s in suites) / len(suites)
         rows.append({
             "key": key, "name": name, "sub": sub, "gb": gb, "bpw": bpw,
             "color": color, "scores": scores, "fin_scores": fin_scores,
-            "mean": mean_pct, "fin_mean": fin_mean,
+            "mean": mean5_pct, "mean6": mean_pct, "fin_mean": fin_mean,
+            "pooled5": 100.0 * p5 / max(1, t5),
             "agg_tps": tot_tok / max(0.1, tot_s),
         })
     return rows
@@ -814,8 +840,8 @@ def make_inkling2_capability_chart(rows):
         ("mmlu_pro",     "MMLU-Pro (50)"),
         ("gpqa_diamond", "GPQA-Diamond (20)"),
         ("aime2025",     "AIME 2025 (10)"),
-        ("tools",        "Tool-Calling (6)"),
-        ("mean",         "6-Suite Mean"),
+        ("mean",         "5-Suite Mean"),
+        ("tools",        "Tools (6)*"),
     ]
     nat = rows[0]
     rmax = rows[1]
@@ -846,8 +872,8 @@ def make_inkling2_capability_chart(rows):
     ]
 
     kpis = [
-        ("ROQ-MAX FINISHED ACC", f"{rmax['fin_mean']:.2f}%", f"vs {nat['fin_mean']:.2f}% Native ({rmax['fin_mean']-nat['fin_mean']:+.2f} pt) · 85% GPQA", True),
-        ("ROQ-ULTRA (8.85 GB)", f"{rult['fin_mean']:.2f}%", f"2.21× smaller · 100% GSM8K/AIME/HE fin", False),
+        ("ROQ-MAX 5-SUITE RAW", f"{rmax['mean']:.1f}%", f"vs {nat['mean']:.1f}% Native ({rmax['mean']-nat['mean']:+.1f} pt) · 0.0042 KL", True),
+        ("ROQ-ULTRA (8.85 GB)", f"{rult['mean']:.1f}%", f"2.21× smaller · {rult['pooled5']:.1f}% pooled raw (141/180)", False),
         ("FOOTPRINT (PRO / ULTRA)", "14.3 / 8.85 GB", "Pro fits 1M ctx on 1× 32GB · Ultra < 9GB", False),
         ("LIVE BATCHED SPEED", "413.2 tok/s", "B=32 Ultra · 96.3 TP=2 / 84.4 TP=1 · 1M ctx", False),
     ]
@@ -888,6 +914,9 @@ def make_inkling2_capability_chart(rows):
         gx = px0 + gi * grp_w + (grp_w - total_bw) / 2.0
         if sk == "mean":
             svg.append(f'<rect x="{px0 + gi * grp_w + 4:.1f}" y="{py0}" width="{grp_w - 8:.1f}" height="{ph}" fill="#fef2f2" opacity="0.65"/>')
+        if sk == "tools":
+            dx_sep = px0 + gi * grp_w
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{py0}" x2="{dx_sep:.1f}" y2="{py0+ph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         for ri, r in enumerate(rows):
             val = r["mean"] if sk == "mean" else r["scores"][sk][2]
             bh = (val / 100.0) * ph
@@ -899,7 +928,7 @@ def make_inkling2_capability_chart(rows):
         tx = px0 + gi * grp_w + grp_w / 2.0
         svg.append(f'<text x="{tx:.1f}" y="{py0 + ph + 24}" text-anchor="middle" class="cat">{esc(slbl)}</text>')
 
-    svg.append(f'<text x="36" y="{H-18}" class="foot">Reference: thinkingmachines/Inkling-2-Mini (18.85 GB LLM / 19.53 GB total) · Exact o200k_base · Effort=low · 2× AMD R9700</text>')
+    svg.append(f'<text x="36" y="{H-18}" class="foot">Ref: Inkling-2-Mini (18.85 GB) · Raw acc (truncations = wrong) · *Tools (6) excl. from 5-suite mean</text>')
     svg.append(f'<text x="{W-36}" y="{H-18}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "inkling2_capability_vs_native.svg").write_text("\n".join(svg))
@@ -1036,16 +1065,16 @@ def make_inkling2_frontier_chart(rows):
         '</style></defs>',
         f'<rect width="{W}" height="{H}" class="bg"/>',
         '<text x="36" y="34" class="eyebrow">ROQ · INKLING-2-MINI SIZE, QUALITY &amp; THROUGHPUT FRONTIER (AMD R9700)</text>',
-        '<text x="36" y="62" class="title">Compression vs Finished-Only Accuracy &amp; Live Throughput on 1× and 2× AMD R9700</text>',
+        '<text x="36" y="62" class="title">Compression vs Raw 5-Suite Accuracy &amp; Live Throughput on 1× and 2× AMD R9700</text>',
     ]
 
     lx0, ly0, lw, lh = 36, 84, 510, 356
     svg.append(f'<rect x="{lx0}" y="{ly0}" width="{lw}" height="{lh}" class="card"/>')
-    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Size (GB) vs 6-Suite Finished-Only Accuracy (%)</text>')
+    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Size (GB) vs 5-Suite Raw Accuracy (%, 180 Tasks)</text>')
 
     px0, py0, pw, ph = lx0 + 58, ly0 + 48, lw - 84, 256
-    for yv in [76, 80, 84, 88, 92]:
-        y = py0 + ph - ((yv - 76) / 16.0) * ph
+    for yv in [74, 78, 82, 86, 90]:
+        y = py0 + ph - ((yv - 74) / 16.0) * ph
         svg.append(f'<line x1="{px0}" y1="{y:.1f}" x2="{px0+pw}" y2="{y:.1f}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{px0-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{yv}%</text>')
     for xv in [6, 10, 14, 18, 22]:
@@ -1053,23 +1082,23 @@ def make_inkling2_frontier_chart(rows):
         svg.append(f'<line x1="{x:.1f}" y1="{py0}" x2="{x:.1f}" y2="{py0+ph}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{x:.1f}" y="{py0+ph+18}" text-anchor="middle" class="axis">{xv} GB</text>')
 
-    nat_y = py0 + ph - ((rows[0]["fin_mean"] - 76) / 16.0) * ph
+    nat_y = py0 + ph - ((rows[0]["mean"] - 74) / 16.0) * ph
     svg.append(f'<line x1="{px0}" y1="{nat_y:.1f}" x2="{px0+pw}" y2="{nat_y:.1f}" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>')
 
     offsets = {
-        "native": (-126, -18),
-        "max":    (-134, 16),
+        "native": (-134, -22),
+        "max":    (-134, -4),
         "pro":    (12, 4),
-        "turbo":  (12, 4),
-        "ultra":  (12, -10),
+        "turbo":  (12, -8),
+        "ultra":  (12, 8),
     }
     for r in rows:
         x = px0 + ((r["gb"] - 6) / 16.0) * pw
-        y = py0 + ph - ((r["fin_mean"] - 76) / 16.0) * ph
+        y = py0 + ph - ((r["mean"] - 74) / 16.0) * ph
         rad = 9 if r["key"] in ("max", "ultra") else 7
         svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rad}" fill="{r["color"]}" stroke="#ffffff" stroke-width="2"/>')
         dx, dy = offsets[r["key"]]
-        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["fin_mean"]:.1f}%)</text>')
+        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["mean"]:.1f}%)</text>')
         svg.append(f'<text x="{x+dx:.1f}" y="{y+dy+13:.1f}" class="sub">{esc(r["sub"])}</text>')
 
     rx0, ry0, rw, rh = 566, 84, 518, 356
@@ -1094,7 +1123,7 @@ def make_inkling2_frontier_chart(rows):
         svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w:.1f}" height="20" rx="4" fill="{col}"/>')
         svg.append(f'<text x="{bx0+w+6:.1f}" y="{y+16}" class="lbl">{tps:.1f}</text>')
 
-    svg.append(f'<text x="36" y="{H-16}" class="foot">ROQ-Max (0.00423 KL · 100% Top-5 · 87.75% fin) · ROQ-Ultra (8.85 GB · 85.88% fin · 84.4 TP=1 / 96.3 TP=2 / 413.2 B=32)</text>')
+    svg.append(f'<text x="36" y="{H-16}" class="foot">ROQ-Max (0.00423 KL · 100% Top-5 · 85.4% raw) · ROQ-Ultra (8.85 GB · 77.0% raw · 84.4 TP=1 / 96.3 TP=2 / 413.2 B=32)</text>')
     svg.append(f'<text x="{W-36}" y="{H-16}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "inkling2_size_speed_quality.svg").write_text("\n".join(svg))
@@ -1108,8 +1137,10 @@ def load_flash422b_eval_matrix():
         ("ultra",  "ROQ-Ultra (0 RAM)","1.09 bpw · 57.73 GB",  57.73, 1.09, "#8b5cf6"),
     ]
     data = {k: json.loads((BENCH / f"mistral5_flash_422b_{k}_eval.json").read_text()) for k, *_ in specs4}
-    suites4 = ["humaneval", "gsm8k", "mmlu_pro", "tools"]
-    suites6 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025", "tools"]
+    suites3 = ["humaneval", "gsm8k", "mmlu_pro"]
+    suites4 = suites3 + ["tools"]
+    suites5 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025"]
+    suites6 = suites5 + ["tools"]
     ref_ids4 = {s: {d["id"] for d in data["native"]["suites"][s]["details"]} for s in suites4}
     rows = []
     for key, name, sub, gb, bpw, color in specs4:
@@ -1119,18 +1150,21 @@ def load_flash422b_eval_matrix():
             matched = [d for d in ms[s]["details"] if d["id"] in ref_ids4[s]]
             p = sum(1 for d in matched if d["passed"])
             scores4[s] = (p, len(matched), 100.0 * p / len(matched))
+        mean3 = sum(scores4[s][2] for s in suites3) / len(suites3)
         mean4 = sum(scores4[s][2] for s in suites4) / len(suites4)
+        mean5 = None
         mean6 = None
         if all(s in ms for s in suites6):
             for s in suites6:
                 det = ms[s]["details"]
                 p = sum(1 for d in det if d["passed"])
                 scores6[s] = (p, len(det), 100.0 * p / len(det))
+            mean5 = sum(scores6[s][2] for s in suites5) / len(suites5)
             mean6 = sum(scores6[s][2] for s in suites6) / len(suites6)
         rows.append({
             "key": key, "name": name, "sub": sub, "gb": gb, "bpw": bpw,
-            "color": color, "scores4": scores4, "mean4": mean4,
-            "scores6": scores6, "mean6": mean6,
+            "color": color, "scores4": scores4, "mean3": mean3, "mean4": mean4,
+            "scores6": scores6, "mean5": mean5, "mean6": mean6,
         })
     return rows
 
@@ -1166,8 +1200,8 @@ def load_flash422b_kl():
 def make_flash422b_capability_chart(rows):
     W, H = 1120, 660
     nat, pro, turbo, ultra = rows[0], rows[1], rows[2], rows[3]
-    ret_ultra = 100.0 * ultra["mean4"] / nat["mean4"]
-    ret_turbo = 100.0 * turbo["mean4"] / nat["mean4"]
+    ret_ultra = 100.0 * ultra["mean3"] / nat["mean3"]
+    ret_turbo = 100.0 * turbo["mean3"] / nat["mean3"]
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
         '<defs><style>',
@@ -1193,10 +1227,10 @@ def make_flash422b_capability_chart(rows):
         '<text x="36" y="86" class="subtitle">ROQ-QT v2 (20-iter VEM + WAVA) + ReLU² Cauchy-Schwarz + Step-128 H_z GPTQ + 16.26% Dead-Neuron Compaction · 2× AMD R9700</text>',
     ]
     kpis = [
-        ("PURE-VRAM ULTRA (0 GB RAM)", f"{ret_ultra:.1f}%", f"{ultra['mean4']:.1f}% vs {nat['mean4']:.1f}% Native (53.8 GiB)", True),
-        ("ULTRA 6-SUITE (186 TASKS)",  f"{ultra['mean6']:.1f}%", f"96% HE · 100% Tools · 100% Fin AIME · 85% GPQA", False),
-        ("ROQ-TURBO (81.6 GiB)",       f"{turbo['mean6']:.1f}%", f"100% HumanEval · 98% GSM8K · 13.6 GiB &lt; EXL3", False),
-        ("PURE-VRAM COMPRESSION",      "4.47×", f"258.26 GB → 57.73 GB (1.09 bpw · 58.3 tok/s)", False),
+        ("PURE-VRAM ULTRA (0 GB RAM)", f"{ret_ultra:.1f}%", f"{ultra['mean3']:.1f}% vs {nat['mean3']:.1f}% Native · 53.8 GiB", True),
+        ("ULTRA 5-SUITE RAW (180)",    f"{ultra['mean5']:.1f}%", f"96% HE · 92% GSM · 85% GPQA · 80% AIME", False),
+        ("ROQ-TURBO 5-SUITE RAW",      f"{turbo['mean5']:.1f}%", f"100% HE · 98% GSM · 90% GPQA · 80% AIME", False),
+        ("PURE-VRAM COMPRESSION",      "4.47×", f"258.26 → 57.73 GB (1.09 bpw · 58.3 tok/s)", False),
     ]
     for idx, (lbl, val, sub, red) in enumerate(kpis):
         x = 36 + idx * 268
@@ -1221,13 +1255,18 @@ def make_flash422b_capability_chart(rows):
         svg.append(f'<line x1="{px}" y1="{y:.1f}" x2="{px+pw}" y2="{y:.1f}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{px-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{pct}%</text>')
 
-    cats4 = [("humaneval", "HumanEval"), ("gsm8k", "GSM8K"), ("mmlu_pro", "MMLU-Pro"), ("tools", "Tools"), ("mean4", "4-Suite Mean")]
+    cats4 = [("humaneval", "HumanEval"), ("gsm8k", "GSM8K"), ("mmlu_pro", "MMLU-Pro"), ("mean3", "3-Suite Mean"), ("tools", "Tools (6)*")]
     gw = pw / len(cats4)
     bw = 18
     for ci, (ck, clbl) in enumerate(cats4):
         cx = px + ci * gw + (gw - len(rows) * (bw + 3)) / 2
+        if ck == "mean3":
+            svg.append(f'<rect x="{px + ci * gw + 2:.1f}" y="{py}" width="{gw - 4:.1f}" height="{ph}" fill="#fef2f2" opacity="0.65"/>')
+        if ck == "tools":
+            dx_sep = px + ci * gw
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{py}" x2="{dx_sep:.1f}" y2="{py+ph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         for ri, r in enumerate(rows):
-            v = r["mean4"] if ck == "mean4" else r["scores4"][ck][2]
+            v = r["mean3"] if ck == "mean3" else r["scores4"][ck][2]
             bh = (v / 100.0) * ph
             bx = cx + ri * (bw + 3)
             by = py + ph - bh
@@ -1235,15 +1274,15 @@ def make_flash422b_capability_chart(rows):
             svg.append(f'<text x="{bx+bw/2:.1f}" y="{by-4:.1f}" text-anchor="middle" class="val">{v:.0f}</text>')
         svg.append(f'<text x="{px + ci * gw + gw/2:.1f}" y="{py+ph+22}" text-anchor="middle" class="cat">{clbl}</text>')
 
-    # Right panel: Full 6-Suite (186 tasks) ROQ-Turbo vs Pure-VRAM ROQ-Ultra
+    # Right panel: Full 5-Suite + Tools (186 tasks) ROQ-Turbo vs Pure-VRAM ROQ-Ultra
     rx, ry, rw, rh = 614, 200, 470, 412
     svg.append(f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" class="card"/>')
-    svg.append(f'<text x="{rx+18}" y="{ry+26}" class="ptitle">Full 6-Suite Matched (186 Tasks): Turbo vs Pure-VRAM Ultra</text>')
+    svg.append(f'<text x="{rx+18}" y="{ry+26}" class="ptitle">Full 5-Suite Raw (180 Tasks) + Tools*: Turbo vs Ultra</text>')
     for idx, r in enumerate([turbo, ultra]):
         gx = rx + 18
         gy = ry + 42 + idx * 18
         svg.append(f'<rect x="{gx}" y="{gy}" width="11" height="11" rx="2" fill="{r["color"]}"/>')
-        svg.append(f'<text x="{gx+16}" y="{gy+10}" class="leg">{esc(r["name"])} — {esc(r["sub"])} (Mean {r["mean6"]:.2f}%)</text>')
+        svg.append(f'<text x="{gx+16}" y="{gy+10}" class="leg">{esc(r["name"])} — {esc(r["sub"])} (5-Suite {r["mean5"]:.1f}%)</text>')
 
     rpx, rpy, rpw, rph = rx + 44, ry + 92, rw - 60, 272
     for pct in [0, 25, 50, 75, 100]:
@@ -1251,13 +1290,18 @@ def make_flash422b_capability_chart(rows):
         svg.append(f'<line x1="{rpx}" y1="{y:.1f}" x2="{rpx+rpw}" y2="{y:.1f}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{rpx-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{pct}%</text>')
 
-    cats6 = [("humaneval", "HE"), ("gsm8k", "GSM8K"), ("mmlu_pro", "MMLU"), ("gpqa_diamond", "GPQA"), ("aime2025", "AIME25"), ("tools", "Tools"), ("mean6", "Mean")]
+    cats6 = [("humaneval", "HE"), ("gsm8k", "GSM8K"), ("mmlu_pro", "MMLU"), ("gpqa_diamond", "GPQA"), ("aime2025", "AIME25"), ("mean5", "5-Mean"), ("tools", "Tools*")]
     rgw = rpw / len(cats6)
     rbw = 20
     for ci, (ck, clbl) in enumerate(cats6):
         cx = rpx + ci * rgw + (rgw - 2 * (rbw + 4)) / 2
+        if ck == "mean5":
+            svg.append(f'<rect x="{rpx + ci * rgw + 2:.1f}" y="{rpy}" width="{rgw - 4:.1f}" height="{rph}" fill="#fef2f2" opacity="0.65"/>')
+        if ck == "tools":
+            dx_sep = rpx + ci * rgw
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{rpy}" x2="{dx_sep:.1f}" y2="{rpy+rph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         for ri, r in enumerate([turbo, ultra]):
-            v = r["mean6"] if ck == "mean6" else r["scores6"][ck][2]
+            v = r["mean5"] if ck == "mean5" else r["scores6"][ck][2]
             bh = (v / 100.0) * rph
             bx = cx + ri * (rbw + 4)
             by = rpy + rph - bh
@@ -1265,7 +1309,7 @@ def make_flash422b_capability_chart(rows):
             svg.append(f'<text x="{bx+rbw/2:.1f}" y="{by-4:.1f}" text-anchor="middle" class="val">{v:.0f}</text>')
         svg.append(f'<text x="{rpx + ci * rgw + rgw/2:.1f}" y="{rpy+rph+22}" text-anchor="middle" class="cat">{clbl}</text>')
 
-    svg.append(f'<text x="36" y="{H-16}" class="foot">Reference: mistralai/NemoChonk-Flash-422B-A24B-Preview (258.26 GB native MXFP4/BF16) · Tekken v15 · Zero NaNs</text>')
+    svg.append(f'<text x="36" y="{H-16}" class="foot">Ref: NemoChonk-Flash-422B (258.26 GB) · Raw acc (truncations = wrong) · *Tools (6) excl. from means</text>')
     svg.append(f'<text x="{W-36}" y="{H-16}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "mistral5_flash_422b_capability_vs_native.svg").write_text("\n".join(svg))
@@ -1363,7 +1407,7 @@ def make_flash422b_frontier_chart(rows):
     ]
     lx0, ly0, lw, lh = 36, 84, 510, 356
     svg.append(f'<rect x="{lx0}" y="{ly0}" width="{lw}" height="{lh}" class="card"/>')
-    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Footprint (GB) vs Matched 4-Suite Accuracy (%)</text>')
+    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Footprint (GB) vs Matched 3-Suite Raw Accuracy (%, 75 Tasks)</text>')
 
     px0, py0, pw, ph = lx0 + 58, ly0 + 48, lw - 84, 256
     for yv in [80, 85, 90, 95, 100]:
@@ -1385,18 +1429,18 @@ def make_flash422b_frontier_chart(rows):
     svg.append(f'<text x="{exl_x+4:.1f}" y="{py0+250}" class="sub">EXL3 102 GB</text>')
 
     offsets = {
-        "native": (-126, -16),
-        "pro":    (12, 6),
+        "native": (-134, -14),
+        "pro":    (12, 8),
         "turbo":  (12, -2),
-        "ultra":  (12, 14),
+        "ultra":  (12, 8),
     }
     for r in rows:
         x = px0 + ((r["gb"] - 40) / 230.0) * pw
-        y = py0 + ph - ((r["mean4"] - 80) / 20.0) * ph
+        y = py0 + ph - ((r["mean3"] - 80) / 20.0) * ph
         rad = 9 if r["key"] in ("ultra", "turbo") else 7
         svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{rad}" fill="{r["color"]}" stroke="#ffffff" stroke-width="2"/>')
         dx, dy = offsets[r["key"]]
-        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["mean4"]:.1f}%)</text>')
+        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["mean3"]:.1f}%)</text>')
         svg.append(f'<text x="{x+dx:.1f}" y="{y+dy+13:.1f}" class="sub">{esc(r["sub"])}</text>')
 
     rx0, ry0, rw, rh = 566, 84, 518, 356
@@ -1421,7 +1465,7 @@ def make_flash422b_frontier_chart(rows):
         svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w:.1f}" height="20" rx="4" fill="{col}"/>')
         svg.append(f'<text x="{bx0+w+6:.1f}" y="{y+16}" class="lbl">{tps:.1f}</text>')
 
-    svg.append(f'<text x="36" y="{H-16}" class="foot">Pure-VRAM ROQ-Ultra: 57.73 GB (0.00 GB RAM) · 100.2% matched quality vs Native · 58.3 tok/s MTP (151.2 B=16) · Live 1M ctx (6.2 tok/s)</text>')
+    svg.append(f'<text x="36" y="{H-16}" class="foot">Pure-VRAM ROQ-Ultra: 57.73 GB (0 GB RAM) · 94.2% 3-suite raw vs Native · 58.3 tok/s MTP (151.2 B=16)</text>')
     svg.append(f'<text x="{W-36}" y="{H-16}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "mistral5_flash_422b_size_speed_quality.svg").write_text("\n".join(svg))
@@ -1436,19 +1480,26 @@ def load_muse_glimmer_eval_matrix():
         ("max",      "ROQ-Max v3",     "5.60 bpw · 19.49 GB",  19.49,  5.60, "#f97316"),
     ]
     data = {k: json.loads((BENCH / f"muse_glimmer_30b_{k}_eval.json").read_text()) for k, *_ in specs}
-    suites = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025", "tools"]
+    suites5 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025"]
+    suites = suites5 + ["tools"]
     rows = []
     for key, name, sub, gb, bpw, color in specs:
         ms = data[key]["suites"]
         scores, fin_scores = {}, {}
+        p5 = t5 = 0
         for s in suites:
             scores[s] = ms[s]["accuracy_pct"]
             fin_scores[s] = ms[s]["finished_accuracy_pct"]
+            if s != "tools":
+                p5 += ms[s]["passed"]
+                t5 += ms[s]["total"]
         rows.append({
             "key": key, "name": name, "sub": sub, "gb": gb, "bpw": bpw, "color": color,
             "scores": scores, "fin_scores": fin_scores,
-            "mean": sum(scores.values()) / len(suites),
+            "mean": sum(scores[s] for s in suites5) / len(suites5),
+            "mean6": sum(scores.values()) / len(suites),
             "fin_mean": sum(fin_scores.values()) / len(suites),
+            "pooled5": 100.0 * p5 / max(1, t5),
         })
     return rows
 
@@ -1508,8 +1559,8 @@ def make_muse_glimmer_capability_chart(rows):
         '<text x="36" y="86" class="subtitle">186 identical tasks (HumanEval 50 · GSM8K 50 · MMLU-Pro 50 · GPQA-Diamond 20 · AIME 2025 10 · Tools 6) · Beats Ora Computing in size &amp; speed</text>',
     ]
     kpis = [
-        ("ROQ-v4-TURBO (10.49 GB · 5.68×)", f"{v4turbo['fin_mean']:.1f}% fin", f"83.7% raw (97.5% BF16) · 71.7 tok/s TP=2", True),
-        ("ROQ-v4-ULTRA (8.65 GB · 6.89×)",  f"{v4ultra['fin_mean']:.1f}% fin", f"98.1% BF16 (+18pp raw vs v1) · 79.8 tok/s", False),
+        ("ROQ-v4-TURBO (10.49 GB · 5.68×)", f"{v4turbo['mean']:.1f}% raw", f"{v4turbo['pooled5']:.1f}% pooled ({100.0*v4turbo['pooled5']/bf16['pooled5']:.1f}% BF16) · 71.7 tok/s", True),
+        ("ROQ-v4-ULTRA (8.65 GB · 6.89×)",  f"{v4ultra['mean']:.1f}% raw", f"{v4ultra['pooled5']:.1f}% pooled (+21.6pp vs v1) · 79.8 tok/s", False),
         ("ROQ-v4-PRO (14.20 GB · 4.20×)",   "0.0328 KL", f"-13.9% KL vs 19.49 GB v3-Max · 99.92% T5", False),
         ("PEAK SPEED VS BF16",              "4.48× dec", f"79.8 vs 17.8 tok/s B=1 · 1,614 tok/s prefill", False),
     ]
@@ -1534,13 +1585,18 @@ def make_muse_glimmer_capability_chart(rows):
         svg.append(f'<text x="{px-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{pct}%</text>')
 
     cats = [("humaneval", "HumanEval"), ("gsm8k", "GSM8K"), ("mmlu_pro", "MMLU-Pro"),
-            ("gpqa_diamond", "GPQA-Diam"), ("aime2025", "AIME 2025"), ("tools", "Tools"), ("fin_mean", "Finished Mean")]
+            ("gpqa_diamond", "GPQA-Diam"), ("aime2025", "AIME 2025"), ("mean", "5-Suite Mean"), ("tools", "Tools (6)*")]
     gw = pw / len(cats)
     bw = 19
     for ci, (ck, clbl) in enumerate(cats):
         xstart = px + ci * gw + (gw - len(rows) * (bw + 3)) / 2
+        if ck == "mean":
+            svg.append(f'<rect x="{px + ci * gw + 4:.1f}" y="{py}" width="{gw - 8:.1f}" height="{ph}" fill="#fef2f2" opacity="0.65"/>')
+        if ck == "tools":
+            dx_sep = px + ci * gw
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{py}" x2="{dx_sep:.1f}" y2="{py+ph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         for ri, r in enumerate(rows):
-            v = r["fin_mean"] if ck == "fin_mean" else r["fin_scores"][ck]
+            v = r["mean"] if ck == "mean" else r["scores"][ck]
             bh = (v / 100.0) * ph
             bx = xstart + ri * (bw + 3)
             by = py + ph - bh
@@ -1548,7 +1604,7 @@ def make_muse_glimmer_capability_chart(rows):
             svg.append(f'<text x="{bx+bw/2:.1f}" y="{by-4:.1f}" text-anchor="middle" class="val">{v:.0f}</text>')
         svg.append(f'<text x="{px + ci * gw + gw/2:.1f}" y="{py+ph+24}" text-anchor="middle" class="cat">{clbl}</text>')
 
-    svg.append(f'<text x="36" y="{H-14}" class="foot">Reference: meta-models/Muse-Glimmer-1.5-30B (59.58 GB BF16, 202,048 vocab) · Bars show finished-task accuracy (raw means in report) · Zero NaNs</text>')
+    svg.append(f'<text x="36" y="{H-14}" class="foot">Ref: Muse-Glimmer-1.5-30B (59.58 GB BF16) · Raw acc (truncations = wrong) · *Tools (6) excl. from 5-suite mean</text>')
     svg.append(f'<text x="{W-36}" y="{H-14}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "muse_glimmer_30b_capability_vs_bf16.svg").write_text("\n".join(svg))
@@ -1643,10 +1699,10 @@ def make_muse_glimmer_frontier_chart(rows):
     ]
     lx0, ly0, lw, lh = 36, 84, 510, 356
     svg.append(f'<rect x="{lx0}" y="{ly0}" width="{lw}" height="{lh}" class="card"/>')
-    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Footprint (GB) vs 6-Suite Finished Accuracy (%)</text>')
+    svg.append(f'<text x="{lx0+18}" y="{ly0+28}" class="ptitle">Disk Footprint (GB) vs 5-Suite Raw Accuracy (%, 180 Tasks)</text>')
     px0, py0, pw, ph = lx0 + 58, ly0 + 48, lw - 84, 256
-    for yv in [75, 80, 85, 90]:
-        y = py0 + ph - ((yv - 75) / 15.0) * ph
+    for yv in [65, 75, 85, 95]:
+        y = py0 + ph - ((yv - 65) / 30.0) * ph
         svg.append(f'<line x1="{px0}" y1="{y:.1f}" x2="{px0+pw}" y2="{y:.1f}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{px0-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{yv}%</text>')
     for xv in [10, 20, 30, 40, 50, 60]:
@@ -1654,13 +1710,16 @@ def make_muse_glimmer_frontier_chart(rows):
         svg.append(f'<line x1="{x:.1f}" y1="{py0}" x2="{x:.1f}" y2="{py0+ph}" stroke="#e5e7eb" stroke-dasharray="3,3"/>')
         svg.append(f'<text x="{x:.1f}" y="{py0+ph+18}" text-anchor="middle" class="axis">{xv} GB</text>')
 
-    offsets = {"bf16": (-124, -14), "max": (12, 4), "v4_pro": (12, 10), "v4_turbo": (12, -12), "v4_ultra": (12, 16)}
+    bf_y = py0 + ph - ((rows[0]["mean"] - 65) / 30.0) * ph
+    svg.append(f'<line x1="{px0}" y1="{bf_y:.1f}" x2="{px0+pw}" y2="{bf_y:.1f}" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>')
+
+    offsets = {"bf16": (-134, 14), "max": (12, 4), "v4_pro": (12, 10), "v4_turbo": (12, -16), "v4_ultra": (12, 4)}
     for r in rows:
         x = px0 + ((r["gb"] - 5) / 60.0) * pw
-        y = py0 + ph - ((r["fin_mean"] - 75) / 15.0) * ph
+        y = py0 + ph - ((r["mean"] - 65) / 30.0) * ph
         svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="8" fill="{r["color"]}" stroke="#ffffff" stroke-width="2"/>')
         dx, dy = offsets[r["key"]]
-        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["fin_mean"]:.1f}%)</text>')
+        svg.append(f'<text x="{x+dx:.1f}" y="{y+dy:.1f}" class="lbl">{esc(r["name"])} ({r["mean"]:.1f}%)</text>')
         svg.append(f'<text x="{x+dx:.1f}" y="{y+dy+13:.1f}" class="sub">{esc(r["sub"])}</text>')
 
     rx0, ry0, rw, rh = 566, 84, 518, 356
@@ -1684,7 +1743,7 @@ def make_muse_glimmer_frontier_chart(rows):
         svg.append(f'<rect x="{bx0}" y="{y+2}" width="{w:.1f}" height="20" rx="4" fill="{col}"/>')
         svg.append(f'<text x="{bx0+w+6:.1f}" y="{y+16}" class="lbl">{tps:.1f}</text>')
 
-    svg.append(f'<text x="36" y="{H-14}" class="foot">ROQ v4 beats Official BF16 (6.89× smaller, 4.48× faster decode, 56.6× faster prefill), ROQ v3 (+22% speed), and Ora Computing in size &amp; decode tok/s</text>')
+    svg.append(f'<text x="36" y="{H-14}" class="foot">ROQ v4 vs BF16: 6.89× smaller · 4.48× faster decode · 56.6× faster prefill · Smaller &amp; faster than Ora</text>')
     svg.append(f'<text x="{W-36}" y="{H-14}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "muse_glimmer_30b_size_speed_quality.svg").write_text("\n".join(svg))
@@ -1695,24 +1754,31 @@ def load_deepseek_v41_eval_matrix():
         ("v4_turbo", "ROQ-v4-Turbo", "2.11 bpw · 250.14 GB (-51.0%)", 250.14, 2.11, "#dc2626"),
         ("v4_ultra", "ROQ-v4-Ultra", "1.55 bpw · 213.53 GB (-58.2%)", 213.53, 1.55, "#7c3aed"),
     ]
-    suites = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025", "tools"]
+    suites5 = ["humaneval", "gsm8k", "mmlu_pro", "gpqa_diamond", "aime2025"]
+    suites = suites5 + ["tools"]
     rows = []
     for key, name, sub, gb, bpw, color in specs:
         d = json.loads((BENCH / f"deepseek_v41_flash_{key}_eval.json").read_text())
         ms = d["suites"]
         scores = {}
         fin_scores = {}
+        p5 = t5 = 0
         for s in suites:
             v = ms[s]
             p, n = v["passed"], v["total"]
             fp, fin = v["finished_passed"], v["finished"]
             scores[s] = (p, n, 100.0 * p / max(1, n))
             fin_scores[s] = (fp, fin, 100.0 * fp / max(1, fin))
+            if s != "tools":
+                p5 += p
+                t5 += n
         rows.append({
             "key": key, "name": name, "sub": sub, "gb": gb, "bpw": bpw, "color": color,
             "scores": scores, "fin_scores": fin_scores,
-            "mean": sum(scores[s][2] for s in suites) / len(suites),
+            "mean": sum(scores[s][2] for s in suites5) / len(suites5),
+            "mean6": sum(scores[s][2] for s in suites) / len(suites),
             "fin_mean": sum(fin_scores[s][2] for s in suites) / len(suites),
+            "pooled5": 100.0 * p5 / max(1, t5),
         })
     return rows
 
@@ -1753,8 +1819,8 @@ def make_deepseek_v41_capability_chart(rows):
         ("mmlu_pro",     "MMLU-Pro (25)"),
         ("gpqa_diamond", "GPQA-Diam (15)"),
         ("aime2025",     "AIME 2025 (10)"),
-        ("tools",        "DSML Tools (6)"),
-        ("mean",         "6-Suite Mean"),
+        ("mean",         "5-Suite Mean"),
+        ("tools",        "DSML Tools (6)*"),
     ]
     turbo, ultra = rows[0], rows[1]
     svg = [
@@ -1781,9 +1847,9 @@ def make_deepseek_v41_capability_chart(rows):
         '<text x="36" y="86" class="subtitle">Official DeepSeek-V4.1 BPE + &lt;｜DSML｜ calls&gt; tool template via roq-serve on 2× AMD Radeon AI PRO R9700 · 1,048,576 ctx · 0/35.4M dead neurons</text>',
     ]
     kpis = [
-        ("ROQ-v4-TURBO FINISHED MEAN", f"{turbo['fin_mean']:.1f}%", f"Raw {turbo['mean']:.1f}% · 25/25 HE · 24/25 GSM8K", True),
+        ("ROQ-v4-TURBO 5-SUITE RAW", f"{turbo['mean']:.1f}%", f"{turbo['pooled5']:.1f}% pooled (83/100) · 25/25 HE", True),
         ("SIZE VS 510.29 GB NATIVE", "-51.0% / -58.2%", "Turbo 250.14 GB · Ultra 213.53 GB", False),
-        ("ULTRA 100% RESIDENT SPEED", "18.0 tok/s", "19 VRAM + 21 GTT + 0 staged · 6/6 DSML", False),
+        ("ULTRA 100% RESIDENT SPEED", "18.0 tok/s", f"Raw {ultra['mean']:.1f}% · 19 VRAM + 21 GTT + 0 staged", False),
         ("LIVE 1,048,500 (1M) CTX", "9.2 tok/s", "12.4 tok/s @ 262K · <0.9 GB/GPU CSA2 KV", False),
     ]
     cw = 250
@@ -1798,17 +1864,15 @@ def make_deepseek_v41_capability_chart(rows):
     svg.append(f'<rect x="{cx}" y="{cy}" width="{cwid}" height="{chgt}" class="card"/>')
 
     leg_items = [
-        ("ROQ-v4-Turbo Raw (250.14 GB · 2.11 bpw)", "#dc2626"),
-        ("ROQ-v4-Turbo Finished Acc", "#fca5a5"),
-        ("ROQ-v4-Ultra Raw (213.53 GB · 1.55 bpw)", "#7c3aed"),
-        ("ROQ-v4-Ultra Finished Acc", "#c4b5fd"),
+        (f"ROQ-v4-Turbo Raw (250.14 GB · 2.11 bpw · 5-Suite {turbo['mean']:.1f}%)", "#dc2626"),
+        (f"ROQ-v4-Ultra Raw (213.53 GB · 1.55 bpw · 5-Suite {ultra['mean']:.1f}%)", "#7c3aed"),
     ]
     lx = cx + 24
     ly = cy + 28
     for lbl, col in leg_items:
         svg.append(f'<rect x="{lx}" y="{ly-9}" width="11" height="11" rx="2" fill="{col}"/>')
         svg.append(f'<text x="{lx+15}" y="{ly}" class="leg">{esc(lbl)}</text>')
-        lx += 252
+        lx += 480
 
     px0, py0, pw, ph = cx + 56, cy + 56, cwid - 84, 286
     for pct in [0, 20, 40, 60, 80, 100]:
@@ -1819,30 +1883,30 @@ def make_deepseek_v41_capability_chart(rows):
         svg.append(f'<text x="{px0-8}" y="{y+4:.1f}" text-anchor="end" class="axis">{pct}%</text>')
 
     grp_w = pw / len(suites)
-    bar_w = 24
-    gap = 5
-    total_bw = 4 * bar_w + 3 * gap
+    bar_w = 34
+    gap = 10
+    total_bw = 2 * bar_w + gap
     for gi, (sk, slbl) in enumerate(suites):
         gx = px0 + gi * grp_w + (grp_w - total_bw) / 2.0
         if sk == "mean":
             svg.append(f'<rect x="{px0 + gi * grp_w + 4:.1f}" y="{py0}" width="{grp_w - 8:.1f}" height="{ph}" fill="#fef2f2" opacity="0.65"/>')
+        if sk == "tools":
+            dx_sep = px0 + gi * grp_w
+            svg.append(f'<line x1="{dx_sep:.1f}" y1="{py0}" x2="{dx_sep:.1f}" y2="{py0+ph}" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>')
         vals = [
             (turbo["mean"] if sk == "mean" else turbo["scores"][sk][2], "#dc2626"),
-            (turbo["fin_mean"] if sk == "mean" else turbo["fin_scores"][sk][2], "#fca5a5"),
             (ultra["mean"] if sk == "mean" else ultra["scores"][sk][2], "#7c3aed"),
-            (ultra["fin_mean"] if sk == "mean" else ultra["fin_scores"][sk][2], "#c4b5fd"),
         ]
         for bi, (val, col) in enumerate(vals):
             bh = (val / 100.0) * ph
             bx = gx + bi * (bar_w + gap)
             by = py0 + ph - bh
             svg.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w}" height="{bh:.1f}" rx="3" fill="{col}"/>')
-            if bi in (0, 2) or sk == "mean":
-                svg.append(f'<text x="{bx + bar_w/2:.1f}" y="{by - 5:.1f}" text-anchor="middle" class="val">{val:.0f}</text>')
+            svg.append(f'<text x="{bx + bar_w/2:.1f}" y="{by - 5:.1f}" text-anchor="middle" class="val">{val:.0f}%</text>')
         tx = px0 + gi * grp_w + grp_w / 2.0
         svg.append(f'<text x="{tx:.1f}" y="{py0 + ph + 24}" text-anchor="middle" class="cat">{esc(slbl)}</text>')
 
-    svg.append(f'<text x="36" y="{H-16}" class="foot">Matched 2048-token cap across GPQA-Diamond &amp; AIME 2025 · 100% sandboxed HumanEval execution · Zero NaNs</text>')
+    svg.append(f'<text x="36" y="{H-16}" class="foot">Raw accuracy (2048-token cap, truncations = wrong) · *DSML Tools (6) smoke test excluded from 5-suite mean · Zero NaNs</text>')
     svg.append(f'<text x="{W-36}" y="{H-16}" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>')
     svg.append('</svg>')
     (CHARTS / "deepseek_v41_flash_capability_comparison.svg").write_text("\n".join(svg))

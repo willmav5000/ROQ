@@ -12,19 +12,19 @@
 </style></defs>
 <rect width="1120" height="480" class="bg"/>
 <text x="36" y="34" class="eyebrow">ROQ · MISTRAL-5 NANO 95B-A7B SIZE, QUALITY &amp; THROUGHPUT FRONTIER (AMD R9700)</text>
-<text x="36" y="62" class="title">Compression vs Finished-Only Accuracy &amp; Live Throughput on 1× and 2× AMD R9700</text>
+<text x="36" y="62" class="title">Compression vs Raw 5-Suite Accuracy &amp; Live Throughput on 1× and 2× AMD R9700</text>
 <rect x="36" y="84" width="510" height="356" class="card"/>
-<text x="54" y="112" class="ptitle">Disk Size (GB) vs 6-Suite Finished-Only Accuracy (%)</text>
+<text x="54" y="112" class="ptitle">Disk Size (GB) vs 5-Suite Raw Accuracy (%, 180 Tasks)</text>
 <line x1="94" y1="388.0" x2="520" y2="388.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
-<text x="86" y="392.0" text-anchor="end" class="axis">80%</text>
+<text x="86" y="392.0" text-anchor="end" class="axis">78%</text>
 <line x1="94" y1="324.0" x2="520" y2="324.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
-<text x="86" y="328.0" text-anchor="end" class="axis">84%</text>
+<text x="86" y="328.0" text-anchor="end" class="axis">82%</text>
 <line x1="94" y1="260.0" x2="520" y2="260.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
-<text x="86" y="264.0" text-anchor="end" class="axis">88%</text>
+<text x="86" y="264.0" text-anchor="end" class="axis">86%</text>
 <line x1="94" y1="196.0" x2="520" y2="196.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
-<text x="86" y="200.0" text-anchor="end" class="axis">92%</text>
+<text x="86" y="200.0" text-anchor="end" class="axis">90%</text>
 <line x1="94" y1="132.0" x2="520" y2="132.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
-<text x="86" y="136.0" text-anchor="end" class="axis">96%</text>
+<text x="86" y="136.0" text-anchor="end" class="axis">94%</text>
 <line x1="94.0" y1="132" x2="94.0" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
 <text x="94.0" y="406" text-anchor="middle" class="axis">25 GB</text>
 <line x1="200.5" y1="132" x2="200.5" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
@@ -35,22 +35,22 @@
 <text x="413.5" y="406" text-anchor="middle" class="axis">55 GB</text>
 <line x1="520.0" y1="132" x2="520.0" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
 <text x="520.0" y="406" text-anchor="middle" class="axis">65 GB</text>
-<line x1="94" y1="196.6" x2="520" y2="196.6" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>
-<circle cx="466.5" cy="196.6" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
-<text x="346.5" y="214.6" class="lbl">Official Native (92.0%)</text>
-<text x="346.5" y="227.6" class="sub">5.05 bpw · 59.98 GB</text>
-<circle cx="412.1" cy="176.7" r="9" fill="#e11d48" stroke="#ffffff" stroke-width="2"/>
-<text x="277.1" y="158.7" class="lbl">ROQ-Max (93.2%)</text>
-<text x="277.1" y="171.7" class="sub">4.45 bpw · 54.87 GB</text>
-<circle cx="346.2" cy="187.1" r="9" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
-<text x="218.2" y="203.1" class="lbl">ROQ-Pro (92.6%)</text>
-<text x="218.2" y="216.1" class="sub">3.95 bpw · 48.68 GB</text>
-<circle cx="224.4" cy="184.7" r="7" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
-<text x="236.4" y="174.7" class="lbl">ROQ-Turbo (92.7%)</text>
-<text x="236.4" y="187.7" class="sub">3.02 bpw · 37.24 GB</text>
-<circle cx="160.1" cy="307.2" r="7" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
-<text x="172.1" y="311.2" class="lbl">ROQ-Ultra (85.1%)</text>
-<text x="172.1" y="324.2" class="sub">2.53 bpw · 31.21 GB</text>
+<line x1="94" y1="196.0" x2="520" y2="196.0" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>
+<circle cx="466.5" cy="196.0" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
+<text x="332.5" y="176.0" class="lbl">Official Native (90.0%)</text>
+<text x="332.5" y="189.0" class="sub">5.05 bpw · 59.98 GB</text>
+<circle cx="412.1" cy="231.2" r="9" fill="#e11d48" stroke="#ffffff" stroke-width="2"/>
+<text x="278.1" y="247.2" class="lbl">ROQ-Max (87.8%)</text>
+<text x="278.1" y="260.2" class="sub">4.45 bpw · 54.87 GB</text>
+<circle cx="346.2" cy="157.6" r="9" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
+<text x="218.2" y="153.6" class="lbl">ROQ-Pro (92.4%)</text>
+<text x="218.2" y="166.6" class="sub">3.95 bpw · 48.68 GB</text>
+<circle cx="224.4" cy="314.4" r="7" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
+<text x="236.4" y="298.4" class="lbl">ROQ-Turbo (82.6%)</text>
+<text x="236.4" y="311.4" class="sub">3.02 bpw · 37.24 GB</text>
+<circle cx="160.1" cy="327.2" r="7" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
+<text x="172.1" y="339.2" class="lbl">ROQ-Ultra (81.8%)</text>
+<text x="172.1" y="352.2" class="sub">2.53 bpw · 31.21 GB</text>
 <rect x="566" y="84" width="518" height="356" class="card"/>
 <text x="584" y="112" class="ptitle">Live Decode Throughput on AMD R9700 (tok/s)</text>
 <text x="788" y="154" text-anchor="end" class="sub">Native MXFP4/BF16 (59.98 GB · 2×)</text>
@@ -74,6 +74,6 @@
 <text x="788" y="394" text-anchor="end" class="sub">ROQ-Ultra (31.21 GB · Batched B=32)</text>
 <rect x="798" y="380" width="222.5" height="20" rx="4" fill="#6d28d9"/>
 <text x="1026.5" y="394" class="lbl">822.3</text>
-<text x="36" y="464" class="foot">ROQ-Max (0.00699 KL · 100% Top-5) · ROQ-Pro (+2.00 pt raw vs Native) · ROQ-Ultra (1× 32GB R9700 @ 97.1 tok/s · 2× B=32 @ 822.3 tok/s)</text>
+<text x="36" y="464" class="foot">ROQ-Max (0.00699 KL · 100% T5 · 90.0% pooled raw) · ROQ-Ultra (1× R9700 @ 97.1 tok/s · 2× B=32 @ 822.3)</text>
 <text x="1084" y="464" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
 </svg>

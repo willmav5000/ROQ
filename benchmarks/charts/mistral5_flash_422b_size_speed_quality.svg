@@ -14,7 +14,7 @@
 <text x="36" y="34" class="eyebrow">ROQ · MISTRAL-5 FLASH 422B-A24B SIZE, QUALITY &amp; SPEED FRONTIER (2× AMD R9700)</text>
 <text x="36" y="62" class="title">422B Compression vs Matched Quality Retention &amp; Live Decode Throughput (0 GB RAM on Ultra)</text>
 <rect x="36" y="84" width="510" height="356" class="card"/>
-<text x="54" y="112" class="ptitle">Disk Footprint (GB) vs Matched 4-Suite Accuracy (%)</text>
+<text x="54" y="112" class="ptitle">Disk Footprint (GB) vs Matched 3-Suite Raw Accuracy (%, 75 Tasks)</text>
 <line x1="94" y1="388.0" x2="520" y2="388.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
 <text x="86" y="392.0" text-anchor="end" class="axis">80%</text>
 <line x1="94" y1="324.0" x2="520" y2="324.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
@@ -39,18 +39,18 @@
 <text x="142.5" y="144" class="sub">64 GB Pure-VRAM Line</text>
 <line x1="209.2" y1="152" x2="209.2" y2="388" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="3,3"/>
 <text x="213.2" y="382" class="sub">EXL3 102 GB</text>
-<circle cx="498.3" cy="262.1" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
-<text x="372.3" y="246.1" class="lbl">Official Native (89.8%)</text>
-<text x="372.3" y="259.1" class="sub">4.90 bpw · 258.26 GB</text>
-<circle cx="275.7" cy="274.9" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
-<text x="287.7" y="280.9" class="lbl">ROQ-Pro (88.8%)</text>
-<text x="287.7" y="293.9" class="sub">2.62 bpw · 138.08 GB</text>
-<circle cx="182.3" cy="183.2" r="9" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
-<text x="194.3" y="181.2" class="lbl">ROQ-Turbo (96.0%)</text>
-<text x="194.3" y="194.2" class="sub">1.66 bpw · 87.65 GB</text>
-<circle cx="126.8" cy="260.0" r="9" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
-<text x="138.8" y="274.0" class="lbl">ROQ-Ultra (0 RAM) (90.0%)</text>
-<text x="138.8" y="287.0" class="sub">1.09 bpw · 57.73 GB</text>
+<circle cx="498.3" cy="234.4" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
+<text x="364.3" y="220.4" class="lbl">Official Native (92.0%)</text>
+<text x="364.3" y="233.4" class="sub">4.90 bpw · 258.26 GB</text>
+<circle cx="275.7" cy="251.5" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
+<text x="287.7" y="259.5" class="lbl">ROQ-Pro (90.7%)</text>
+<text x="287.7" y="272.5" class="sub">2.62 bpw · 138.08 GB</text>
+<circle cx="182.3" cy="200.3" r="9" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
+<text x="194.3" y="198.3" class="lbl">ROQ-Turbo (94.7%)</text>
+<text x="194.3" y="211.3" class="sub">1.66 bpw · 87.65 GB</text>
+<circle cx="126.8" cy="302.7" r="9" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
+<text x="138.8" y="310.7" class="lbl">ROQ-Ultra (0 RAM) (86.7%)</text>
+<text x="138.8" y="323.7" class="sub">1.09 bpw · 57.73 GB</text>
 <rect x="566" y="84" width="518" height="356" class="card"/>
 <text x="584" y="112" class="ptitle">Live Decode Throughput on 2× AMD R9700 (422B Params)</text>
 <text x="801" y="154" text-anchor="end" class="sub">Official Native (258 GB · 24/36 Staged)</text>
@@ -74,6 +74,6 @@
 <text x="801" y="394" text-anchor="end" class="sub">ROQ-Ultra (57.73 GB · Batched B=16)</text>
 <rect x="811" y="380" width="201.6" height="20" rx="4" fill="#6d28d9"/>
 <text x="1018.6" y="394" class="lbl">151.2</text>
-<text x="36" y="464" class="foot">Pure-VRAM ROQ-Ultra: 57.73 GB (0.00 GB RAM) · 100.2% matched quality vs Native · 58.3 tok/s MTP (151.2 B=16) · Live 1M ctx (6.2 tok/s)</text>
+<text x="36" y="464" class="foot">Pure-VRAM ROQ-Ultra: 57.73 GB (0 GB RAM) · 94.2% 3-suite raw vs Native · 58.3 tok/s MTP (151.2 B=16)</text>
 <text x="1084" y="464" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
 </svg>

@@ -14,7 +14,7 @@
 <text x="36" y="34" class="eyebrow">ROQ · SIZE, QUALITY &amp; THROUGHPUT FRONTIER (2× AMD RADEON AI PRO R9700)</text>
 <text x="36" y="62" class="title">Compression vs Accuracy &amp; Live Decode Throughput vs Original BF16</text>
 <rect x="36" y="84" width="510" height="356" class="card"/>
-<text x="54" y="112" class="ptitle">Disk Footprint (GB) vs 6-Suite Mean Accuracy (%)</text>
+<text x="54" y="112" class="ptitle">Disk Footprint (GB) vs 5-Suite Raw Accuracy (%, 180 Tasks)</text>
 <line x1="94" y1="388.0" x2="520" y2="388.0" stroke="#e5e7eb" stroke-dasharray="3,3"/>
 <text x="86" y="392.0" text-anchor="end" class="axis">70%</text>
 <line x1="94" y1="336.8" x2="520" y2="336.8" stroke="#e5e7eb" stroke-dasharray="3,3"/>
@@ -39,22 +39,22 @@
 <text x="434.8" y="406" text-anchor="middle" class="axis">100 GB</text>
 <line x1="520.0" y1="132" x2="520.0" y2="388" stroke="#e5e7eb" stroke-dasharray="3,3"/>
 <text x="520.0" y="406" text-anchor="middle" class="axis">125 GB</text>
-<line x1="94" y1="203.7" x2="520" y2="203.7" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>
-<circle cx="481.3" cy="203.7" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
-<text x="347.3" y="189.7" class="lbl">Original BF16 (88.0%)</text>
-<text x="347.3" y="202.7" class="sub">16.00 bpw · 113.65 GB</text>
-<circle cx="196.0" cy="188.3" r="9" fill="#e11d48" stroke="#ffffff" stroke-width="2"/>
-<text x="208.0" y="176.3" class="lbl">ROQ-Max (89.5%)</text>
-<text x="208.0" y="189.3" class="sub">4.21 bpw · 29.94 GB</text>
-<circle cx="179.8" cy="249.2" r="7" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
-<text x="191.8" y="239.2" class="lbl">ROQ-Turbo (83.6%)</text>
-<text x="191.8" y="252.2" class="sub">3.54 bpw · 25.17 GB</text>
-<circle cx="182.2" cy="274.8" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
-<text x="194.2" y="282.8" class="lbl">ROQ-Pro (81.1%)</text>
-<text x="194.2" y="295.8" class="sub">3.64 bpw · 25.88 GB</text>
-<circle cx="155.1" cy="310.6" r="7" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
-<text x="167.1" y="314.6" class="lbl">ROQ-Ultra (77.6%)</text>
-<text x="167.1" y="327.6" class="sub">2.52 bpw · 17.92 GB</text>
+<line x1="94" y1="228.3" x2="520" y2="228.3" stroke="#64748b" stroke-width="1.5" stroke-dasharray="6,4"/>
+<circle cx="481.3" cy="228.3" r="7" fill="#64748b" stroke="#ffffff" stroke-width="2"/>
+<text x="347.3" y="214.3" class="lbl">Original BF16 (85.6%)</text>
+<text x="347.3" y="227.3" class="sub">16.00 bpw · 113.65 GB</text>
+<circle cx="196.0" cy="209.8" r="9" fill="#e11d48" stroke="#ffffff" stroke-width="2"/>
+<text x="208.0" y="197.8" class="lbl">ROQ-Max (87.4%)</text>
+<text x="208.0" y="210.8" class="sub">4.21 bpw · 29.94 GB</text>
+<circle cx="179.8" cy="248.7" r="7" fill="#f97316" stroke="#ffffff" stroke-width="2"/>
+<text x="191.8" y="238.7" class="lbl">ROQ-Turbo (83.6%)</text>
+<text x="191.8" y="251.7" class="sub">3.54 bpw · 25.17 GB</text>
+<circle cx="182.2" cy="279.5" r="7" fill="#0ea5e9" stroke="#ffffff" stroke-width="2"/>
+<text x="194.2" y="287.5" class="lbl">ROQ-Pro (80.6%)</text>
+<text x="194.2" y="300.5" class="sub">3.64 bpw · 25.88 GB</text>
+<circle cx="155.1" cy="322.5" r="7" fill="#8b5cf6" stroke="#ffffff" stroke-width="2"/>
+<text x="167.1" y="326.5" class="lbl">ROQ-Ultra (76.4%)</text>
+<text x="167.1" y="339.5" class="sub">2.52 bpw · 17.92 GB</text>
 <rect x="566" y="84" width="518" height="356" class="card"/>
 <text x="584" y="112" class="ptitle">Live Throughput on 2× AMD R9700 (tok/s)</text>
 <text x="786" y="154" text-anchor="end" class="sub">Original BF16 (113.65 GB · B=4)</text>
@@ -78,6 +78,6 @@
 <text x="786" y="394" text-anchor="end" class="sub">ROQ-Max (29.94 GB · Batched B=32)</text>
 <rect x="796" y="380" width="224.1" height="20" rx="4" fill="#be123c"/>
 <text x="1026.1" y="394" class="lbl">598.8</text>
-<text x="36" y="464" class="foot">ROQ-Max (4.21 bpw · 29.94 GB): 3.80× smaller · 5.0× faster batched (227.3 vs 45.5 tok/s) · +1.50 pt vs BF16</text>
+<text x="36" y="464" class="foot">ROQ-Max (29.94 GB): 3.80× smaller · 5.0× faster batched · 87.4% vs 85.6% BF16 5-suite raw (89.4% vs 90.0% pooled)</text>
 <text x="1084" y="464" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
 </svg>

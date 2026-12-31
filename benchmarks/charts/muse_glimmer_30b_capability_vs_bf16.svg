@@ -21,12 +21,12 @@
 <text x="36" y="86" class="subtitle">186 identical tasks (HumanEval 50 · GSM8K 50 · MMLU-Pro 50 · GPQA-Diamond 20 · AIME 2025 10 · Tools 6) · Beats Ora Computing in size &amp; speed</text>
 <rect x="36" y="102" width="252" height="80" class="card"/>
 <text x="52" y="123" class="kpi-lbl">ROQ-v4-TURBO (10.49 GB · 5.68×)</text>
-<text x="52" y="152" class="kpi-val-red">88.6% fin</text>
-<text x="52" y="172" class="kpi-sub">83.7% raw (97.5% BF16) · 71.7 tok/s TP=2</text>
+<text x="52" y="152" class="kpi-val-red">83.8% raw</text>
+<text x="52" y="172" class="kpi-sub">87.2% pooled (95.7% BF16) · 71.7 tok/s</text>
 <rect x="304" y="102" width="252" height="80" class="card"/>
 <text x="320" y="123" class="kpi-lbl">ROQ-v4-ULTRA (8.65 GB · 6.89×)</text>
-<text x="320" y="152" class="kpi-val">84.2% fin</text>
-<text x="320" y="172" class="kpi-sub">98.1% BF16 (+18pp raw vs v1) · 79.8 tok/s</text>
+<text x="320" y="152" class="kpi-val">70.4% raw</text>
+<text x="320" y="172" class="kpi-sub">77.2% pooled (+21.6pp vs v1) · 79.8 tok/s</text>
 <rect x="572" y="102" width="252" height="80" class="card"/>
 <text x="588" y="123" class="kpi-lbl">ROQ-v4-PRO (14.20 GB · 4.20×)</text>
 <text x="588" y="152" class="kpi-val">0.0328 KL</text>
@@ -58,14 +58,14 @@
 <text x="78" y="254.0" text-anchor="end" class="axis">100%</text>
 <rect x="100.7" y="250.0" width="19" height="286.0" rx="3" fill="#64748b"/>
 <text x="110.2" y="246.0" text-anchor="middle" class="val">100</text>
-<rect x="122.7" y="250.0" width="19" height="286.0" rx="3" fill="#0ea5e9"/>
-<text x="132.2" y="246.0" text-anchor="middle" class="val">100</text>
-<rect x="144.7" y="250.0" width="19" height="286.0" rx="3" fill="#dc2626"/>
-<text x="154.2" y="246.0" text-anchor="middle" class="val">100</text>
-<rect x="166.7" y="255.9" width="19" height="280.1" rx="3" fill="#8b5cf6"/>
-<text x="176.2" y="251.9" text-anchor="middle" class="val">98</text>
-<rect x="188.7" y="250.0" width="19" height="286.0" rx="3" fill="#f97316"/>
-<text x="198.2" y="246.0" text-anchor="middle" class="val">100</text>
+<rect x="122.7" y="255.7" width="19" height="280.3" rx="3" fill="#0ea5e9"/>
+<text x="132.2" y="251.7" text-anchor="middle" class="val">98</text>
+<rect x="144.7" y="255.7" width="19" height="280.3" rx="3" fill="#dc2626"/>
+<text x="154.2" y="251.7" text-anchor="middle" class="val">98</text>
+<rect x="166.7" y="267.2" width="19" height="268.8" rx="3" fill="#8b5cf6"/>
+<text x="176.2" y="263.2" text-anchor="middle" class="val">94</text>
+<rect x="188.7" y="255.7" width="19" height="280.3" rx="3" fill="#f97316"/>
+<text x="198.2" y="251.7" text-anchor="middle" class="val">98</text>
 <text x="155.7" y="560" text-anchor="middle" class="cat">HumanEval</text>
 <rect x="240.1" y="255.7" width="19" height="280.3" rx="3" fill="#64748b"/>
 <text x="249.6" y="251.7" text-anchor="middle" class="val">98</text>
@@ -82,57 +82,59 @@
 <text x="389.1" y="326.1" text-anchor="middle" class="val">72</text>
 <rect x="401.6" y="358.7" width="19" height="177.3" rx="3" fill="#0ea5e9"/>
 <text x="411.1" y="354.7" text-anchor="middle" class="val">62</text>
-<rect x="423.6" y="331.7" width="19" height="204.3" rx="3" fill="#dc2626"/>
-<text x="433.1" y="327.7" text-anchor="middle" class="val">71</text>
-<rect x="445.6" y="375.1" width="19" height="160.9" rx="3" fill="#8b5cf6"/>
-<text x="455.1" y="371.1" text-anchor="middle" class="val">56</text>
-<rect x="467.6" y="372.6" width="19" height="163.4" rx="3" fill="#f97316"/>
-<text x="477.1" y="368.6" text-anchor="middle" class="val">57</text>
+<rect x="423.6" y="335.8" width="19" height="200.2" rx="3" fill="#dc2626"/>
+<text x="433.1" y="331.8" text-anchor="middle" class="val">70</text>
+<rect x="445.6" y="381.6" width="19" height="154.4" rx="3" fill="#8b5cf6"/>
+<text x="455.1" y="377.6" text-anchor="middle" class="val">54</text>
+<rect x="467.6" y="375.8" width="19" height="160.2" rx="3" fill="#f97316"/>
+<text x="477.1" y="371.8" text-anchor="middle" class="val">56</text>
 <text x="434.6" y="560" text-anchor="middle" class="cat">MMLU-Pro</text>
 <rect x="519.0" y="264.3" width="19" height="271.7" rx="3" fill="#64748b"/>
 <text x="528.5" y="260.3" text-anchor="middle" class="val">95</text>
-<rect x="541.0" y="280.1" width="19" height="255.9" rx="3" fill="#0ea5e9"/>
-<text x="550.5" y="276.1" text-anchor="middle" class="val">89</text>
+<rect x="541.0" y="292.9" width="19" height="243.1" rx="3" fill="#0ea5e9"/>
+<text x="550.5" y="288.9" text-anchor="middle" class="val">85</text>
 <rect x="563.0" y="264.3" width="19" height="271.7" rx="3" fill="#dc2626"/>
 <text x="572.5" y="260.3" text-anchor="middle" class="val">95</text>
-<rect x="585.0" y="325.3" width="19" height="210.7" rx="3" fill="#8b5cf6"/>
-<text x="594.5" y="321.3" text-anchor="middle" class="val">74</text>
-<rect x="607.0" y="265.9" width="19" height="270.1" rx="3" fill="#f97316"/>
-<text x="616.5" y="261.9" text-anchor="middle" class="val">94</text>
+<rect x="585.0" y="335.8" width="19" height="200.2" rx="3" fill="#8b5cf6"/>
+<text x="594.5" y="331.8" text-anchor="middle" class="val">70</text>
+<rect x="607.0" y="292.9" width="19" height="243.1" rx="3" fill="#f97316"/>
+<text x="616.5" y="288.9" text-anchor="middle" class="val">85</text>
 <text x="574.0" y="560" text-anchor="middle" class="cat">GPQA-Diam</text>
 <rect x="658.4" y="250.0" width="19" height="286.0" rx="3" fill="#64748b"/>
 <text x="667.9" y="246.0" text-anchor="middle" class="val">100</text>
-<rect x="680.4" y="357.2" width="19" height="178.8" rx="3" fill="#0ea5e9"/>
-<text x="689.9" y="353.2" text-anchor="middle" class="val">62</text>
-<rect x="702.4" y="290.9" width="19" height="245.1" rx="3" fill="#dc2626"/>
-<text x="711.9" y="286.9" text-anchor="middle" class="val">86</text>
-<rect x="724.4" y="250.0" width="19" height="286.0" rx="3" fill="#8b5cf6"/>
-<text x="733.9" y="246.0" text-anchor="middle" class="val">100</text>
-<rect x="746.4" y="285.8" width="19" height="250.2" rx="3" fill="#f97316"/>
-<text x="755.9" y="281.8" text-anchor="middle" class="val">88</text>
+<rect x="680.4" y="393.0" width="19" height="143.0" rx="3" fill="#0ea5e9"/>
+<text x="689.9" y="389.0" text-anchor="middle" class="val">50</text>
+<rect x="702.4" y="364.4" width="19" height="171.6" rx="3" fill="#dc2626"/>
+<text x="711.9" y="360.4" text-anchor="middle" class="val">60</text>
+<rect x="724.4" y="421.6" width="19" height="114.4" rx="3" fill="#8b5cf6"/>
+<text x="733.9" y="417.6" text-anchor="middle" class="val">40</text>
+<rect x="746.4" y="335.8" width="19" height="200.2" rx="3" fill="#f97316"/>
+<text x="755.9" y="331.8" text-anchor="middle" class="val">70</text>
 <text x="713.4" y="560" text-anchor="middle" class="cat">AIME 2025</text>
-<rect x="797.9" y="393.0" width="19" height="143.0" rx="3" fill="#64748b"/>
-<text x="807.4" y="389.0" text-anchor="middle" class="val">50</text>
-<rect x="819.9" y="345.3" width="19" height="190.7" rx="3" fill="#0ea5e9"/>
-<text x="829.4" y="341.3" text-anchor="middle" class="val">67</text>
-<rect x="841.9" y="297.7" width="19" height="238.3" rx="3" fill="#dc2626"/>
-<text x="851.4" y="293.7" text-anchor="middle" class="val">83</text>
-<rect x="863.9" y="297.7" width="19" height="238.3" rx="3" fill="#8b5cf6"/>
-<text x="873.4" y="293.7" text-anchor="middle" class="val">83</text>
-<rect x="885.9" y="345.3" width="19" height="190.7" rx="3" fill="#f97316"/>
-<text x="895.4" y="341.3" text-anchor="middle" class="val">67</text>
-<text x="852.9" y="560" text-anchor="middle" class="cat">Tools</text>
-<rect x="937.3" y="290.5" width="19" height="245.5" rx="3" fill="#64748b"/>
-<text x="946.8" y="286.5" text-anchor="middle" class="val">86</text>
-<rect x="959.3" y="309.8" width="19" height="226.2" rx="3" fill="#0ea5e9"/>
-<text x="968.8" y="305.8" text-anchor="middle" class="val">79</text>
-<rect x="981.3" y="282.7" width="19" height="253.3" rx="3" fill="#dc2626"/>
-<text x="990.8" y="278.7" text-anchor="middle" class="val">89</text>
-<rect x="1003.3" y="295.2" width="19" height="240.8" rx="3" fill="#8b5cf6"/>
-<text x="1012.8" y="291.2" text-anchor="middle" class="val">84</text>
-<rect x="1025.3" y="294.9" width="19" height="241.1" rx="3" fill="#f97316"/>
-<text x="1034.8" y="290.9" text-anchor="middle" class="val">84</text>
-<text x="992.3" y="560" text-anchor="middle" class="cat">Finished Mean</text>
-<text x="36" y="606" class="foot">Reference: meta-models/Muse-Glimmer-1.5-30B (59.58 GB BF16, 202,048 vocab) · Bars show finished-task accuracy (raw means in report) · Zero NaNs</text>
+<rect x="787.1" y="250" width="131.4" height="286" fill="#fef2f2" opacity="0.65"/>
+<rect x="797.9" y="270.0" width="19" height="266.0" rx="3" fill="#64748b"/>
+<text x="807.4" y="266.0" text-anchor="middle" class="val">93</text>
+<rect x="819.9" y="313.5" width="19" height="222.5" rx="3" fill="#0ea5e9"/>
+<text x="829.4" y="309.5" text-anchor="middle" class="val">78</text>
+<rect x="841.9" y="296.3" width="19" height="239.7" rx="3" fill="#dc2626"/>
+<text x="851.4" y="292.3" text-anchor="middle" class="val">84</text>
+<rect x="863.9" y="334.7" width="19" height="201.3" rx="3" fill="#8b5cf6"/>
+<text x="873.4" y="330.7" text-anchor="middle" class="val">70</text>
+<rect x="885.9" y="302.1" width="19" height="233.9" rx="3" fill="#f97316"/>
+<text x="895.4" y="298.1" text-anchor="middle" class="val">82</text>
+<text x="852.9" y="560" text-anchor="middle" class="cat">5-Suite Mean</text>
+<line x1="922.6" y1="250" x2="922.6" y2="536" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>
+<rect x="937.3" y="393.0" width="19" height="143.0" rx="3" fill="#64748b"/>
+<text x="946.8" y="389.0" text-anchor="middle" class="val">50</text>
+<rect x="959.3" y="345.3" width="19" height="190.7" rx="3" fill="#0ea5e9"/>
+<text x="968.8" y="341.3" text-anchor="middle" class="val">67</text>
+<rect x="981.3" y="297.7" width="19" height="238.3" rx="3" fill="#dc2626"/>
+<text x="990.8" y="293.7" text-anchor="middle" class="val">83</text>
+<rect x="1003.3" y="297.7" width="19" height="238.3" rx="3" fill="#8b5cf6"/>
+<text x="1012.8" y="293.7" text-anchor="middle" class="val">83</text>
+<rect x="1025.3" y="345.3" width="19" height="190.7" rx="3" fill="#f97316"/>
+<text x="1034.8" y="341.3" text-anchor="middle" class="val">67</text>
+<text x="992.3" y="560" text-anchor="middle" class="cat">Tools (6)*</text>
+<text x="36" y="606" class="foot">Ref: Muse-Glimmer-1.5-30B (59.58 GB BF16) · Raw acc (truncations = wrong) · *Tools (6) excl. from 5-suite mean</text>
 <text x="1084" y="606" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
 </svg>

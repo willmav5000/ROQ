@@ -20,13 +20,13 @@
 <text x="36" y="64" class="title">Inkling-2-Mini (26B Looped MoE) — All 4 ROQ Quants vs Native NVFP4/MXFP8</text>
 <text x="36" y="86" class="subtitle">Identical 186 matched tasks, bit-exact o200k_base &amp; Inkling-2 chat/tool protocol via roq-serve on 2× AMD R9700 · Zero NaNs</text>
 <rect x="36" y="104" width="250" height="82" class="card"/>
-<text x="52" y="126" class="kpi-lbl">ROQ-MAX FINISHED ACC</text>
-<text x="52" y="156" class="kpi-val-red">87.75%</text>
-<text x="52" y="176" class="kpi-sub">vs 87.97% Native (-0.22 pt) · 85% GPQA</text>
+<text x="52" y="126" class="kpi-lbl">ROQ-MAX 5-SUITE RAW</text>
+<text x="52" y="156" class="kpi-val-red">85.4%</text>
+<text x="52" y="176" class="kpi-sub">vs 87.0% Native (-1.6 pt) · 0.0042 KL</text>
 <rect x="302" y="104" width="250" height="82" class="card"/>
 <text x="318" y="126" class="kpi-lbl">ROQ-ULTRA (8.85 GB)</text>
-<text x="318" y="156" class="kpi-val">85.88%</text>
-<text x="318" y="176" class="kpi-sub">2.21× smaller · 100% GSM8K/AIME/HE fin</text>
+<text x="318" y="156" class="kpi-val">77.0%</text>
+<text x="318" y="176" class="kpi-sub">2.21× smaller · 78.3% pooled raw (141/180)</text>
 <rect x="568" y="104" width="250" height="82" class="card"/>
 <text x="584" y="126" class="kpi-lbl">FOOTPRINT (PRO / ULTRA)</text>
 <text x="584" y="156" class="kpi-val">14.3 / 8.85 GB</text>
@@ -98,26 +98,27 @@
 <rect x="725.7" y="319.2" width="20" height="228.8" rx="3" fill="#f97316"/>
 <rect x="749.7" y="319.2" width="20" height="228.8" rx="3" fill="#8b5cf6"/>
 <text x="711.7" y="572" text-anchor="middle" class="cat">AIME 2025 (10)</text>
-<rect x="791.4" y="357.3" width="20" height="190.7" rx="3" fill="#64748b"/>
-<text x="801.4" y="352.3" text-anchor="middle" class="val">67</text>
-<rect x="815.4" y="357.3" width="20" height="190.7" rx="3" fill="#e11d48"/>
-<text x="825.4" y="352.3" text-anchor="middle" class="val">67</text>
-<rect x="839.4" y="405.0" width="20" height="143.0" rx="3" fill="#0ea5e9"/>
-<rect x="863.4" y="452.7" width="20" height="95.3" rx="3" fill="#f97316"/>
-<rect x="887.4" y="357.3" width="20" height="190.7" rx="3" fill="#8b5cf6"/>
-<text x="849.4" y="572" text-anchor="middle" class="cat">Tool-Calling (6)</text>
-<rect x="922.3" y="262" width="129.7" height="286" fill="#fef2f2" opacity="0.65"/>
-<rect x="929.1" y="308.9" width="20" height="239.1" rx="3" fill="#64748b"/>
-<text x="939.1" y="303.9" text-anchor="middle" class="val">84</text>
-<rect x="953.1" y="312.7" width="20" height="235.3" rx="3" fill="#e11d48"/>
-<text x="963.1" y="307.7" text-anchor="middle" class="val">82</text>
-<rect x="977.1" y="326.8" width="20" height="221.2" rx="3" fill="#0ea5e9"/>
-<text x="987.1" y="321.8" text-anchor="middle" class="val">77</text>
-<rect x="1001.1" y="343.8" width="20" height="204.2" rx="3" fill="#f97316"/>
-<text x="1011.1" y="338.8" text-anchor="middle" class="val">71</text>
-<rect x="1025.1" y="332.7" width="20" height="215.3" rx="3" fill="#8b5cf6"/>
-<text x="1035.1" y="327.7" text-anchor="middle" class="val">75</text>
-<text x="987.1" y="572" text-anchor="middle" class="cat">6-Suite Mean</text>
-<text x="36" y="632" class="foot">Reference: thinkingmachines/Inkling-2-Mini (18.85 GB LLM / 19.53 GB total) · Exact o200k_base · Effort=low · 2× AMD R9700</text>
+<rect x="784.6" y="262" width="129.7" height="286" fill="#fef2f2" opacity="0.65"/>
+<rect x="791.4" y="299.2" width="20" height="248.8" rx="3" fill="#64748b"/>
+<text x="801.4" y="294.2" text-anchor="middle" class="val">87</text>
+<rect x="815.4" y="303.8" width="20" height="244.2" rx="3" fill="#e11d48"/>
+<text x="825.4" y="298.8" text-anchor="middle" class="val">85</text>
+<rect x="839.4" y="311.2" width="20" height="236.8" rx="3" fill="#0ea5e9"/>
+<text x="849.4" y="306.2" text-anchor="middle" class="val">83</text>
+<rect x="863.4" y="322.1" width="20" height="225.9" rx="3" fill="#f97316"/>
+<text x="873.4" y="317.1" text-anchor="middle" class="val">79</text>
+<rect x="887.4" y="327.8" width="20" height="220.2" rx="3" fill="#8b5cf6"/>
+<text x="897.4" y="322.8" text-anchor="middle" class="val">77</text>
+<text x="849.4" y="572" text-anchor="middle" class="cat">5-Suite Mean</text>
+<line x1="918.3" y1="262" x2="918.3" y2="548" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4,4"/>
+<rect x="929.1" y="357.3" width="20" height="190.7" rx="3" fill="#64748b"/>
+<text x="939.1" y="352.3" text-anchor="middle" class="val">67</text>
+<rect x="953.1" y="357.3" width="20" height="190.7" rx="3" fill="#e11d48"/>
+<text x="963.1" y="352.3" text-anchor="middle" class="val">67</text>
+<rect x="977.1" y="405.0" width="20" height="143.0" rx="3" fill="#0ea5e9"/>
+<rect x="1001.1" y="452.7" width="20" height="95.3" rx="3" fill="#f97316"/>
+<rect x="1025.1" y="357.3" width="20" height="190.7" rx="3" fill="#8b5cf6"/>
+<text x="987.1" y="572" text-anchor="middle" class="cat">Tools (6)*</text>
+<text x="36" y="632" class="foot">Ref: Inkling-2-Mini (18.85 GB) · Raw acc (truncations = wrong) · *Tools (6) excl. from 5-suite mean</text>
 <text x="1084" y="632" text-anchor="end" class="foot">github.com/willmav5000/ROQ</text>
 </svg>

@@ -9,8 +9,8 @@ Complete head-to-head evaluation of **Official BF16 (`16.00 bpw · 59.58 GB / 55
 
 > **Headline**:
 > - **DFlash-2 Speculative Decode (`ROQ-v4-Turbo` + 5L `Muse-Glimmer-1.5-30B-assistant`)**: Up to **`283.7 tok/s`** (`399.8 tok/s` peak JSON, **`137.0 tok/s`** mixed bench) on **`1× R9700` (`TP=1`)** and **`383.0 tok/s`** (`579.2 tok/s` peak JSON, **`198.7–204.8 tok/s`** mixed bench) on **`2× R9700` (`TP=2`)**, with continuous-batched DFlash-2 reaching **`229.4 tok/s` (`TP=1`) / `313.3 tok/s` (`TP=2`)** at `B=8` and **`2.97 s` (`TP=1`) / `5.30 s` (`TP=2`)** cold loads via `io_uring` `O_DIRECT` — see [muse_glimmer_dflash2.md](muse_glimmer_dflash2.md), [batched_speculative.md](batched_speculative.md), and [fast_io_loader.md](fast_io_loader.md).
-> - **`ROQ-v4-Turbo` (`3.01 bpw · 10.49 GB / 9.77 GiB`)** is **`5.68×` smaller than BF16**, **`250 MB` smaller than Ora Computing `3.1bpw` (`10.74 GB`)**, and **`1.71 GB` smaller than `ROQ-Turbo v3` (`12.20 GB`)** — yet achieves **`88.57%` finished (`103.2%` of BF16) / `83.72%` raw (`97.5%` of BF16, beating `19.17 GB` `ROQ-Max` by `+4.44 pp`!)**, exact BF16 parity on **GPQA-Diamond (`19/20 = 95.0%`)**, **`100.0%` finished (`49/49`) on HumanEval**, and **`74.8–76.4 tok/s` `TP=2` / `41.9–42.1 tok/s` `TP=1` plain (`--no-mtp`) decode** (beating Ora's RTX 4090 `68.9 tok/s` and `ROQ-Turbo v3` `61.5 tok/s`!).
-> - **`ROQ-v4-Ultra` (`2.48 bpw · 8.65 GB / 8.05 GiB`)** is **`6.89×` smaller than BF16**, **`230 MB` smaller than Ora Computing `2.5bpw` (`8.88 GB`)**, and **`940 MB` smaller than `ROQ-Ultra v3` (`9.59 GB`)** — retaining **`84.18%` finished (`98.1%` of BF16; `+18.01 pp` raw jump vs `10.73 GB` v1!)** at **`79.8 tok/s` `TP=2` (`4.48×` faster than BF16, beating Ora's `77.6 tok/s`!)**, **`1,613.5 tok/s` prefill (`56.6×` BF16)**, and live **`21.0 tok/s` at `262K` / `6.7 tok/s` at `1M` context**!
+> - **`ROQ-v4-Turbo` (`3.01 bpw · 10.49 GB / 9.77 GiB`)** is **`5.68×` smaller than BF16**, **`250 MB` smaller than Ora Computing `3.1bpw` (`10.74 GB`)**, and **`1.71 GB` smaller than `ROQ-Turbo v3` (`12.20 GB`)** — retaining **`83.8%` 5-suite raw / `87.2%` pooled raw (`157/180`, `95.7%` of BF16 pooled; beating `19.17 GB` `ROQ-Max` `81.8%`!)**, exact BF16 parity on **GPQA-Diamond (`19/20 = 95.0%`)**, **`98.0%` (`49/50`) raw on HumanEval**, and **`74.8–76.4 tok/s` `TP=2` / `41.9–42.1 tok/s` `TP=1` plain (`--no-mtp`) decode** (beating Ora's RTX 4090 `68.9 tok/s` and `ROQ-Turbo v3` `61.5 tok/s`!).
+> - **`ROQ-v4-Ultra` (`2.48 bpw · 8.65 GB / 8.05 GiB`)** is **`6.89×` smaller than BF16**, **`230 MB` smaller than Ora Computing `2.5bpw` (`8.88 GB`)**, and **`940 MB` smaller than `ROQ-Ultra v3` (`9.59 GB`)** — achieving **`70.4%` 5-suite raw / `77.2%` pooled raw (`139/180`, `+21.6 pp` 5-suite raw jump vs `10.73 GB` v1!)** at **`79.8 tok/s` `TP=2` (`4.48×` faster than BF16, beating Ora's `77.6 tok/s`!)**, **`1,613.5 tok/s` prefill (`56.6×` BF16)**, and live **`21.0 tok/s` at `262K` / `6.7 tok/s` at `1M` context**!
 > - **`ROQ-v4-Pro` (`4.08 bpw · 14.20 GB / 13.22 GiB`)** cuts held-out 5-domain KL to **`0.03279`** (**`-13.9%` lower KL than `19.49 GB` `ROQ-Max v3` `0.03807` at `5.29 GB` smaller**, **`+2.60%` WikiText-2 ΔPPL**, **`99.92%` Top-5**) at **`60.8 tok/s` `TP=2`**.
 
 ---
@@ -55,35 +55,39 @@ Evaluated over `2,555` held-out 5-domain tokens (`5 × 511`) and `2,044` WikiTex
 | *ROQ-Turbo v3 (`3.50 bpw · 12.20 GB`)* | *`12.20 GB`* | *`0.11377`* | *`92.05%`* | *`99.45%`* | *`0.03873`* | *`0.04396`* | *`0.06748`* | *`0.11290`* | — |
 | *ROQ-Ultra v3 (`2.75 bpw · 9.59 GB`)* | *`9.59 GB`* | *`0.20905`* | *`87.32%`* | *`98.24%`* | *`0.09252`* | *`0.08880`* | *`0.11567`* | *`0.17530`* | — |
 
-> **Note on `Code` domain**: `ROQ-v4-Turbo` beats `ROQ-Turbo v3` (`12.20 GB`) on **all 4 non-memorized domains** (`MMLU-Pro`, `Science`, `Tools`, `Math`) at `1.71 GB` smaller, and `ROQ-v4-Ultra` (`8.65 GB`) beats `ROQ-Ultra v3` (`9.59 GB`) on `MMLU-Pro`, `Science`, `Tools`, and overall `Top-1%` at `940 MB` smaller. On live **HumanEval coding unit tests**, `ROQ-v4-Turbo` scores **`98.0%` (`49/50`) raw / `100.0%` (`49/49`) finished** and `ROQ-v4-Ultra` scores **`94.0%` (`47/50`) raw / `97.9%` (`47/48`) finished**.
+> **Note on `Code` domain**: `ROQ-v4-Turbo` beats `ROQ-Turbo v3` (`12.20 GB`) on **all 4 non-memorized domains** (`MMLU-Pro`, `Science`, `Tools`, `Math`) at `1.71 GB` smaller, and `ROQ-v4-Ultra` (`8.65 GB`) beats `ROQ-Ultra v3` (`9.59 GB`) on `MMLU-Pro`, `Science`, `Tools`, and overall `Top-1%` at `940 MB` smaller. On live **HumanEval coding unit tests**, `ROQ-v4-Turbo` scores **`98.0%` (`49/50`) raw** and `ROQ-v4-Ultra` scores **`94.0%` (`47/50`) raw**.
 
 ---
 
 ## 3. Head-to-Head Capability Benchmarks vs Official BF16 (`186` Identical Tasks)
 
-All checkpoints evaluated on the exact same `186` tasks (`--reasoning-effort low`, zero NaNs):
+All checkpoints evaluated on the exact same `186` tasks (`--reasoning-effort low`, zero NaNs). Primary rankings use **Raw Accuracy** (truncations counted as wrong) across the **5 standard suites (`180` tasks)**; the 6-task `Tools` schema smoke test is reported separately so small-sample variance does not distort the headline mean.
 
-### A. Finished-Only Accuracy (Matching Reasoning-Cap Protocol)
+### A. Raw Accuracy (Primary — Truncations Counted as Wrong)
 
-| Model / Tier | HumanEval (`50`) | GSM8K (`50`) | MMLU-Pro (`50`) | GPQA-Diamond (`20`) | AIME 2025 (`10`) | Tool-Calling (`6`) | **6-Suite Finished Mean** | **Retained vs BF16** |
+| Model / Tier | HumanEval (`50`) | GSM8K (`50`) | MMLU-Pro (`50`) | GPQA-Diamond (`20`) | AIME 2025 (`10`) | **5-Suite Raw Mean** | **Pooled Raw (`180`)** | Tools (`6`)* |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Official BF16 (`16.00 bpw · 59.58 GB`)** | `100.0%` (`50/50`) | `98.0%` (`49/50`) | `72.0%` (`36/50`) | `95.0%` (`19/20`) | `100.0%` (`10/10`) | `50.0%` (`3/6`) | **`85.83%`** | `100.0%` |
-| **`ROQ-v4-Pro (4.08 bpw · 14.20 GB)`** | **`100.0%`** (`49/49`) | `94.0%` (`47/50`) | `62.0%` (`31/50`) | `89.5%` (`17/19`) | `62.5%` (`5/8`) | `66.7%` (`4/6`) | **`79.11%`** | `92.2%` |
-| **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB)`** | **`100.0%`** (`49/49`) | **`96.0%`** (`48/50`) | **`71.4%`** (`35/49`) | **`95.0%`** (`19/20`) | **`85.7%`** (`6/7`) | **`83.3%`** (`5/6`) | **`88.57%`** | **`103.2%`** |
-| **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB)`** | **`97.9%`** (`47/48`) | **`94.0%`** (`47/50`) | `56.2%` (`27/48`) | `73.7%` (`14/19`) | **`100.0%`** (`4/4`) | **`83.3%`** (`5/6`) | **`84.18%`** | **`98.1%`** |
-| *ROQ-Max (v1 · `19.17 GB`)* | *`100.0%` (`49/49`)* | *`100.0%` (`50/50`)* | *`57.1%` (`28/49`)* | *`94.4%` (`17/18`)* | *`87.5%` (`7/8`)* | *`66.7%` (`4/6`)* | *`84.29%`* | *`98.2%`* |
-| *ROQ-Ultra (v1 · `10.73 GB`)* | *`85.7%` (`36/42`)* | *`87.0%` (`40/46`)* | *`53.9%` (`21/39`)* | *`66.7%` (`8/12`)* | *`100.0%` (`1/1`)* | *`83.3%` (`5/6`)* | *`79.42%`* | *`92.5%`* |
+| **Official BF16 (`16.00 bpw · 59.58 GB`)** | **`100.0%`** (`50/50`) | **`98.0%`** (`49/50`) | **`72.0%`** (`36/50`) | **`95.0%`** (`19/20`) | **`100.0%`** (`10/10`) | **`93.00%`** | **`91.1%`** (`164/180`) | `50.0%` (`3/6`) |
+| **`ROQ-v4-Pro (4.08 bpw · 14.20 GB)`** | `98.0%` (`49/50`) | `94.0%` (`47/50`) | `62.0%` (`31/50`) | `85.0%` (`17/20`) | `50.0%` (`5/10`) | `77.80%` | `82.8%` (`149/180`) | `66.7%` (`4/6`) |
+| **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB)`** | **`98.0%`** (`49/50`) | **`96.0%`** (`48/50`) | **`70.0%`** (`35/50`) | **`95.0%`** (`19/20`) | **`60.0%`** (`6/10`) | **`83.80%`** | **`87.2%`** (`157/180`) | `83.3%` (`5/6`) |
+| **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB)`** | `94.0%` (`47/50`) | `94.0%` (`47/50`) | `54.0%` (`27/50`) | `70.0%` (`14/20`) | `40.0%` (`4/10`) | `70.40%` (`+21.6 pp` vs v1) | `77.2%` (`139/180`) | `83.3%` (`5/6`) |
+| *ROQ-Max (v1 · `19.17 GB`)* | *`98.0%` (`49/50`)* | *`100.0%` (`50/50`)* | *`56.0%` (`28/50`)* | *`85.0%` (`17/20`)* | *`70.0%` (`7/10`)* | *`81.80%`* | *`83.9%` (`151/180`)* | *`66.7%` (`4/6`)* |
+| *ROQ-Ultra (v1 · `10.73 GB`)* | *`72.0%` (`36/50`)* | *`80.0%` (`40/50`)* | *`42.0%` (`21/50`)* | *`40.0%` (`8/20`)* | *`10.0%` (`1/10`)* | *`48.80%`* | *`58.9%` (`106/180`)* | *`83.3%` (`5/6`)* |
 
-### B. Raw Accuracy (All 186 Tasks, Truncations Counted as Wrong)
+*\*`Tools (6)` is a 6-task `<atem:function_calls>` smoke test excluded from the 5-suite mean (BF16 emitted valid `tool_calls` on all 5 tool tasks and `stop` on `no_tool_needed`, tripping strict argument checks on `go_inspect`, `write_go`, and `multi_turn`). Note that on small-N greedy decoding (`N=10` AIME), individual quant trajectories vary; full-vocab KL divergence (`0.0328` Pro < `0.1329` Turbo < `0.2386` Ultra) is the monotonic fidelity metric.*
 
-| Model / Tier | HumanEval (`50`) | GSM8K (`50`) | MMLU-Pro (`50`) | GPQA-Diamond (`20`) | AIME 2025 (`10`) | Tool-Calling (`6`) | **6-Suite Raw Mean** | **Retained vs BF16** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Official BF16 (`16.00 bpw · 59.58 GB`)** | `100.0%` (`50/50`) | `98.0%` (`49/50`) | `72.0%` (`36/50`) | `95.0%` (`19/20`) | `100.0%` (`10/10`) | `50.0%` (`3/6`) | **`85.83%`** | `100.0%` |
-| **`ROQ-v4-Pro (4.08 bpw · 14.20 GB)`** | **`98.0%`** (`49/50`) | `94.0%` (`47/50`) | `62.0%` (`31/50`) | `85.0%` (`17/20`) | `50.0%` (`5/10`) | `66.7%` (`4/6`) | **`75.95%`** | `88.5%` |
-| **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB)`** | **`98.0%`** (`49/50`) | **`96.0%`** (`48/50`) | **`70.0%`** (`35/50`) | **`95.0%`** (`19/20`) | **`60.0%`** (`6/10`) | **`83.3%`** (`5/6`) | **`83.72%`** | **`97.5%`** |
-| **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB)`** | **`94.0%`** (`47/50`) | **`94.0%`** (`47/50`) | **`54.0%`** (`27/50`) | **`70.0%`** (`14/20`) | **`40.0%`** (`4/10`) | **`83.3%`** (`5/6`) | **`72.56%`** | **`84.5%`** (`+18.0 pp` vs v1) |
-| *ROQ-Max (v1 · `19.17 GB`)* | *`98.0%` (`49/50`)* | *`100.0%` (`50/50`)* | *`56.0%` (`28/50`)* | *`85.0%` (`17/20`)* | *`70.0%` (`7/10`)* | *`66.7%` (`4/6`)* | *`79.28%`* | *`92.4%`* |
-| *ROQ-Ultra (v1 · `10.73 GB`)* | *`72.0%` (`36/50`)* | *`80.0%` (`40/50`)* | *`42.0%` (`21/50`)* | *`40.0%` (`8/20`)* | *`10.0%` (`1/10`)* | *`83.3%` (`5/6`)* | *`54.55%`* | *`63.6%`* |
+### B. Reference Only: Finished-Only Breakdown (Excluding Token-Cap Truncations)
+
+> *Note: Finished-only percentages exclude tasks that hit the generation cap and therefore suffer from survivorship bias on harder suites (e.g., `ROQ-v4-Ultra` finished `4/10` AIME tasks for `4/4 = 100%` finished vs `40%` raw). Included for completeness alongside the raw table above.*
+
+| Model / Tier | HumanEval | GSM8K | MMLU-Pro | GPQA-Diamond | AIME 2025 | Tools (`6`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Official BF16 (`16.00 bpw · 59.58 GB`)** | `100.0%` (`50/50`) | `98.0%` (`49/50`) | `72.0%` (`36/50`) | `95.0%` (`19/20`) | `100.0%` (`10/10`) | `50.0%` (`3/6`) |
+| **`ROQ-v4-Pro (4.08 bpw · 14.20 GB)`** | `100.0%` (`49/49`) | `94.0%` (`47/50`) | `62.0%` (`31/50`) | `89.5%` (`17/19`) | `62.5%` (`5/8`) | `66.7%` (`4/6`) |
+| **`ROQ-v4-Turbo (3.01 bpw · 10.49 GB)`** | `100.0%` (`49/49`) | `96.0%` (`48/50`) | `71.4%` (`35/49`) | `95.0%` (`19/20`) | `85.7%` (`6/7`) | `83.3%` (`5/6`) |
+| **`ROQ-v4-Ultra (2.48 bpw · 8.65 GB)`** | `97.9%` (`47/48`) | `94.0%` (`47/50`) | `56.2%` (`27/48`) | `73.7%` (`14/19`) | `100.0%` (`4/4`) | `83.3%` (`5/6`) |
+| *ROQ-Max (v1 · `19.17 GB`)* | *`100.0%` (`49/49`)* | *`100.0%` (`50/50`)* | *`57.1%` (`28/49`)* | *`94.4%` (`17/18`)* | *`87.5%` (`7/8`)* | *`66.7%` (`4/6`)* |
+| *ROQ-Ultra (v1 · `10.73 GB`)* | *`85.7%` (`36/42`)* | *`87.0%` (`40/46`)* | *`53.9%` (`21/39`)* | *`66.7%` (`8/12`)* | *`100.0%` (`1/1`)* | *`83.3%` (`5/6`)* |
 
 ---
 
