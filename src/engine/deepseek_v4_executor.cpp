@@ -59,7 +59,7 @@ ModelMetadata DeepSeekV4Engine::metadata() const {
 double DeepSeekV4Engine::vram_used_gb() const {
     size_t tot = vision_.vram_bytes();
     for (int r = 0; r < tp_size_; ++r) tot += ranks_[r].vram_bytes;
-    return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+    return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0) + lora_reg_.total_vram_gb();
 }
 
 double DeepSeekV4Engine::estimate_kv_vram_gb(int target_ctx, KVCodec /*kvc*/) const {
@@ -142,9 +142,7 @@ void DeepSeekV4Engine::run_linear(int r, const float* d_x, const Dsv4MatrixGPU& 
     if (is_ft_codec(W.mat.codec)) {
         launch_roq_ft_linear(d_x, W.mat.d_ptr, d_out, M, N, K, W.mat.codec, s,
                              accumulate, W.mat.hadamard_seed, W.mat.out_fwht_seed);
-        return;
-    }
-    if (W.is_native_fp8()) {
+    } else if (W.is_native_fp8()) {
         if (!accumulate) {
             launch_dsv4_fp8_b32_matmul(d_x, static_cast<const uint8_t*>(W.mat.d_ptr), W.d_fp8_scale,
                                        d_out, M, N, K, is_reference_mode_, s);
@@ -153,12 +151,13 @@ void DeepSeekV4Engine::run_linear(int r, const float* d_x, const Dsv4MatrixGPU& 
             // Better: caller handles accumulate cleanly by writing to d_x_sub (free during shared expert!) and adding!
             throw std::runtime_error("native FP8 linear accumulate should be done via explicit add");
         }
-        return;
-    }
-    if (W.mat.codec == Codec::FP32) {
+    } else if (W.mat.codec == Codec::FP32) {
         launch_dsv4_fp32_linear(d_x, static_cast<const float*>(W.mat.d_ptr), d_out, M, N, K, accumulate, s);
     } else {
         launch_dsv4_bf16_linear(d_x, static_cast<const uint16_t*>(W.mat.d_ptr), d_out, M, N, K, accumulate, s);
+    }
+    if (W.mat.lora != nullptr) {
+        launch_lora_add(d_x, *W.mat.lora, d_out, M, N, 0, s);
     }
 }
 
@@ -300,12 +299,13 @@ void DeepSeekV4Engine::forward_chunk(const std::vector<int32_t>& tokens, int off
 
             bool did_xsub_reuse = false;
             if (is_ft_codec(lw.wq_a.mat.codec) && is_ft_codec(lw.wkv.mat.codec) &&
-                lw.wq_a.mat.hadamard_seed == lw.wkv.mat.hadamard_seed) {
+                lw.wq_a.mat.hadamard_seed == lw.wkv.mat.hadamard_seed &&
+                lw.wq_a.mat.lora == nullptr && lw.wkv.mat.lora == nullptr) {
                 const uint32_t sd = lw.wq_a.mat.hadamard_seed;
                 bool ok = true;
-                if (need_comp_kv   && (!is_ft_codec(lw.comp_wkv.mat.codec)   || lw.comp_wkv.mat.hadamard_seed   != sd)) ok = false;
-                if (need_comp_gate && (!is_ft_codec(lw.comp_wgate.mat.codec) || lw.comp_wgate.mat.hadamard_seed != sd)) ok = false;
-                if (need_ix_w      && (!is_ft_codec(lw.ix_weights_proj.mat.codec) || lw.ix_weights_proj.mat.hadamard_seed != sd)) ok = false;
+                if (need_comp_kv   && (!is_ft_codec(lw.comp_wkv.mat.codec)   || lw.comp_wkv.mat.hadamard_seed   != sd || lw.comp_wkv.mat.lora != nullptr)) ok = false;
+                if (need_comp_gate && (!is_ft_codec(lw.comp_wgate.mat.codec) || lw.comp_wgate.mat.hadamard_seed != sd || lw.comp_wgate.mat.lora != nullptr)) ok = false;
+                if (need_ix_w      && (!is_ft_codec(lw.ix_weights_proj.mat.codec) || lw.ix_weights_proj.mat.hadamard_seed != sd || lw.ix_weights_proj.mat.lora != nullptr)) ok = false;
                 if (ok) {
                     const void* ws[5];
                     float*      ys[5];
@@ -334,7 +334,8 @@ void DeepSeekV4Engine::forward_chunk(const std::vector<int32_t>& tokens, int off
             launch_dsv4_rmsnorm(sc.d_qr, lw.d_q_norm, sc.d_qr, T, cfg_.q_lora_rank, cfg_.rms_norm_eps, s);
             bool did_qr_reuse = false;
             if (need_ix_w && is_ft_codec(lw.wq_b.mat.codec) && is_ft_codec(lw.ix_wq_b.mat.codec) &&
-                lw.wq_b.mat.hadamard_seed == lw.ix_wq_b.mat.hadamard_seed) {
+                lw.wq_b.mat.hadamard_seed == lw.ix_wq_b.mat.hadamard_seed &&
+                lw.wq_b.mat.lora == nullptr && lw.ix_wq_b.mat.lora == nullptr) {
                 const void* ws[2]    = {lw.wq_b.mat.d_ptr, lw.ix_wq_b.mat.d_ptr};
                 float* ys[2]         = {sc.d_q, sc.d_ix_q};
                 const int ns[2]      = {lw.wq_b.mat.rows, lw.ix_wq_b.mat.rows};
@@ -686,7 +687,8 @@ void DeepSeekV4Engine::forward_chunk(const std::vector<int32_t>& tokens, int off
             // Shared Expert (replicated on both ranks): silu(min(w1(x), 10)) * clamp(w3(x), -10, 10) -> w2 + add!
             auto tp_sh = tic();
             if (is_ft_codec(lw.shared_w1.mat.codec) && is_ft_codec(lw.shared_w3.mat.codec) &&
-                lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed) {
+                lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed &&
+                lw.shared_w1.mat.lora == nullptr && lw.shared_w3.mat.lora == nullptr) {
                 const void* ws[2] = {lw.shared_w1.mat.d_ptr, lw.shared_w3.mat.d_ptr};
                 float* ys[2]      = {sc.d_shared_g, sc.d_shared_u};
                 const int ns[2]   = {lw.shared_w1.mat.rows, lw.shared_w3.mat.rows};
@@ -741,7 +743,8 @@ void DeepSeekV4Engine::forward_chunk(const std::vector<int32_t>& tokens, int off
                                               sc.topk_sc.d_blk_max, sc.topk_sc.d_blk_sum,
                                               sc.topk_sc.d_out_vals, sc.topk_sc.d_out_idx,
                                               sc.topk_sc.d_out_max, sc.topk_sc.d_out_sum, s);
-            } else if (greedy_argmax && !all_logits && is_ft_codec(rk.lm_head.codec) && log_rows <= 8) {
+            } else if (greedy_argmax && !all_logits && is_ft_codec(rk.lm_head.codec) &&
+                       rk.lm_head.lora == nullptr && log_rows <= 8) {
                 launch_roq_ft_lm_head_argmax(x_lm, rk.lm_head.d_ptr, rk.lm_head.codec,
                                              rk.lm_head.hadamard_seed, rk.lm_head.out_fwht_seed,
                                              log_rows, rk.vocab_count, H,
@@ -949,12 +952,13 @@ void DeepSeekV4Engine::record_decode_rank(int r, DeepSeekV4SequenceState& st,
 
         bool did_xsub_reuse = false;
         if (is_ft_codec(lw.wq_a.mat.codec) && is_ft_codec(lw.wkv.mat.codec) &&
-            lw.wq_a.mat.hadamard_seed == lw.wkv.mat.hadamard_seed) {
+            lw.wq_a.mat.hadamard_seed == lw.wkv.mat.hadamard_seed &&
+            lw.wq_a.mat.lora == nullptr && lw.wkv.mat.lora == nullptr) {
             const uint32_t sd = lw.wq_a.mat.hadamard_seed;
             bool ok = true;
-            if (need_comp_kv   && (!is_ft_codec(lw.comp_wkv.mat.codec)   || lw.comp_wkv.mat.hadamard_seed   != sd)) ok = false;
-            if (need_comp_gate && (!is_ft_codec(lw.comp_wgate.mat.codec) || lw.comp_wgate.mat.hadamard_seed != sd)) ok = false;
-            if (need_ix_w      && (!is_ft_codec(lw.ix_weights_proj.mat.codec) || lw.ix_weights_proj.mat.hadamard_seed != sd)) ok = false;
+            if (need_comp_kv   && (!is_ft_codec(lw.comp_wkv.mat.codec)   || lw.comp_wkv.mat.hadamard_seed   != sd || lw.comp_wkv.mat.lora != nullptr)) ok = false;
+            if (need_comp_gate && (!is_ft_codec(lw.comp_wgate.mat.codec) || lw.comp_wgate.mat.hadamard_seed != sd || lw.comp_wgate.mat.lora != nullptr)) ok = false;
+            if (need_ix_w      && (!is_ft_codec(lw.ix_weights_proj.mat.codec) || lw.ix_weights_proj.mat.hadamard_seed != sd || lw.ix_weights_proj.mat.lora != nullptr)) ok = false;
             if (ok) {
                 const void* ws[5]; float* ys[5]; int ns[5]; Codec cs[5]; uint32_t os[5];
                 int np = 0;
@@ -978,7 +982,8 @@ void DeepSeekV4Engine::record_decode_rank(int r, DeepSeekV4SequenceState& st,
         launch_dsv4_rmsnorm(sc.d_qr, lw.d_q_norm, sc.d_qr, 1, cfg_.q_lora_rank, cfg_.rms_norm_eps, s);
         bool did_qr_reuse = false;
         if (need_ix_w && is_ft_codec(lw.wq_b.mat.codec) && is_ft_codec(lw.ix_wq_b.mat.codec) &&
-            lw.wq_b.mat.hadamard_seed == lw.ix_wq_b.mat.hadamard_seed) {
+            lw.wq_b.mat.hadamard_seed == lw.ix_wq_b.mat.hadamard_seed &&
+            lw.wq_b.mat.lora == nullptr && lw.ix_wq_b.mat.lora == nullptr) {
             const void* ws[2]    = {lw.wq_b.mat.d_ptr, lw.ix_wq_b.mat.d_ptr};
             float* ys[2]         = {sc.d_q, sc.d_ix_q};
             const int ns[2]      = {lw.wq_b.mat.rows, lw.ix_wq_b.mat.rows};
@@ -1112,7 +1117,8 @@ void DeepSeekV4Engine::record_decode_rank(int r, DeepSeekV4SequenceState& st,
         if (tp_size_ == 2) allreduce_chunked(comm_, r, sc.d_sub_out, H, s);
 
         if (is_ft_codec(lw.shared_w1.mat.codec) && is_ft_codec(lw.shared_w3.mat.codec) &&
-            lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed) {
+            lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed &&
+            lw.shared_w1.mat.lora == nullptr && lw.shared_w3.mat.lora == nullptr) {
             const void* ws[2] = {lw.shared_w1.mat.d_ptr, lw.shared_w3.mat.d_ptr};
             float* ys[2]      = {sc.d_shared_g, sc.d_shared_u};
             const int ns[2]   = {lw.shared_w1.mat.rows, lw.shared_w3.mat.rows};
@@ -1143,7 +1149,7 @@ void DeepSeekV4Engine::record_decode_rank(int r, DeepSeekV4SequenceState& st,
                                       sc.topk_sc.d_blk_max, sc.topk_sc.d_blk_sum,
                                       sc.topk_sc.d_out_vals, sc.topk_sc.d_out_idx,
                                       sc.topk_sc.d_out_max, sc.topk_sc.d_out_sum, s);
-    } else if (is_ft_codec(rk.lm_head.codec)) {
+    } else if (is_ft_codec(rk.lm_head.codec) && rk.lm_head.lora == nullptr) {
         launch_roq_ft_lm_head_argmax(sc.d_x_sub, rk.lm_head.d_ptr, rk.lm_head.codec,
                                      rk.lm_head.hadamard_seed, rk.lm_head.out_fwht_seed,
                                      1, rk.vocab_count, H,

@@ -1209,9 +1209,23 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. Handle normal text + <tool_call>...</tool_call> (or Hy4.1 <tool_calls:opensource>...) detection
-        const std::string kOpen  = (meta.arch == ModelArch::HY_V4_FLASH) ? "<tool_calls:opensource>" : "<tool_call>";
-        const std::string kClose = (meta.arch == ModelArch::HY_V4_FLASH) ? "</tool_calls:opensource>" : "</tool_call>";
+        // 2. Handle normal text + tool-call block detection:
+        //    - Qwen4 / LFM3  : <tool_call>...</tool_call>
+        //    - DeepSeek-V4.1 : <｜DSML｜ calls>...</｜DSML｜ calls>
+        //    - Hy4.1-flash   : <tool_calls:opensource>...</tool_calls:opensource>
+        //    - LFM2          : <|tool_call_start|>...<|tool_call_end|>
+        std::string kOpen  = "<tool_call>";
+        std::string kClose = "</tool_call>";
+        if (meta.arch == ModelArch::DEEPSEEK_V4) {
+            kOpen  = "<｜DSML｜ calls>";
+            kClose = "</｜DSML｜ calls>";
+        } else if (meta.arch == ModelArch::HY_V4_FLASH) {
+            kOpen  = "<tool_calls:opensource>";
+            kClose = "</tool_calls:opensource>";
+        } else if (meta.arch == ModelArch::LFM2) {
+            kOpen  = "<|tool_call_start|>";
+            kClose = "<|tool_call_end|>";
+        }
         while (!r.stream_buf.empty()) {
             if (!r.in_tool_call) {
                 size_t open_pos = r.stream_buf.find(kOpen);
@@ -1237,12 +1251,21 @@ int main(int argc, char** argv) {
             }
             if (r.in_tool_call) {
                 size_t close_pos = r.stream_buf.find(kClose);
-                if (close_pos == std::string::npos) break; // wait for closing tag
-                std::string one_block = r.stream_buf.substr(0, close_pos + kClose.size());
-                r.stream_buf.erase(0, close_pos + kClose.size());
+                if (close_pos == std::string::npos && !is_final) break; // wait for closing tag
+                size_t end_i = (close_pos != std::string::npos) ? (close_pos + kClose.size()) : r.stream_buf.size();
+                std::string one_block = r.stream_buf.substr(0, end_i);
+                r.stream_buf.erase(0, end_i);
                 r.in_tool_call = false;
 
                 auto parsed = tok->parse_assistant_response(one_block, r.tools);
+                if (parsed.tool_calls.empty()) {
+                    if (!one_block.empty()) {
+                        Json d = Json::object();
+                        d.set("content", one_block);
+                        send_sse_delta(r, std::move(d));
+                    }
+                    continue;
+                }
                 for (const auto& tc : parsed.tool_calls) {
                     int idx = r.emitted_tool_calls++;
                     Json fn = Json::object();

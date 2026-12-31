@@ -1010,10 +1010,12 @@ int LfmEngine::load_lora_adapter(const std::string& name, const std::string& ada
             const auto* pk = host.find(lp + "self_attn.k_proj");
             const auto* pv = host.find(lp + "self_attn.v_proj");
             const auto* po = host.find_any({lp + "self_attn.o_proj", lp + "self_attn.out_proj"});
+            const auto* pg = ranks_[0].layers[l].has_attn_gate ? host.find(lp + "self_attn.gate_proj") : nullptr;
             if (pq) ++matched_logical;
             if (pk) ++matched_logical;
             if (pv) ++matched_logical;
             if (po) ++matched_logical;
+            if (pg) ++matched_logical;
             for (int r = 0; r < tp_size_; ++r) {
                 auto& ly = ranks_[r].layers[l];
                 if (ly.has_fused_qkv) {
@@ -1026,6 +1028,11 @@ int LfmEngine::load_lora_adapter(const std::string& name, const std::string& ada
                     if (pq) { LoraSlot s = LoraRegistry::upload_col_split(*pq, r * q_loc, q_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.q_proj, s}); }
                     if (pk) { LoraSlot s = LoraRegistry::upload_col_split(*pk, r * kv_loc, kv_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.k_proj, s}); }
                     if (pv) { LoraSlot s = LoraRegistry::upload_col_split(*pv, r * kv_loc, kv_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.v_proj, s}); }
+                }
+                if (pg && ly.gate_proj.d_ptr) {
+                    LoraSlot s = LoraRegistry::upload_col_split(*pg, r * ly.gate_proj.rows, ly.gate_proj.rows, r);
+                    ad.vram_bytes += s.vram_bytes;
+                    ad.bindings.push_back({&ly.gate_proj, s});
                 }
                 if (po) {
                     LoraSlot s = LoraRegistry::upload_row_split(*po, r * q_loc, q_loc, r);
@@ -1357,7 +1364,7 @@ void LfmEngine::forward_chunk(const std::vector<int32_t>& tokens, LfmSequenceSta
         const int local_kv = cfg_.num_key_value_heads / tp_size_;
         const int hd = cfg_.head_dim;
         const int I_local = cfg_.intermediate_size / tp_size_;
-        const bool can_fuse_pf = ((H & 127) == 0 && H <= 16384);
+        const bool can_fuse_pf = ((H & 127) == 0 && H <= 16384 && !lora_reg_.has_active());
 
         if (!can_fuse_pf) {
             for (int i = 0; i < L; ++i) {
@@ -1690,7 +1697,7 @@ void LfmEngine::launch_decode_body_rank(int r, LfmSequenceState& st, int pos_sta
                                       sc.d_tokens, sc.d_res, 1, H, 1, rs.codebooks, rs.stream, cfg_.vocab_size);
     }
 
-    const bool can_fuse_m1 = ((H & 127) == 0 && H <= 16384);
+    const bool can_fuse_m1 = ((H & 127) == 0 && H <= 16384 && !lora_reg_.has_active());
     if (!can_fuse_m1) {
         for (int i = 0; i < L; ++i) run_layer_rank(r, i, st, 1, pos_static, d_pos_ptr, true);
         launch_lfm_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, 1, H, cfg_.norm_eps, rs.stream);

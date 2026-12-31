@@ -744,14 +744,16 @@ int main() {
     check_hip(hipStreamCreate(&stream), "streamCreate");
     std::mt19937 rng(1337);
 
-    // 1. Decode Wave32 paths (T = 1..8) + arbitrary ranks, strided slices, bias, zero scale
+    // 1. Decode Wave32 paths (T = 1..8) + arbitrary ranks (including R=1), strided slices, bias, zero scale
+    run_single_kernel_case(1, 4096, 1, 5120, 5120, 0,  1.0f, 1.0f, false, rng, stream); // Rank-1 (DeepSeek-V4 wo_b TP=2 shard)
     run_single_kernel_case(1, 512, 8,  384, 384, 0,  2.0f, 1.0f, false, rng, stream);
     run_single_kernel_case(1, 520, 4,  311, 400, 32, 1.5f, 0.5f, true,  rng, stream);
     run_single_kernel_case(2, 384, 16, 256, 512, 128, 1.0f, 1.0f, false, rng, stream);
     run_single_kernel_case(4, 1024, 32, 512, 512, 0, 0.5f, 2.0f, true,  rng, stream);
     run_single_kernel_case(8, 384, 64, 256, 256, 0,  1.0f, 0.0f, false, rng, stream); // scale = 0 -> exact y0!
 
-    // 2. Prefill gfx1201 BF16 WMMA paths (T > 8) + non-multiple-of-16 ranks & strides
+    // 2. Prefill gfx1201 BF16 WMMA paths (T > 8) + non-multiple-of-16 ranks (including R=1) & strides
+    run_single_kernel_case(37, 4096, 1, 5120, 5120, 0,  1.0f, 1.0f, false, rng, stream); // Rank-1 WMMA Split-K prefill
     run_single_kernel_case(17,  384, 12, 256, 320, 24, 1.0f, 1.0f, true,  rng, stream);
     run_single_kernel_case(64,  512, 32, 512, 512, 0,  2.0f, 0.5f, false, rng, stream);
     run_single_kernel_case(131, 520, 96, 311, 400, 16, 0.75f, 1.0f, true, rng, stream);

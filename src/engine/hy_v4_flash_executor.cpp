@@ -296,6 +296,9 @@ void HyV4FlashEngine::run_prefill_chunk(const std::vector<int32_t>& tokens,
                     lw.gate_proj.d_ptr, lw.gate_proj.rows, lw.gate_proj.codec, lw.gate_proj.out_fwht_seed, sc.d_gate,
                     lw.q_a_proj.d_ptr,  lw.q_a_proj.rows,  lw.q_a_proj.codec,  lw.q_a_proj.out_fwht_seed,  sc.d_q_resid,
                     lw.kv_a_proj.d_ptr, lw.kv_a_proj.rows, lw.kv_a_proj.codec, lw.kv_a_proj.out_fwht_seed, sc.d_kv_raw, s);
+                if (lw.gate_proj.lora) launch_lora_add(sc.d_x_sub, *lw.gate_proj.lora, sc.d_gate,    1, lw.gate_proj.rows, 0, s);
+                if (lw.q_a_proj.lora)  launch_lora_add(sc.d_x_sub, *lw.q_a_proj.lora,  sc.d_q_resid, 1, lw.q_a_proj.rows,  0, s);
+                if (lw.kv_a_proj.lora) launch_lora_add(sc.d_x_sub, *lw.kv_a_proj.lora, sc.d_kv_raw,  1, lw.kv_a_proj.rows, 0, s);
             } else {
                 const DeviceMatrix* ams[3] = {&lw.gate_proj, &lw.q_a_proj, &lw.kv_a_proj};
                 float* aos[3]              = {sc.d_gate, sc.d_q_resid, sc.d_kv_raw};
@@ -396,6 +399,9 @@ void HyV4FlashEngine::run_prefill_chunk(const std::vector<int32_t>& tokens,
                         lw.pre_expert_proj.d_ptr, lw.pre_expert_proj.rows, lw.pre_expert_proj.codec, lw.pre_expert_proj.out_fwht_seed, sc.d_routed_in,
                         lw.shared_gate.d_ptr,     lw.shared_gate.rows,     lw.shared_gate.codec,     lw.shared_gate.out_fwht_seed,     sc.d_dense_g,
                         lw.shared_up.d_ptr,       lw.shared_up.rows,       lw.shared_up.codec,       lw.shared_up.out_fwht_seed,       sc.d_dense_u, s);
+                    if (lw.pre_expert_proj.lora) launch_lora_add(sc.d_x_sub, *lw.pre_expert_proj.lora, sc.d_routed_in, 1, lw.pre_expert_proj.rows, 0, s);
+                    if (lw.shared_gate.lora)     launch_lora_add(sc.d_x_sub, *lw.shared_gate.lora,     sc.d_dense_g,   1, lw.shared_gate.rows,     0, s);
+                    if (lw.shared_up.lora)       launch_lora_add(sc.d_x_sub, *lw.shared_up.lora,       sc.d_dense_u,   1, lw.shared_up.rows,       0, s);
                 } else {
                     const DeviceMatrix* mms[3] = {&lw.pre_expert_proj, &lw.shared_gate, &lw.shared_up};
                     float* mos[3]              = {sc.d_routed_in, sc.d_dense_g, sc.d_dense_u};
@@ -628,6 +634,9 @@ void HyV4FlashEngine::record_decode_rank(int r, HyV4FlashSequenceState& st, int 
                 lw.gate_proj.d_ptr, lw.gate_proj.rows, lw.gate_proj.codec, lw.gate_proj.out_fwht_seed, sc.d_gate,
                 lw.q_a_proj.d_ptr,  lw.q_a_proj.rows,  lw.q_a_proj.codec,  lw.q_a_proj.out_fwht_seed,  sc.d_q_resid,
                 lw.kv_a_proj.d_ptr, lw.kv_a_proj.rows, lw.kv_a_proj.codec, lw.kv_a_proj.out_fwht_seed, sc.d_kv_raw, s);
+            if (lw.gate_proj.lora) launch_lora_add(sc.d_x_sub, *lw.gate_proj.lora, sc.d_gate,    1, lw.gate_proj.rows, 0, s);
+            if (lw.q_a_proj.lora)  launch_lora_add(sc.d_x_sub, *lw.q_a_proj.lora,  sc.d_q_resid, 1, lw.q_a_proj.rows,  0, s);
+            if (lw.kv_a_proj.lora) launch_lora_add(sc.d_x_sub, *lw.kv_a_proj.lora, sc.d_kv_raw,  1, lw.kv_a_proj.rows, 0, s);
         } else {
             const DeviceMatrix* ams[3] = {&lw.gate_proj, &lw.q_a_proj, &lw.kv_a_proj};
             float* aos[3]              = {sc.d_gate, sc.d_q_resid, sc.d_kv_raw};
@@ -709,6 +718,9 @@ void HyV4FlashEngine::record_decode_rank(int r, HyV4FlashSequenceState& st, int 
                     lw.pre_expert_proj.d_ptr, lw.pre_expert_proj.rows, lw.pre_expert_proj.codec, lw.pre_expert_proj.out_fwht_seed, sc.d_routed_in,
                     lw.shared_gate.d_ptr,     lw.shared_gate.rows,     lw.shared_gate.codec,     lw.shared_gate.out_fwht_seed,     sc.d_dense_g,
                     lw.shared_up.d_ptr,       lw.shared_up.rows,       lw.shared_up.codec,       lw.shared_up.out_fwht_seed,       sc.d_dense_u, s);
+                if (lw.pre_expert_proj.lora) launch_lora_add(sc.d_x_sub, *lw.pre_expert_proj.lora, sc.d_routed_in, 1, lw.pre_expert_proj.rows, 0, s);
+                if (lw.shared_gate.lora)     launch_lora_add(sc.d_x_sub, *lw.shared_gate.lora,     sc.d_dense_g,   1, lw.shared_gate.rows,     0, s);
+                if (lw.shared_up.lora)       launch_lora_add(sc.d_x_sub, *lw.shared_up.lora,       sc.d_dense_u,   1, lw.shared_up.rows,       0, s);
             } else {
                 const DeviceMatrix* mms[3] = {&lw.pre_expert_proj, &lw.shared_gate, &lw.shared_up};
                 float* mos[3]              = {sc.d_routed_in, sc.d_dense_g, sc.d_dense_u};
@@ -1359,7 +1371,7 @@ void HyV4FlashEngine::record_verify_rank(int r, HyV4FlashSequenceState& st,
     launch_hy4_hc_head_norm(sc.d_hc_streams, rk.d_hc_head_fn, rk.d_hc_head_base, rk.d_hc_head_scale,
                             rk.d_final_norm, sc.d_dfly_target_h_all, V, H, hc, cfg_.rms_norm_eps, cfg_.hc_eps, s);
 
-    if (!want_topk && is_ft_codec(rk.lm_head.codec)) {
+    if (!want_topk && !rk.lm_head.lora && is_ft_codec(rk.lm_head.codec)) {
         launch_roq_ft_lm_head_argmax(sc.d_dfly_target_h_all, rk.lm_head.d_ptr, rk.lm_head.codec,
                                      rk.lm_head.hadamard_seed, rk.lm_head.out_fwht_seed,
                                      V, rk.vocab_count, H,
@@ -1410,7 +1422,7 @@ void HyV4FlashEngine::run_dfly_verify_step(const std::vector<int32_t>& verify_id
     }
 
     const int ix_bucket = pick_ix_bucket((pos + V - 1) >> 2);
-    const bool want_topk = (temperature > 1e-6f) || !is_ft_codec(ranks_[0].lm_head.codec);
+    const bool want_topk = (temperature > 1e-6f) || !is_ft_codec(ranks_[0].lm_head.codec) || (ranks_[0].lm_head.lora != nullptr);
 
     for (int r = 0; r < tp_size_; ++r) {
         ranks_[r].scratch.ensure_ix_scores(V, ix_bucket, r);
@@ -1702,7 +1714,7 @@ void HyV4FlashEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
         const int max_g = max_pos >> 2;
         const int ix_stride = std::max(4096, max_g + 16);
         const bool use_fp8 = (hst[0]->kv_codec != KVCodec::BF16);
-        const bool ft_lm = is_ft_codec(ranks_[0].lm_head.codec);
+        const bool ft_lm = is_ft_codec(ranks_[0].lm_head.codec) && !ranks_[0].lm_head.lora;
 
         for (int r = 0; r < tp_size_; ++r) {
             ranks_[r].scratch.ensure_ix_scores(B, ix_stride, r);
@@ -2096,7 +2108,7 @@ void HyV4FlashEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& se
         }
 
         const bool use_fp8 = (hst[0]->kv_codec != KVCodec::BF16);
-        const bool ft_lm = is_ft_codec(ranks_[0].lm_head.codec);
+        const bool ft_lm = is_ft_codec(ranks_[0].lm_head.codec) && !ranks_[0].lm_head.lora;
         // For T_ver > 8, ALWAYS use WMMA lm_head + top-k (1 weight pass) instead of GEMV lm_head_argmax!
         const bool want_topk = any_stoch || !ft_lm || (T_ver > 8);
         const int max_g = max_pos_end >> 2;

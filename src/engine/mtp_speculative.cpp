@@ -934,6 +934,11 @@ void RoqEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
                                               T_ver, cfg_.hidden_size, local_inter, cfg_.hidden_size,
                                               0, cfg_.num_experts, cfg_.num_experts_per_tok,
                                               FtMoeAct::SWIGLU, 0.0f, 0.0f, false, s);
+                    if (lw.moe_experts_dn.lora) {
+                        launch_lora_moe_down_add(w.d_moe_inter, nullptr, w.d_topk_ids, w.d_topk_w,
+                                                 *lw.moe_experts_dn.lora, w.d_block_out,
+                                                 T_ver, cfg_.num_experts_per_tok, cfg_.num_experts_per_tok, s);
+                    }
                     if (lw.shared_gate.d_ptr != nullptr && lw.shared_up.d_ptr != nullptr && lw.shared_down.d_ptr != nullptr) {
                         const int sh_inter = lw.shared_gate.rows;
                         run_linear(r, lw.shared_gate, w.d_mixed, w.d_qkv, T_ver, false);
@@ -944,18 +949,31 @@ void RoqEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
                     }
                 } else {
                     const float* moe_x = need_moe_rot ? w.d_rot : w.d_mixed;
+                    const bool sh_has_lora = (lw.shared_gate.lora || lw.shared_up.lora || lw.shared_down.lora);
                     const bool moe_is_soa = lw.moe_experts_gu.is_soa && lw.moe_experts_dn.is_soa &&
-                                            (!lw.shared_gate.d_ptr || (lw.shared_gate.is_soa && lw.shared_up.is_soa && lw.shared_down.is_soa));
+                                            (!lw.shared_gate.d_ptr || sh_has_lora || (lw.shared_gate.is_soa && lw.shared_up.is_soa && lw.shared_down.is_soa));
                     launch_roq_moe_forward(moe_x, w.d_topk_ids, w.d_topk_w,
                                            lw.moe_experts_gu.d_ptr, lw.moe_experts_dn.d_ptr,
                                            lw.moe_experts_gu.codec, lw.moe_experts_dn.codec,
                                            lw.moe_experts_dn.hadamard_seed, w.d_block_out, w.d_moe_inter,
                                            T_ver, cfg_.hidden_size, local_inter, cfg_.num_experts,
                                            cfg_.num_experts_per_tok, dev_cb_[r], s, false,
-                                           w.d_mixed, lw.shared_gate.d_ptr, lw.shared_up.d_ptr,
-                                           lw.shared_down.d_ptr, lw.shared_gate.codec,
+                                           sh_has_lora ? nullptr : w.d_mixed,
+                                           sh_has_lora ? nullptr : lw.shared_gate.d_ptr,
+                                           sh_has_lora ? nullptr : lw.shared_up.d_ptr,
+                                           sh_has_lora ? nullptr : lw.shared_down.d_ptr,
+                                           lw.shared_gate.codec,
                                            lw.shared_gate.hadamard_seed, lw.shared_down.hadamard_seed,
-                                           w.d_shared_gate, moe_is_soa, w.d_dedup);
+                                           sh_has_lora ? nullptr : w.d_shared_gate, moe_is_soa, w.d_dedup,
+                                           lw.moe_experts_dn.lora);
+                    if (sh_has_lora && lw.shared_gate.d_ptr && lw.shared_up.d_ptr && lw.shared_down.d_ptr) {
+                        const int sh_inter = lw.shared_gate.rows;
+                        run_linear(r, lw.shared_gate, w.d_mixed, w.d_qkv, T_ver, false);
+                        run_linear(r, lw.shared_up,   w.d_mixed, w.d_z,   T_ver, false);
+                        launch_swiglu_mul(w.d_qkv, w.d_z, w.d_qkv, T_ver * sh_inter, s);
+                        run_linear(r, lw.shared_down, w.d_qkv, w.d_attn_out, T_ver, false);
+                        launch_sigmoid_gate_add(w.d_attn_out, w.d_shared_gate, w.d_block_out, T_ver, cfg_.hidden_size, s);
+                    }
                 }
 
                 const HCWeightsGPU* next_hc = nullptr;

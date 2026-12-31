@@ -328,6 +328,27 @@ int main() {
               parsed.tool_calls[0].name == "bash" &&
               parsed.tool_calls[0].arguments_json.find("\"timeout\":30") != std::string::npos,
               "DeepSeek-V4.1 parses <think> + <｜DSML｜ calls> tool calls cleanly");
+
+        // Verify consecutive tool results merge under a single <｜User｜> token and reorder by tool_call_id
+        {
+            ChatMessage u{"user", "Check workspace"};
+            ChatMessage a{"assistant", "Checking."};
+            a.tool_calls.push_back({"call_1", "bash", R"({"command":"ls"})"});
+            a.tool_calls.push_back({"call_2", "bash", R"({"command":"pwd"})"});
+            ChatMessage t2{"tool", "/workspace"}; t2.tool_call_id = "call_2";
+            ChatMessage t1{"tool", "README.md"};  t1.tool_call_id = "call_1";
+            ChatTemplateOptions topts;
+            topts.add_generation_prompt = true;
+            topts.enable_thinking = false;
+            auto mids = dtok->apply_chat_template({u, a, t2, t1}, topts);
+            int user_tok_cnt = 0;
+            for (auto id : mids) if (id == 128803) ++user_tok_cnt;
+            std::string rendered = dtok->decode(mids);
+            size_t p_readme = rendered.find("<tool_result>README.md</tool_result>");
+            size_t p_ws     = rendered.find("<tool_result>/workspace</tool_result>");
+            check(user_tok_cnt == 2 && p_readme != std::string::npos && p_ws != std::string::npos && p_readme < p_ws,
+                  "DeepSeek-V4.1 merges consecutive tool results under one <｜User｜> in tool_calls order");
+        }
     }
 
     // Tencent Hy4.1-flash tokenizer & chat/tool-call template verification
