@@ -23,10 +23,11 @@ Modern large Mixture-of-Experts (MoE) and long-context models (30B–544B parame
   - Pure Linux syscall **`io_uring` (`QD=64`, `O_DIRECT`) + `SYS_cachestat` warm-cache oracle + persistent `256 MiB` pinned DMA ring + Read-Once Multi-GPU fan-out** across all 8 architectures (`10–47×` faster cold/warm checkpoint startup with zero OS page-cache bloat on cold loads; override via `ROQ_IO_MODE=auto|uring|mmap|pread`).
 - **Native Continuous-Batched Speculative Decoding (`B = 1..8`, Greedy & Stochastic), Full Omni-Modality (Vision, Video, Audio Input & 24 kHz Speech Output), Universal Media Auto-Conversion & Agent Tool-Calling**:
   - Lossless **continuous-batched speculative decoding (`B = 1..8`, greedy & stochastic rejection sampling)** across all 4 speculative architectures (`muse_glimmer` DFlash-2, `hy_v4_flash` DFly2.1, `mistral5` & `qwen4` MTP) with `O(1)` state rollback and adaptive draft depth (`ROQ_DFLASH_BATCH_V`, `ROQ_DFLY_BATCH_K`, `ROQ_M5_BATCH_K`), native **RDNA 4 `ROQ-FP8M` vision, video & audio encoding** across all multimodal architectures (`qwen4` 27L ViT, `mistral5` 30L Pixtral ViT, `muse_glimmer` 50L ViT-G/14 + native temporal-2 video, `deepseek_v4` 32L ViT + 3×3 aligner, `lfm3` 14L Hybrid Conv2d/Axial-RoPE ViT + 17L LFM2 Audio Encoder + 3L MaskGIT Depth Decoder + 8L LiquidCodec 24 kHz WAV speech output, `lfm2` 27L SigLIP2-SO400M/16 Vision Tower) with automatic SafeTensors runtime attachment, universal zero-Python **Image / Video / Audio decoding & automatic model-spec adaptation** (JPEG + EXIF auto-orient, PNG, WebP, GIF, HEIC/HEIF, AVIF, TIFF, BMP, TGA, PSD, HDR, PNM; MP4/WebM/MKV/MOV/AVI/Animated GIF uniform frame extraction; WAV/MP3/FLAC/OGG/Opus/M4A/AAC/AIFF auto-resampling & downmixing), continuous batching (`B = 1..64`), prefix KV caching, and native tool-calling / reasoning parsers per model family.
-- **Clean Multi-Architecture Plug-In Registry (`ModelRegistry`)**:
+- **Clean Multi-Architecture Plug-In Registry (`ModelRegistry`) & Unmodified PEFT Multi-LoRA Hot-Swapping**:
   - Self-describing `.roq` containers auto-detect architecture, codec layout, and tokenizer format at load time.
+  - Native **unmodified Hugging Face PEFT LoRA, rsLoRA, and PEFT 0.22 `target_parameters` 3D routed-MoE expert adapter** runtime (`--lora`, `--lora-scale`) across `qwen4`, `muse_glimmer`, `mistral5` (`TP` & `PP`), `hy_v4_flash`, and `lfm2`/`lfm3` — runs directly on top of any ROQ v3 or v4 quantized tier without re-quantizing base weights, adds zero overhead when inactive, hot-swaps in `<0.05 ms` in `roq-serve` with strict prefix-KV-cache and batch isolation, and executes via `SCR=0B` Wave32 decode, register-direct Split-K `gfx1201` BF16 WMMA prefill, and deterministic routed-MoE kernels.
 - **Technical Architecture & RDNA 4 Notes**:
-  - See [docs/architecture_and_rdna4_notes.md](docs/architecture_and_rdna4_notes.md) for why `.roq` vs. GGUF, ROQ v4 quantization design, multi-GPU `TP`/`PP` scaling, ROCm 7.x / 10.x support, and verified RDNA 4 (`gfx1201`) kernel findings.
+  - See [docs/architecture_and_rdna4_notes.md](docs/architecture_and_rdna4_notes.md) for why `.roq` vs. GGUF, ROQ v4 quantization design, multi-GPU `TP`/`PP` scaling, ROCm 7.x / 10.x support, unmodified PEFT/3D-MoE LoRA math, and verified RDNA 4 (`gfx1201`) kernel findings.
 
 ---
 
@@ -107,7 +108,7 @@ cmake -B build -S . -G Ninja
 # Build all binaries and unit tests
 cmake --build build -j$(nproc)
 
-# Verify kernels, codecs, fast I/O loader, media auto-conversion, multimodal vision, all 8 architecture ops, P2P AllReduce, and multi-arch registry (14 tests)
+# Verify kernels, codecs, fast I/O loader, LoRA adapters, media auto-conversion, multimodal vision, all 8 architecture ops, P2P AllReduce, and multi-arch registry (15 tests)
 ctest --test-dir build --output-on-failure
 ```
 
@@ -290,7 +291,7 @@ For activation-Hessian GPTQ calibration on `qwen4` or `mistral5`:
   --prompt "Listen to the clip and answer concisely."
 ```
 
-Key `roq-cli` flags: `--model <file.roq>`, `--bf16-ref <dir>`, `--tokenizer <path>`, `--arch <name>`, `--tp <1|2>`, `--ctx <tokens>`, `--kv <bf16|fp8|kv4|kv3|kv2>`, `--mtp [1..31]` / `--draft-from <dir>` / `--no-mtp`, `--thinking`, `--temp <float>`, `--max-tokens <n>`, `--image <path|url|data-uri>`, `--video <path|url|data-uri>`, `--audio <path|url|data-uri>`, `--audio-out <path.wav>`, `--vision-from <safetensors-dir>`, `--no-vision`.
+Key `roq-cli` flags: `--model <file.roq>` / `--model-dir <dir>`, `--bf16-ref <dir>`, `--tokenizer <path>`, `--arch <name>`, `--tp <1|2>`, `--pp <1..8>`, `--ctx <tokens>`, `--kv <bf16|fp8|kv4|kv3|kv2>`, `--mtp [1..31]` / `--draft-from <dir>` / `--no-mtp`, `--lora <path|name=path>`, `--lora-scale <float>`, `--thinking`, `--temp <float>`, `--max-tokens <n>`, `--image <path|url|data-uri>`, `--video <path|url|data-uri>`, `--audio <path|url|data-uri>`, `--audio-out <path.wav>`, `--vision-from <safetensors-dir>`, `--no-vision`.
 
 ### 2. OpenAI-Compatible API Server (`roq-serve`)
 
@@ -323,9 +324,66 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 curl http://127.0.0.1:8080/health
 ```
 
-Key `roq-serve` flags: `--model <file.roq>`, `--bf16-ref <dir>`, `--tokenizer <path>`, `--name <served-id>`, `--host <ip>`, `--port <port>`, `--tp <1|2>`, `--ctx <tokens>`, `--kv <bf16|fp8|kv4|kv3|kv2>`, `--max-batch <1..64>`, `--max-tokens <default>`, `--mtp [1..31]` / `--mtp-steps <k>` / `--draft-from <dir>` / `--no-mtp`, `--prefix-cache-slots <n>` / `--no-prefix-cache`, `--vision-from <safetensors-dir>`, `--no-vision`, `--thinking`, `--api-key <key>` / `--api-key-file <path>`. When a `.roq` file does not embed vision weights, `roq-serve` automatically attaches `ROQ-FP8M` vision weights from `--vision-from` or the `--tokenizer` SafeTensors directory (unless `--no-vision` is passed) and reports `"has_vision"`, `"has_audio"`, and `"has_audio_out"` in `/health` and `/metrics`. On `LFM3-Omni-2B`, passing `"modalities": ["text", "audio"]` returns a synthesized 24 kHz base64 WAV inside `choices[0].message.audio` alongside the transcript, and `input_audio` content parts feed directly into the 17L audio encoder. Press `Ctrl+C` (or send `SIGTERM`) for clean shutdown and immediate GPU VRAM release.
+Key `roq-serve` flags: `--model <file.roq>` / `--model-dir <dir>`, `--bf16-ref <dir>`, `--tokenizer <path>`, `--name <served-id>`, `--host <ip>`, `--port <port>`, `--tp <1|2>`, `--pp <1..8>`, `--ctx <tokens>`, `--kv <bf16|fp8|kv4|kv3|kv2>`, `--max-batch <1..64>`, `--max-tokens <default>`, `--mtp [1..31]` / `--mtp-steps <k>` / `--draft-from <dir>` / `--no-mtp`, `--lora <path|name=path>` *(repeatable)*, `--lora-scale <float>`, `--prefix-cache-slots <n>` / `--no-prefix-cache`, `--vision-from <safetensors-dir>`, `--no-vision`, `--thinking`, `--api-key <key>` / `--api-key-file <path>`. When a `.roq` file does not embed vision weights, `roq-serve` automatically attaches `ROQ-FP8M` vision weights from `--vision-from` or the `--tokenizer` SafeTensors directory (unless `--no-vision` is passed) and reports `"has_vision"`, `"has_audio"`, `"has_audio_out"`, `"loras"`, `"active_lora"`, and `"lora_vram_gb"` in `/health` and `/metrics`. On `LFM3-Omni-2B`, passing `"modalities": ["text", "audio"]` returns a synthesized 24 kHz base64 WAV inside `choices[0].message.audio` alongside the transcript, and `input_audio` content parts feed directly into the 17L audio encoder. Press `Ctrl+C` (or send `SIGTERM`) for clean shutdown and immediate GPU VRAM release.
 
-### 3. Turnkey Launcher Scripts (`scripts/`)
+### 3. Using LoRA Adapters (Unmodified Hugging Face PEFT)
+
+ROQ runs standard **unmodified Hugging Face PEFT LoRA, rsLoRA, and PEFT 0.22 `target_parameters` 3D routed-MoE expert adapters** (`adapter_config.json` + `adapter_model.safetensors` in `BF16`, `FP16`, or `FP32`) directly on top of any ROQ v3 or ROQ v4 quantized model — no merging or re-quantizing of base weights required.
+
+- **Supported features**: Standard `lora_A` / `lora_B` modules (including fused QKV / Gate-Up projections and `TP=2` col/row-parallel splits with zero extra P2P AllReduce), `use_rslora`, `rank_pattern`, `alpha_pattern`, optional LoRA `bias`, and PEFT 0.22 `target_parameters` 3D MoE expert parameters (such as `mlp.experts.down_proj` on `Qwen4-35B-A3B`). DoRA (`use_dora: true`) is detected and rejected with a clear diagnostic.
+- **Supported architectures**: `qwen4`, `muse_glimmer`, `mistral5` (`TP=1/2` and `PP=2..8`), `hy_v4_flash`, and `lfm2`/`lfm3`.
+- **Zero idle overhead & HIP-Graph safe**: Base requests incur zero LoRA compute; adapter switching takes `<0.05 ms` and preserves full Static HIP Graph safety and `16K → 1,048,576` context.
+
+#### Single-Adapter CLI (`roq-cli`)
+
+```bash
+# Load an unmodified PEFT adapter directory (or single .safetensors file) with optional --lora-scale
+./build/roq-cli \
+  --model /mnt/models/roq/qwen4-35b-a3b-max.roq \
+  --tokenizer /mnt/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json \
+  --tp 2 --mtp 3 \
+  --lora /mnt/models/loras/Qwen4-35B-A3B-Uncensored-LoRA \
+  --lora-scale 1.0 \
+  --prompt "Explain how pin-tumbler locks work."
+```
+
+#### Multi-LoRA Hot-Swapping Server (`roq-serve`)
+
+Pass `--lora <path>` or `--lora <alias>=<path>` one or more times to load multiple adapters alongside the base model. Every loaded adapter is listed in `/v1/models` (`"owned_by": "roq-lora"`) and `/health`, and `roq-serve` automatically isolates prefix KV caches and continuous-batching groups per `(adapter, lora_scale)` so base and LoRA requests can alternate freely without KV contamination:
+
+```bash
+# Serve the base model AND two hot-swappable LoRA adapters on one server
+./build/roq-serve \
+  --model /mnt/models/roq/qwen4-35b-a3b-max.roq \
+  --tokenizer /mnt/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json \
+  --name qwen4-base \
+  --tp 2 --mtp 3 --port 8080 \
+  --lora uncensored=/mnt/models/loras/Qwen4-35B-A3B-Uncensored-LoRA \
+  --lora domain-v1=/path/to/another-peft-lora
+```
+
+Select either the base model or any loaded adapter per request via `"model"` (standard OpenAI style), or pass explicit `"lora"` / `"lora_scale"` overrides:
+
+```bash
+# 1. Inspect available base model + loaded LoRA IDs
+curl http://127.0.0.1:8080/v1/models
+
+# 2. Query the base model (zero LoRA overhead)
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen4-base", "messages": [{"role": "user", "content": "Hello!"}]}'
+
+# 3. Hot-swap to a loaded LoRA adapter (optional per-request lora_scale multiplier)
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "uncensored",
+    "lora_scale": 1.0,
+    "messages": [{"role": "user", "content": "Explain how pin-tumbler locks work."}]
+  }'
+```
+
+### 4. Turnkey Launcher Scripts (`scripts/`)
 
 Ready-to-use launcher scripts automatically resolve `build/roq-serve` relative to the repository root (with zero hardcoded local paths; override with `BIN`, `ROQ_DIR`, `MODEL`, or `TOKENIZER`) and wrap `roq-serve` with per-model defaults (full `1,048,576` context, optimal KV codec, and model IDs):
 
@@ -396,7 +454,7 @@ To reproduce benchmarks locally on your own hardware, see the commands in [bench
 │   └── bench/                 # roq-bench (KL/PPL, 1M context stress, batching) & kernel microbenchmarks
 ├── scripts/                   # Turnkey OpenAI API server launcher scripts per model family
 ├── tools/                     # Capability benchmark runner (eval_suite.py) & SVG chart generator
-├── tests/                     # 14 CTest GPU/CPU unit tests (codecs, fast I/O, media, multimodal vision, all 8 architecture ops, P2P, registry)
+├── tests/                     # 15 CTest GPU/CPU unit tests (codecs, fast I/O, LoRA/3D-MoE LoRA, media, multimodal vision, all 8 architecture ops, P2P, registry)
 ├── third_party/               # Vendored third-party headers (with original licenses preserved)
 ├── benchmarks/                # Full per-model benchmark reports, raw logs, JSONs, and SVG charts
 ├── LICENSE                    # Apache License, Version 2.0
