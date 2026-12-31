@@ -148,6 +148,7 @@ struct LfmSequenceState : public ISequenceState {
     void reset_state() override;
     bool truncate_to(int new_pos) override;
     int best_reusable_prefix(int lcp, bool want_mtp) const override;
+    bool needs_prefill_checkpoint() const override { return true; }
     void save_checkpoint() override;
     bool ensure_capacity(int needed_tokens) override;
     void free_all();

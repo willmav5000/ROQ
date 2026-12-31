@@ -59,6 +59,21 @@ __device__ __forceinline__ float ft_round_bf16(float x) {
     return __uint_as_float(u);
 }
 
+__device__ __forceinline__ float ft_dequant_dot(int32_t acc, float x_sum, float x_scale,
+                                                float row_scale, float centre, float unit) {
+    float diff = fmaf(-centre, x_sum, static_cast<float>(acc));
+    float uxs  = unit * x_scale;
+#if defined(__gfx1201__) || defined(__GFX12__)
+    // Prevent -ffast-math from reassociating (row_scale * (unit * x_scale)) when unit is constexpr vs runtime!
+    asm("" : "+v"(diff), "+v"(uxs));
+    float sc = row_scale * uxs;
+    asm("" : "+v"(sc));
+    return diff * sc;
+#else
+    return diff * (row_scale * uxs);
+#endif
+}
+
 __device__ __forceinline__ float ft_apply_epilogue(float val, float silu_scale) {
     if (silu_scale == 0.0f) return val;
     if (silu_scale < 0.0f) {
@@ -94,6 +109,7 @@ struct FtActScratch {
     size_t   cap_moe_rows  = 0;
     size_t   cap_moe_gu    = 0;
     size_t   cap_moe_meta  = 0;
+    uint64_t gen           = 0;
 };
 
 static std::mutex g_ft_scratch_mtx[8];
@@ -107,9 +123,10 @@ FtActScratch& get_ft_act_scratch(int dev, size_t need_elems, size_t need_rows, s
         ROQ_HIP_CHECK(hipSetDevice(dev));
         if (sc.d_x_i8) (void)hipFree(sc.d_x_i8);
         size_t alloc_e = std::max<size_t>(need_elems, sc.cap_elems * 2);
-        alloc_e = std::max<size_t>(alloc_e, 32ull * 1024ull * 1024ull);
+        alloc_e = std::max<size_t>(alloc_e, 64ull * 1024ull * 1024ull);
         ROQ_HIP_CHECK(hipMalloc(&sc.d_x_i8, alloc_e));
         sc.cap_elems = alloc_e;
+        ++sc.gen;
     }
     if (need_rows > sc.cap_rows) {
         ROQ_HIP_CHECK(hipSetDevice(dev));
@@ -120,6 +137,7 @@ FtActScratch& get_ft_act_scratch(int dev, size_t need_elems, size_t need_rows, s
         ROQ_HIP_CHECK(hipMalloc(&sc.d_x_scale, alloc_r * sizeof(float)));
         ROQ_HIP_CHECK(hipMalloc(&sc.d_x_sum,   alloc_r * sizeof(float)));
         sc.cap_rows = alloc_r;
+        ++sc.gen;
     }
     if (need_split > sc.cap_split || sc.d_split_i32 == nullptr) {
         ROQ_HIP_CHECK(hipSetDevice(dev));
@@ -128,6 +146,7 @@ FtActScratch& get_ft_act_scratch(int dev, size_t need_elems, size_t need_rows, s
         alloc_s = std::max<size_t>(alloc_s, 4ull * 1024ull * 1024ull); // 16 MB upfront -> HIP Graph safe (M=16 Split-K!)
         ROQ_HIP_CHECK(hipMalloc(&sc.d_split_i32, alloc_s * sizeof(int32_t)));
         sc.cap_split = alloc_s;
+        ++sc.gen;
     }
     return sc;
 }
@@ -529,7 +548,7 @@ void roq_ft_gemv_intra_kernel(const int8_t* __restrict__ x_i8,
         if (out_fwht_seed != 0u && block_n + 128 <= N) __syncthreads();
     }
 
-    const float rs_u = (row < N) ? (row_scales[row] * spec.unit) : 0.0f;
+    const float rs_raw = (row < N) ? row_scales[row] : 0.0f;
 
     if (out_fwht_seed == 0u || block_n + 128 > N) {
         if (ks_id == 0 && k_half == 0 && row < N) {
@@ -537,7 +556,7 @@ void roq_ft_gemv_intra_kernel(const int8_t* __restrict__ x_i8,
             for (int t = 0; t < MT; ++t) {
                 const int m = m0 + t;
                 if (m < M) {
-                    float val = (static_cast<float>(acc[t]) - spec.centre * x_sum[m]) * (rs_u * x_scale[m]);
+                    float val = ft_dequant_dot(acc[t], x_sum[m], x_scale[m], rs_raw, spec.centre, spec.unit);
                     val = ft_apply_epilogue(val, silu_scale);
                     float* dst = y + static_cast<size_t>(m) * y_stride + row;
                     if (accumulate) *dst += val;
@@ -554,7 +573,7 @@ void roq_ft_gemv_intra_kernel(const int8_t* __restrict__ x_i8,
             const int m = m0 + t;
             float val = 0.0f;
             if (m < M) {
-                val = (static_cast<float>(acc[t]) - spec.centre * x_sum[m]) * (rs_u * x_scale[m]);
+                val = ft_dequant_dot(acc[t], x_sum[m], x_scale[m], rs_raw, spec.centre, spec.unit);
             }
             smem.out[t][tr_loc * 16 + r_loc] = val;
         }
@@ -665,8 +684,8 @@ void roq_ft_gemv_splitk_s2_m1_kernel(const int32_t* __restrict__ split_i32,
     const int lane    = threadIdx.x; // 0..31
     const int lb      = lane << 2;
     const int col     = block_n + lb;
-    const float xs_u  = x_scale[0] * unit;
-    const float xsm   = centre * x_sum[0];
+    const float xsc   = x_scale[0];
+    const float xsm   = x_sum[0];
 
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (col + 4 <= N && (N & 3) == 0) {
@@ -676,10 +695,10 @@ void roq_ft_gemv_splitk_s2_m1_kernel(const int32_t* __restrict__ split_i32,
             tot.x += p.x; tot.y += p.y; tot.z += p.z; tot.w += p.w;
         }
         float4 rs = *reinterpret_cast<const float4*>(row_scales + col);
-        v[0] = (static_cast<float>(tot.x) - xsm) * (rs.x * xs_u);
-        v[1] = (static_cast<float>(tot.y) - xsm) * (rs.y * xs_u);
-        v[2] = (static_cast<float>(tot.z) - xsm) * (rs.z * xs_u);
-        v[3] = (static_cast<float>(tot.w) - xsm) * (rs.w * xs_u);
+        v[0] = ft_dequant_dot(tot.x, xsm, xsc, rs.x, centre, unit);
+        v[1] = ft_dequant_dot(tot.y, xsm, xsc, rs.y, centre, unit);
+        v[2] = ft_dequant_dot(tot.z, xsm, xsc, rs.z, centre, unit);
+        v[3] = ft_dequant_dot(tot.w, xsm, xsc, rs.w, centre, unit);
     } else {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -687,7 +706,7 @@ void roq_ft_gemv_splitk_s2_m1_kernel(const int32_t* __restrict__ split_i32,
             if (r < N) {
                 int32_t tot = 0;
                 for (int kb = 0; kb < kblocks; ++kb) tot += split_i32[static_cast<size_t>(kb) * N + r];
-                v[i] = (static_cast<float>(tot) - xsm) * (row_scales[r] * xs_u);
+                v[i] = ft_dequant_dot(tot, xsm, xsc, row_scales[r], centre, unit);
             }
         }
     }
@@ -1111,16 +1130,16 @@ __device__ __forceinline__ void roq_ft_gemv_m1_body(const int8_t* __restrict__ x
         if (out_fwht_seed != 0u && block_n + 128 <= N) __syncthreads();
     }
 
-    const float rs_u = (row < N) ? (row_scales[row] * spec.unit) : 0.0f;
+    const float rs_raw = (row < N) ? row_scales[row] : 0.0f;
     if (out_fwht_seed == 0u || block_n + 128 > N) {
         if (ks_id == 0 && k_half == 0 && row < N) {
-            y_out[row] = (static_cast<float>(acc) - spec.centre * x_sum[0]) * (rs_u * x_scale[0]);
+            y_out[row] = ft_dequant_dot(acc, x_sum[0], x_scale[0], rs_raw, spec.centre, spec.unit);
         }
         return;
     }
 
     if (ks_id == 0 && k_half == 0) {
-        smem.out[tr_loc * 16 + r_loc] = (static_cast<float>(acc) - spec.centre * x_sum[0]) * (rs_u * x_scale[0]);
+        smem.out[tr_loc * 16 + r_loc] = ft_dequant_dot(acc, x_sum[0], x_scale[0], rs_raw, spec.centre, spec.unit);
     }
     __syncthreads();
     if (wid == 0) {
@@ -1266,7 +1285,7 @@ void roq_ft_lm_head_argmax_stage1_kernel(const int8_t* __restrict__ x_i8,
     #pragma unroll
     for (int t = 0; t < MT; ++t) acc[t] += __shfl_xor(acc[t], 16, 32);
 
-    const float rs_u = (row < V) ? (row_scales[row] * spec.unit) : 0.0f;
+    const float rs_raw = (row < V) ? row_scales[row] : 0.0f;
 
     __shared__ float s_out[MT][128];
     if (k_half == 0) {
@@ -1275,7 +1294,7 @@ void roq_ft_lm_head_argmax_stage1_kernel(const int8_t* __restrict__ x_i8,
             const int m = m0 + t;
             float val = 0.0f;
             if (row < V && m < M) {
-                val = (static_cast<float>(acc[t]) - spec.centre * x_sum[m]) * (rs_u * x_scale[m]);
+                val = ft_dequant_dot(acc[t], x_sum[m], x_scale[m], rs_raw, spec.centre, spec.unit);
             }
             s_out[t][wid * 16 + r_loc] = val;
         }
@@ -1535,9 +1554,7 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
                     for (int i = 0; i < 8; ++i) {
                         const int gm = gm_base + lane_half * 8 + i;
                         if (gm < M) {
-                            const float uxs = spec.unit * x_scale[gm];
-                            float val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[im][in][i])) *
-                                        (rs_raw[in] * uxs);
+                            float val = ft_dequant_dot(acc[im][in][i], x_sum[gm], x_scale[gm], rs_raw[in], spec.centre, spec.unit);
                             val = ft_apply_epilogue(val, silu_scale);
                             float* dst = y + static_cast<size_t>(gm) * y_stride + gn;
                             if (accumulate) *dst += val;
@@ -1566,9 +1583,7 @@ void roq_ft_gemm_wmma_tpl_kernel(const int8_t* __restrict__ x_i8,
                     const int gm = chunk_m0 + lm;
                     float val = 0.0f;
                     if (gm < M) {
-                        const float uxs = spec.unit * x_scale[gm];
-                        val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc_tile[in][i])) *
-                              (rs_raw[in] * uxs);
+                        val = ft_dequant_dot(acc_tile[in][i], x_sum[gm], x_scale[gm], rs_raw[in], spec.centre, spec.unit);
                     }
                     smem.sOut[lm][ln] = val;
                 }
@@ -1635,6 +1650,7 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
     const int lane_row  = lane & 15;
     const int lane_half = lane >> 4;
     const int block_n   = blockIdx.x * 128;
+    const int block_m   = blockIdx.y * 16;
     const int tr        = (block_n >> 4) + wid;
 
     const int step0 = (lane_row << 2) + (lane_half << 1);
@@ -1646,9 +1662,10 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
         static_cast<const uint8_t*>(w_payload) + rs_bytes);
     const int n_tc = K >> 4;
     const bool tr_valid = ((tr << 4) < N);
-    const bool m_ok     = (lane_row < M);
+    const int gm_load   = block_m + lane_row;
+    const bool m_ok     = (gm_load < M);
     const int32_t* x_row = reinterpret_cast<const int32_t*>(
-        x_i8 + static_cast<size_t>(m_ok ? lane_row : 0) * K) + (lane_half << 1);
+        x_i8 + static_cast<size_t>(m_ok ? gm_load : 0) * K) + (lane_half << 1);
 
     i32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -1696,10 +1713,9 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
         if (gn < N) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int gm = lane_half * 8 + i;
+                const int gm = block_m + lane_half * 8 + i;
                 if (gm < M) {
-                    const float uxs = spec.unit * x_scale[gm];
-                    float val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[i])) * (rs_raw * uxs);
+                    float val = ft_dequant_dot(acc[i], x_sum[gm], x_scale[gm], rs_raw, spec.centre, spec.unit);
                     val = ft_apply_epilogue(val, silu_scale);
                     float* dst = y + static_cast<size_t>(gm) * y_stride + gn;
                     if (accumulate) *dst += val;
@@ -1713,24 +1729,25 @@ void roq_ft_gemm_wmma_m16_direct_kernel(const int8_t* __restrict__ x_i8,
     const int ln = wid * 16 + lane_row;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int gm = lane_half * 8 + i;
+        const int lm = lane_half * 8 + i;
+        const int gm = block_m + lm;
         float val = 0.0f;
         if (gm < M) {
-            const float uxs = spec.unit * x_scale[gm];
-            val = fmaf(-spec.centre, x_sum[gm], static_cast<float>(acc[i])) * (rs_raw * uxs);
+            val = ft_dequant_dot(acc[i], x_sum[gm], x_scale[gm], rs_raw, spec.centre, spec.unit);
         }
-        sOut[gm][ln] = val;
+        sOut[lm][ln] = val;
     }
     __syncthreads();
 
     const int lb = lane << 2;
     #pragma unroll
     for (int dr = 0; dr < 2; ++dr) {
-        const int gm = wid * 2 + dr;
+        const int lm = wid * 2 + dr;
+        const int gm = block_m + lm;
         if (gm < M) {
             float v[4] = {
-                sOut[gm][lb + 0], sOut[gm][lb + 1],
-                sOut[gm][lb + 2], sOut[gm][lb + 3]
+                sOut[lm][lb + 0], sOut[lm][lb + 1],
+                sOut[lm][lb + 2], sOut[lm][lb + 3]
             };
             wave32_fwht128_ft(v, lane);
             float* dst = y + static_cast<size_t>(gm) * y_stride + block_n + lb;
@@ -1846,7 +1863,7 @@ void roq_ft_gemm_wmma_m16_splitk_s2_kernel(const int32_t* __restrict__ split_i32
     const int lane = threadIdx.x; // 0..31
     const int lb   = lane << 2;
     const int gn   = block_n + lb;
-    const float uxs = unit * x_scale[m];
+    const float xsc = x_scale[m];
     const float xsm = x_sum[m];
     const size_t row_step = static_cast<size_t>(M) * N;
 
@@ -1859,17 +1876,17 @@ void roq_ft_gemm_wmma_m16_splitk_s2_kernel(const int32_t* __restrict__ split_i32
             s0 += p.x; s1 += p.y; s2 += p.z; s3 += p.w;
         }
         const float4 rs = *reinterpret_cast<const float4*>(row_scales + gn);
-        v[0] = fmaf(-centre, xsm, static_cast<float>(s0)) * (rs.x * uxs);
-        v[1] = fmaf(-centre, xsm, static_cast<float>(s1)) * (rs.y * uxs);
-        v[2] = fmaf(-centre, xsm, static_cast<float>(s2)) * (rs.z * uxs);
-        v[3] = fmaf(-centre, xsm, static_cast<float>(s3)) * (rs.w * uxs);
+        v[0] = ft_dequant_dot(s0, xsm, xsc, rs.x, centre, unit);
+        v[1] = ft_dequant_dot(s1, xsm, xsc, rs.y, centre, unit);
+        v[2] = ft_dequant_dot(s2, xsm, xsc, rs.z, centre, unit);
+        v[3] = ft_dequant_dot(s3, xsm, xsc, rs.w, centre, unit);
     } else {
         for (int i = 0; i < 4; ++i) {
             if (gn + i < N) {
                 int32_t s = 0;
                 const size_t base = static_cast<size_t>(m) * N + gn + i;
                 for (int ks = 0; ks < kblocks; ++ks) s += split_i32[static_cast<size_t>(ks) * row_step + base];
-                v[i] = fmaf(-centre, xsm, static_cast<float>(s)) * (row_scales[gn + i] * uxs);
+                v[i] = ft_dequant_dot(s, xsm, xsc, row_scales[gn + i], centre, unit);
             }
         }
     }
@@ -1899,6 +1916,195 @@ void roq_ft_gemm_wmma_m16_splitk_s2_kernel(const int32_t* __restrict__ split_i32
                 if (accumulate) dst[i] += val;
                 else            dst[i]  = val;
             }
+        }
+    }
+}
+
+// 3c. Fused Q+KV+G Split-K INT8 WMMA (M = 5..16, SCR=0B, bit-exact with M=1!)
+//     Runs wq, wkv, wg concurrently in 1 Stage-1 + 1 Stage-2 launch (6 -> 2 launches/layer!)
+template <Codec C>
+__device__ __forceinline__ void roq_ft_wmma_m16_splitk_s1_body(const int8_t* __restrict__ x_i8,
+                                                               const void* __restrict__ w_payload,
+                                                               int32_t* __restrict__ split_i32,
+                                                               int blk_loc, int col_off, int N_loc, int N_tot,
+                                                               int M, int K, int kblocks, int ks_id) {
+    constexpr FtCodecSpec spec = get_ft_spec(C);
+    constexpr int W = spec.W;
+
+    const int tid       = threadIdx.x;
+    const int wid       = tid >> 5;
+    const int lane      = tid & 31;
+    const int lane_row  = lane & 15;
+    const int lane_half = lane >> 4;
+    const int tr        = blk_loc * 8 + wid;
+
+    const int step0 = (lane_row << 2) + (lane_half << 1);
+    const FtLanePlan plan = make_ft_lane_plan<C>(step0);
+
+    const size_t rs_bytes = row_scales_padded_bytes(N_loc, C);
+    const uint32_t* tiles_base = reinterpret_cast<const uint32_t*>(
+        static_cast<const uint8_t*>(w_payload) + rs_bytes);
+    const int n_tc     = K >> 4;
+    const int tc_chunk = (((n_tc + kblocks - 1) / kblocks) + 3) & ~3;
+    const int tc_start = ks_id * tc_chunk;
+    const int tc_end   = min(n_tc, tc_start + tc_chunk);
+    const bool tr_valid = ((tr << 4) < N_loc);
+    const bool m_ok     = (lane_row < M);
+    const int32_t* x_row = reinterpret_cast<const int32_t*>(
+        x_i8 + static_cast<size_t>(m_ok ? lane_row : 0) * K) + (lane_half << 1);
+
+    i32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    if (tr_valid) {
+        const uint32_t* tile_row = tiles_base + static_cast<size_t>(tr) * n_tc * W;
+        int tc0 = tc_start;
+        for (; tc0 + 3 < tc_end; tc0 += 4) {
+            uint32_t q0[4], q1[4];
+            ft_decode_4tiles_shfl<C>(tile_row + static_cast<size_t>(tc0) * W, plan, lane, q0, q1);
+            const size_t xo = static_cast<size_t>(tc0) << 2;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                i32x2_t a_frag = {0, 0};
+                if (m_ok) {
+                    a_frag[0] = x_row[xo + (ks << 2) + 0];
+                    a_frag[1] = x_row[xo + (ks << 2) + 1];
+                }
+#if defined(__gfx1201__) || defined(__GFX12__)
+                i32x2_t b_frag = {static_cast<int32_t>(q0[ks]), static_cast<int32_t>(q1[ks])};
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, false, b_frag, acc, false);
+#endif
+            }
+        }
+        for (; tc0 < tc_end; ++tc0) {
+            uint32_t q0, q1;
+            ft_decode_pair_shfl<C>(tile_row + static_cast<size_t>(tc0) * W, plan, lane, q0, q1);
+            const size_t xo = static_cast<size_t>(tc0) << 2;
+            i32x2_t a_frag = {0, 0};
+            if (m_ok) {
+                a_frag[0] = x_row[xo + 0];
+                a_frag[1] = x_row[xo + 1];
+            }
+#if defined(__gfx1201__) || defined(__GFX12__)
+            i32x2_t b_frag = {static_cast<int32_t>(q0), static_cast<int32_t>(q1)};
+            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_frag, false, b_frag, acc, false);
+#endif
+        }
+    }
+
+    const int gn_loc = blk_loc * 128 + wid * 16 + lane_row;
+    if (gn_loc < N_loc) {
+        const size_t ks_base = static_cast<size_t>(ks_id) * M * N_tot;
+        const int gn_tot = col_off + gn_loc;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gm = lane_half * 8 + i;
+            if (gm < M) {
+                split_i32[ks_base + static_cast<size_t>(gm) * N_tot + gn_tot] = acc[i];
+            }
+        }
+    }
+}
+
+template <Codec C_QG, Codec C_KV>
+__global__ __launch_bounds__(256)
+void roq_ft_qkvg_fused_wmma_m16_s1_kernel(const int8_t* __restrict__ x_i8,
+                                          const void* __restrict__ wq, int nq,
+                                          const void* __restrict__ wkv, int nkv,
+                                          const void* __restrict__ wg, int ng,
+                                          int32_t* __restrict__ split_i32,
+                                          int M, int K, int kblocks) {
+    const int bq    = (nq + 127) >> 7;
+    const int bkv   = (nkv + 127) >> 7;
+    const int N_tot = nq + nkv + ng;
+    const int bx    = blockIdx.x;
+    const int ks_id = blockIdx.y;
+    if (bx < bq) {
+        roq_ft_wmma_m16_splitk_s1_body<C_QG>(x_i8, wq, split_i32, bx, 0, nq, N_tot, M, K, kblocks, ks_id);
+    } else if (bx < bq + bkv) {
+        roq_ft_wmma_m16_splitk_s1_body<C_KV>(x_i8, wkv, split_i32, bx - bq, nq, nkv, N_tot, M, K, kblocks, ks_id);
+    } else {
+        roq_ft_wmma_m16_splitk_s1_body<C_QG>(x_i8, wg, split_i32, bx - bq - bkv, nq + nkv, ng, N_tot, M, K, kblocks, ks_id);
+    }
+}
+
+__global__ __launch_bounds__(32)
+void roq_ft_qkvg_fused_wmma_m16_s2_kernel(const int32_t* __restrict__ split_i32,
+                                          const float* __restrict__ x_scale,
+                                          const float* __restrict__ x_sum,
+                                          const float* __restrict__ rsq, int nq, float cq_ctr, float cq_unit, uint32_t oq,
+                                          const float* __restrict__ rskv, int nkv, float ckv_ctr, float ckv_unit, uint32_t okv,
+                                          const float* __restrict__ rsg, int ng, uint32_t og,
+                                          float* __restrict__ y_qkvg,
+                                          int M, int kblocks) {
+    const int bq    = (nq + 127) >> 7;
+    const int bkv   = (nkv + 127) >> 7;
+    const int N_tot = nq + nkv + ng;
+    const int bx    = blockIdx.x;
+    const int m     = blockIdx.y;
+    if (m >= M) return;
+
+    int blk_loc, col_off, N_loc;
+    const float* row_scales;
+    float centre, unit;
+    uint32_t out_fwht_seed;
+    if (bx < bq) {
+        blk_loc = bx; col_off = 0; N_loc = nq;
+        row_scales = rsq; centre = cq_ctr; unit = cq_unit; out_fwht_seed = oq;
+    } else if (bx < bq + bkv) {
+        blk_loc = bx - bq; col_off = nq; N_loc = nkv;
+        row_scales = rskv; centre = ckv_ctr; unit = ckv_unit; out_fwht_seed = okv;
+    } else {
+        blk_loc = bx - bq - bkv; col_off = nq + nkv; N_loc = ng;
+        row_scales = rsg; centre = cq_ctr; unit = cq_unit; out_fwht_seed = og;
+    }
+
+    const int lane   = threadIdx.x;
+    const int lb     = lane << 2;
+    const int block_n = blk_loc * 128;
+    const int gn_loc = block_n + lb;
+    const int gn_tot = col_off + gn_loc;
+    const float xsc  = x_scale[m];
+    const float xsm  = x_sum[m];
+    const size_t row_step = static_cast<size_t>(M) * N_tot;
+
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (gn_loc + 3 < N_loc) {
+        int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        const size_t base = static_cast<size_t>(m) * N_tot + gn_tot;
+        for (int ks = 0; ks < kblocks; ++ks) {
+            const int4 p = *reinterpret_cast<const int4*>(split_i32 + static_cast<size_t>(ks) * row_step + base);
+            s0 += p.x; s1 += p.y; s2 += p.z; s3 += p.w;
+        }
+        const float4 rs = *reinterpret_cast<const float4*>(row_scales + gn_loc);
+        v[0] = ft_dequant_dot(s0, xsm, xsc, rs.x, centre, unit);
+        v[1] = ft_dequant_dot(s1, xsm, xsc, rs.y, centre, unit);
+        v[2] = ft_dequant_dot(s2, xsm, xsc, rs.z, centre, unit);
+        v[3] = ft_dequant_dot(s3, xsm, xsc, rs.w, centre, unit);
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            if (gn_loc + i < N_loc) {
+                int32_t s = 0;
+                const size_t base = static_cast<size_t>(m) * N_tot + gn_tot + i;
+                for (int ks = 0; ks < kblocks; ++ks) s += split_i32[static_cast<size_t>(ks) * row_step + base];
+                v[i] = ft_dequant_dot(s, xsm, xsc, row_scales[gn_loc + i], centre, unit);
+            }
+        }
+    }
+
+    if (out_fwht_seed != 0u && block_n + 128 <= N_loc) {
+        wave32_fwht128_ft(v, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] *= rademacher_sign(out_fwht_seed, static_cast<uint32_t>(lb + i));
+        }
+    }
+
+    float* dst = y_qkvg + static_cast<size_t>(m) * N_tot + gn_tot;
+    if (gn_loc + 3 < N_loc) {
+        *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            if (gn_loc + i < N_loc) dst[i] = v[i];
         }
     }
 }
@@ -2003,6 +2209,12 @@ void get_ft_act_scratch_ptrs(int dev, size_t need_elems, size_t need_rows,
     out_x_i8    = sc.d_x_i8;
     out_x_scale = sc.d_x_scale;
     out_x_sum   = sc.d_x_sum;
+}
+
+uint64_t get_ft_act_scratch_gen(int dev) {
+    if (dev < 0 || dev >= 8) dev = 0;
+    std::lock_guard<std::mutex> lk(g_ft_scratch_mtx[dev]);
+    return g_ft_scratch[dev].gen;
 }
 
 void launch_ft_quantize_act_i8(const void* x, int8_t* x_i8, float* x_scale, float* x_sum,
@@ -2171,9 +2383,10 @@ void launch_roq_ft_gemm_wmma_i8(const int8_t* x_i8, const float* x_scale, const 
             return;
         }
         int kblocks = 1;
-        if (gx <= 24)      kblocks = 8;
-        else if (gx <= 64) kblocks = 4;
-        else if (gx <= 96) kblocks = 2;
+        if (gx <= 24)                      kblocks = 8;
+        else if (gx <= 44)                 kblocks = 4;
+        else if (gx <= 64 && n_tc > 128)   kblocks = 2; // gx=52 K=2048 (wo) stays direct (zero split_i32 traffic!)
+        else if (gx <= 96 && n_tc > 256)   kblocks = 2;
         while (kblocks > 1 && n_tc < kblocks * 4) kblocks >>= 1;
         while (kblocks > 1 && static_cast<size_t>(kblocks) * M * N > 4ull * 1024ull * 1024ull) kblocks >>= 1;
 
@@ -2197,7 +2410,7 @@ void launch_roq_ft_gemm_wmma_i8(const int8_t* x_i8, const float* x_scale, const 
         }
         dispatch_ft_codec(codec, [&](auto c_tag) {
             constexpr Codec C = decltype(c_tag)::value;
-            hipLaunchKernelGGL((roq_ft_gemm_wmma_m16_direct_kernel<C>), dim3(gx), dim3(256), 0, stream,
+            hipLaunchKernelGGL((roq_ft_gemm_wmma_m16_direct_kernel<C>), dim3(gx, 1), dim3(256), 0, stream,
                                x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
                                accumulate, out_fwht_seed, epilogue_silu_scale);
         });
@@ -2208,16 +2421,23 @@ void launch_roq_ft_gemm_wmma_i8(const int8_t* x_i8, const float* x_scale, const 
         const uint32_t gy128 = static_cast<uint32_t>((M + 127) / 128);
         const uint32_t gy64  = static_cast<uint32_t>((M + 63) / 64);
         const uint32_t gy32  = static_cast<uint32_t>((M + 31) / 32);
-        if (M >= 96 && static_cast<size_t>(gx) * gy128 >= 64) {
-            // BM=128 cooperative-sB WMMA: 2x fewer weight loads & trellis decodes for prefill (SCR=0B)!
+        const uint32_t gy16  = static_cast<uint32_t>((M + 15) / 16);
+        if (M >= 96 && static_cast<size_t>(gx) * gy128 >= 128) {
+            // BM=128 cooperative-sB WMMA: 2x fewer weight loads & >= 2 WGs/CU (SCR=0B)!
             const dim3 grid(gx, gy128);
             hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 4>), grid, dim3(256), 0, stream,
                                x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
                                accumulate, out_fwht_seed, epilogue_silu_scale);
-        } else if (M > 48 && static_cast<size_t>(gx) * gy64 >= 32) {
-            // BM=64 cooperative-sB WMMA: zero VGPR spilling + balanced CU saturation!
+        } else if (M > 48 && static_cast<size_t>(gx) * gy64 >= 64) {
+            // BM=64 cooperative-sB WMMA: balanced CU saturation on TP=2 wq/wg at M=512 (128 blocks)!
             const dim3 grid(gx, gy64);
             hipLaunchKernelGGL((roq_ft_gemm_wmma_tpl_kernel<C, 2>), grid, dim3(256), 0, stream,
+                               x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
+                               accumulate, out_fwht_seed, epilogue_silu_scale);
+        } else if (gx <= 4 && static_cast<size_t>(gx) * gy32 < 64 && gy16 >= 4) {
+            // Narrow-N prefill (e.g. TP=2 wkv N=256, M=512): BM=16 register-direct doubles CU saturation (32 -> 64 blocks)!
+            const dim3 grid(gx, gy16);
+            hipLaunchKernelGGL((roq_ft_gemm_wmma_m16_direct_kernel<C>), grid, dim3(256), 0, stream,
                                x_i8, x_scale, x_sum, w_payload, y, M, N, K, ld_y,
                                accumulate, out_fwht_seed, epilogue_silu_scale);
         } else {
@@ -2306,6 +2526,58 @@ void launch_roq_ft_qkvg_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
         else if (ckv == Codec::ROQ_FT50) run_kv(std::integral_constant<Codec, Codec::ROQ_FT50>{});
         else                             run_kv(std::integral_constant<Codec, Codec::ROQ_FT40>{});
     });
+}
+
+void launch_roq_ft_qkvg_fused_wmma_m16(const float* x, int M, int K, uint32_t in_fwht_seed,
+                                       const void* wq, int nq, Codec cq, uint32_t oq,
+                                       const void* wkv, int nkv, Codec ckv, uint32_t okv,
+                                       const void* wg, int ng, Codec cg, uint32_t og,
+                                       float* y_qkvg, hipStream_t stream) {
+    if (M < 5 || M > 16 || cq != cg ||
+        (ckv != Codec::ROQ_PLAIN8 && ckv != Codec::ROQ_FT60 && ckv != Codec::ROQ_FT50 && ckv != Codec::ROQ_FT40)) {
+        const void* ws[3]    = {wq, wkv, wg};
+        float* ys[3]         = {y_qkvg, y_qkvg + nq, y_qkvg + nq + nkv};
+        const int ns[3]      = {nq, nkv, ng};
+        const Codec cs[3]    = {cq, ckv, cg};
+        const uint32_t os[3] = {oq, okv, og};
+        launch_roq_ft_linear_reuse(x, M, K, in_fwht_seed, 3, ws, ys, ns, cs, os, stream, nq + nkv + ng);
+        return;
+    }
+    const uint32_t tot_blks = static_cast<uint32_t>(((nq + 127) >> 7) + ((nkv + 127) >> 7) + ((ng + 127) >> 7));
+    const int N_tot = nq + nkv + ng;
+    const int n_tc  = K >> 4;
+    int kblocks = (tot_blks <= 48) ? 4 : 2;
+    while (kblocks > 1 && n_tc < kblocks * 4) kblocks >>= 1;
+    while (kblocks > 1 && static_cast<size_t>(kblocks) * M * N_tot > 4ull * 1024ull * 1024ull) kblocks >>= 1;
+
+    int dev = 0;
+    (void)hipGetDevice(&dev);
+    auto& sc = get_ft_act_scratch(dev, static_cast<size_t>(M) * K, static_cast<size_t>(M),
+                                  static_cast<size_t>(kblocks) * M * N_tot);
+    launch_ft_quantize_act_i8(x, sc.d_x_i8, sc.d_x_scale, sc.d_x_sum, M, K, in_fwht_seed, false, stream);
+
+    const FtCodecSpec sqg = get_ft_spec(cq);
+    const FtCodecSpec skv = get_ft_spec(ckv);
+    dispatch_ft_codec(cq, [&](auto c_tag) {
+        constexpr Codec CQG = decltype(c_tag)::value;
+        auto run_kv = [&](auto kv_tag) {
+            constexpr Codec CKV = decltype(kv_tag)::value;
+            hipLaunchKernelGGL((roq_ft_qkvg_fused_wmma_m16_s1_kernel<CQG, CKV>),
+                               dim3(tot_blks, static_cast<uint32_t>(kblocks)), dim3(256), 0, stream,
+                               sc.d_x_i8, wq, nq, wkv, nkv, wg, ng, sc.d_split_i32, M, K, kblocks);
+        };
+        if (ckv == Codec::ROQ_PLAIN8)    run_kv(std::integral_constant<Codec, Codec::ROQ_PLAIN8>{});
+        else if (ckv == Codec::ROQ_FT60) run_kv(std::integral_constant<Codec, Codec::ROQ_FT60>{});
+        else if (ckv == Codec::ROQ_FT50) run_kv(std::integral_constant<Codec, Codec::ROQ_FT50>{});
+        else                             run_kv(std::integral_constant<Codec, Codec::ROQ_FT40>{});
+    });
+    hipLaunchKernelGGL(roq_ft_qkvg_fused_wmma_m16_s2_kernel,
+                       dim3(tot_blks, static_cast<uint32_t>(M)), dim3(32), 0, stream,
+                       sc.d_split_i32, sc.d_x_scale, sc.d_x_sum,
+                       static_cast<const float*>(wq), nq, sqg.centre, sqg.unit, oq,
+                       static_cast<const float*>(wkv), nkv, skv.centre, skv.unit, okv,
+                       static_cast<const float*>(wg), ng, og,
+                       y_qkvg, M, kblocks);
 }
 
 void launch_roq_ft_3proj_fused_m1(const float* x, int K, uint32_t in_fwht_seed,
