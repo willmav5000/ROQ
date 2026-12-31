@@ -276,7 +276,7 @@ int32_t RoqEngine::mtp_draft_next(int32_t prev_token, int mtp_pos, SequenceState
 
         // 5. Final MTP HC mixer -> shared lm_head -> GPU Argmax (8 bytes D2H!)
         run_hc_block(r, m.final_mixer, w.d_hyper, w.d_mixed, nullptr, 1);
-        if (is_ft_codec(lm_head_[r].codec)) {
+        if (!lm_head_[r].lora && is_ft_codec(lm_head_[r].codec)) {
             launch_roq_ft_lm_head_argmax(w.d_mixed, lm_head_[r].d_ptr, lm_head_[r].codec,
                                          lm_head_[r].hadamard_seed, lm_head_[r].out_fwht_seed,
                                          1, local_vocab_[r], cfg_.hidden_size,
@@ -715,7 +715,7 @@ void RoqEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
                                              static_cast<size_t>(B) * HC * sizeof(float), hipMemcpyDeviceToDevice, s));
 
                 run_hc_block(r, m.final_mixer, w.d_hyper, w.d_mixed, nullptr, B);
-                if (is_ft_codec(lm_head_[r].codec)) {
+                if (!lm_head_[r].lora && is_ft_codec(lm_head_[r].codec)) {
                     launch_roq_ft_lm_head_argmax(w.d_mixed, lm_head_[r].d_ptr, lm_head_[r].codec,
                                                  lm_head_[r].hadamard_seed, lm_head_[r].out_fwht_seed,
                                                  B, local_vocab_[r], cfg_.hidden_size,
@@ -797,7 +797,8 @@ void RoqEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
                     next_hc_prefused = false;
                     launch_ple_dequant_rows(ple_table_.d_staging[r], w.d_ple_emb, T_ver, 16, 128,
                                             ple_table_.codec, ple_table_.hadamard_seed, dev_cb_[r], s);
-                    bool ple_rot = (lw.ple_key_proj.hadamard_seed != 0 && lw.ple_key_proj.codec != Codec::BF16);
+                    bool ple_rot = (lw.ple_key_proj.hadamard_seed != 0 && lw.ple_key_proj.codec != Codec::BF16 &&
+                                    !lw.ple_key_proj.lora && !lw.ple_val_proj.lora);
                     if (ple_rot) {
                         launch_fwht128_rademacher(w.d_ple_emb, w.d_rot, T_ver, cfg_.ple_embed_dim,
                                                   lw.ple_key_proj.hadamard_seed, false, s);
@@ -829,17 +830,20 @@ void RoqEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
                         const uint32_t os[2] = {lw.gdn_qkv.out_fwht_seed, lw.gdn_z.out_fwht_seed};
                         launch_roq_ft_linear_reuse(w.d_mixed, T_ver, cfg_.hidden_size, lw.gdn_qkv.hadamard_seed,
                                                    2, ws, ys, ns, cs, os, s, 0);
+                        if (lw.gdn_qkv.lora) launch_lora_add(w.d_mixed, *lw.gdn_qkv.lora, w.d_qkv, T_ver, lw.gdn_qkv.rows, 0, s);
+                        if (lw.gdn_z.lora)   launch_lora_add(w.d_mixed, *lw.gdn_z.lora,   w.d_z,   T_ver, lw.gdn_z.rows,   0, s);
                         run_linear(r, lw.gdn_a, w.d_mixed, w.d_a, T_ver, false);
                         run_linear(r, lw.gdn_b, w.d_mixed, w.d_b, T_ver, false);
                     } else {
-                        bool gdn_rot = (lw.gdn_qkv.hadamard_seed != 0 && lw.gdn_qkv.codec != Codec::BF16);
+                        bool gdn_rot = (lw.gdn_qkv.hadamard_seed != 0 && lw.gdn_qkv.codec != Codec::BF16 &&
+                                        !lw.gdn_qkv.lora && !lw.gdn_z.lora);
                         if (gdn_rot) launch_fwht128_rademacher(w.d_mixed, w.d_rot, T_ver, cfg_.hidden_size, lw.gdn_qkv.hadamard_seed, false, s);
                         run_linear(r, lw.gdn_qkv, gdn_rot ? w.d_rot : w.d_mixed, w.d_qkv, T_ver, false, gdn_rot);
                         run_linear(r, lw.gdn_z,   gdn_rot ? w.d_rot : w.d_mixed, w.d_z,   T_ver, false, gdn_rot);
                         run_linear(r, lw.gdn_a,   w.d_mixed, w.d_a, T_ver, false);
                         run_linear(r, lw.gdn_b,   w.d_mixed, w.d_b, T_ver, false);
                     }
-                    uint32_t out_seed = (lw.gdn_out.codec != Codec::BF16) ? lw.gdn_out.hadamard_seed : 0u;
+                    uint32_t out_seed = (lw.gdn_out.codec != Codec::BF16 && !lw.gdn_out.lora) ? lw.gdn_out.hadamard_seed : 0u;
                     for (int b = 0; b < B; ++b) {
                         const size_t row0 = static_cast<size_t>(b) * V;
                         launch_gdn_conv1d_silu(
@@ -863,14 +867,15 @@ void RoqEngine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& seqs,
                     ++gdn_idx;
                 } else {
                     run_linear(r, lw.idx_qk, w.d_mixed, w.d_idx_qk, T_ver, false);
-                    bool qsa_rot = (lw.qsa_q.hadamard_seed != 0 && lw.qsa_q.codec != Codec::BF16);
+                    bool qsa_rot = (lw.qsa_q.hadamard_seed != 0 && lw.qsa_q.codec != Codec::BF16 &&
+                                    !lw.qsa_q.lora && !lw.qsa_k.lora && !lw.qsa_v.lora);
                     if (qsa_rot) launch_fwht128_rademacher(w.d_mixed, w.d_rot, T_ver, cfg_.hidden_size, lw.qsa_q.hadamard_seed, false, s);
                     const float* qkv_in = qsa_rot ? w.d_rot : w.d_mixed;
                     run_linear(r, lw.qsa_q, qkv_in, w.d_qkv,   T_ver, false, qsa_rot);
                     launch_q_gate_deinterleave(w.d_qkv, w.d_qsa_q, w.d_qsa_gate, T_ver, local_qh, cfg_.head_dim, s);
                     run_linear(r, lw.qsa_k, qkv_in, w.d_qsa_k, T_ver, false, qsa_rot);
                     run_linear(r, lw.qsa_v, qkv_in, w.d_qsa_v, T_ver, false, qsa_rot);
-                    uint32_t o_seed = (lw.qsa_o.codec != Codec::BF16) ? lw.qsa_o.hadamard_seed : 0u;
+                    uint32_t o_seed = (lw.qsa_o.codec != Codec::BF16 && !lw.qsa_o.lora) ? lw.qsa_o.hadamard_seed : 0u;
                     for (int b = 0; b < B; ++b) {
                         auto& kv = qst[b]->rank[r].qsa_kv[qsa_idx];
                         const int pos = saved_pos[b];

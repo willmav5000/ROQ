@@ -248,6 +248,11 @@ public:
     ImageSpec vision_image_spec() const override { return {256 * 256, 896 * 896, 28, 0, true}; }
     VideoSpec video_spec() const override { return {16, 2.0, 600.0, {224 * 224, 448 * 448, 28, 0, true}}; }
     double vram_used_gb() const override;
+    int load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale = 1.0f) override;
+    bool set_active_lora(const std::string& name, float scale_mul = 1.0f) override;
+    std::string active_lora_name() const override { return lora_reg_.active_name(); }
+    std::vector<std::string> loaded_lora_names() const override { return lora_reg_.loaded_names(); }
+    double lora_vram_gb() const override { return lora_reg_.total_vram_gb(); }
     double estimate_kv_vram_gb(int target_ctx, KVCodec kvc) const override;
 
     std::unique_ptr<ISequenceState> create_sequence_state(int max_ctx = -1,
@@ -398,6 +403,8 @@ private:
     hipGraphExec_t dflash_verify_sample_graph_exec_[2] = {nullptr, nullptr};
     uint64_t dflash_verify_sample_graph_state_id_ = 0;
     int dflash_verify_sample_graph_kv_cap_ = 0;
+
+    LoraRegistry lora_reg_;
 };
 
 } // namespace roq

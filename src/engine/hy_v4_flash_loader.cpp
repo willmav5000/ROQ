@@ -1319,6 +1319,7 @@ void Hy4VisionEncoder::encode_frames(const std::vector<RgbImage>& frames,
 
 void HyV4FlashEngine::free_all() {
     destroy_decode_graphs();
+    lora_reg_.clear_all();
     tp2_runner_.stop();
     if (tp_size_ == 2) comm_.destroy();
     vision_.free_all();
@@ -2582,7 +2583,106 @@ ModelMetadata HyV4FlashEngine::metadata() const {
 
 double HyV4FlashEngine::vram_used_gb() const {
     size_t tot = ranks_[0].vram_bytes + (tp_size_ == 2 ? ranks_[1].vram_bytes : 0) + vision_.vram_bytes();
-    return static_cast<double>(tot) / 1e9;
+    return static_cast<double>(tot) / 1e9 + lora_reg_.total_vram_gb();
+}
+
+int HyV4FlashEngine::load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale) {
+    LoraAdapterHost host;
+    host.load(adapter_path);
+
+    LoraRegistry::Adapter ad;
+    ad.name = name;
+    ad.path = adapter_path;
+    ad.default_scale = default_scale;
+    ad.max_rank = host.max_rank();
+    ad.total_adapter_modules = static_cast<int>(host.num_projections());
+
+    int matched_logical = 0;
+
+    if (const auto* p_lm = host.find("lm_head")) {
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            LoraSlot s = LoraRegistry::upload_col_split(*p_lm, ranks_[r].vocab_start, ranks_[r].vocab_count, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({&ranks_[r].lm_head, s});
+        }
+    }
+
+    auto bind_full = [&](const LoraProjection* p, auto getter) {
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            LoraSlot s = LoraRegistry::upload_full(*p, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({dm, s});
+        }
+    };
+    auto bind_col = [&](const LoraProjection* p, auto getter) {
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            LoraSlot s = LoraRegistry::upload_col_split(*p, r * dm->rows, dm->rows, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({dm, s});
+        }
+    };
+    auto bind_row = [&](const LoraProjection* p, auto getter) {
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            LoraSlot s = LoraRegistry::upload_row_split(*p, r * dm->cols, dm->cols, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({dm, s});
+        }
+    };
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        bind_full(host.find(lp + "self_attn.q_a_proj"),           [&](int r) { return &ranks_[r].layers[l].q_a_proj; });
+        bind_col (host.find(lp + "self_attn.q_b_proj"),           [&](int r) { return &ranks_[r].layers[l].q_b_proj; });
+        bind_full(host.find(lp + "self_attn.kv_a_proj_with_mqa"), [&](int r) { return &ranks_[r].layers[l].kv_a_proj; });
+        bind_col (host.find_any({lp + "self_attn.linear_gate", lp + "self_attn.gate_proj"}),
+                  [&](int r) { return &ranks_[r].layers[l].gate_proj; });
+        bind_row (host.find(lp + "self_attn.o_proj"),             [&](int r) { return &ranks_[r].layers[l].o_proj; });
+
+        if (!ranks_[0].layers[l].is_moe) {
+            bind_col(host.find(lp + "mlp.gate_proj"), [&](int r) { return &ranks_[r].layers[l].dense_gate; });
+            bind_col(host.find(lp + "mlp.up_proj"),   [&](int r) { return &ranks_[r].layers[l].dense_up; });
+            bind_row(host.find(lp + "mlp.down_proj"), [&](int r) { return &ranks_[r].layers[l].dense_down; });
+        } else {
+            bind_full(host.find_any({lp + "mlp.routed_expert_down_proj", lp + "mlp.pre_expert_proj"}),
+                      [&](int r) { return &ranks_[r].layers[l].pre_expert_proj; });
+            bind_full(host.find_any({lp + "mlp.routed_expert_up_proj", lp + "mlp.post_expert_proj"}),
+                      [&](int r) { return &ranks_[r].layers[l].post_expert_proj; });
+            bind_col(host.find(lp + "mlp.shared_experts.gate_proj"), [&](int r) { return &ranks_[r].layers[l].shared_gate; });
+            bind_col(host.find(lp + "mlp.shared_experts.up_proj"),   [&](int r) { return &ranks_[r].layers[l].shared_up; });
+            bind_row(host.find(lp + "mlp.shared_experts.down_proj"), [&](int r) { return &ranks_[r].layers[l].shared_down; });
+        }
+    }
+
+    ad.matched_modules = matched_logical;
+    const double mb = static_cast<double>(ad.vram_bytes) / (1024.0 * 1024.0);
+    const int tot_mods = ad.total_adapter_modules;
+    const int max_r = ad.max_rank;
+    lora_reg_.register_adapter(std::move(ad));
+    printf("[Hy4.1-flash][LoRA] Loaded '%s' from %s (%d/%d modules matched, max_rank=%d, %.1f MB VRAM across TP=%d)\n",
+           name.c_str(), adapter_path.c_str(), matched_logical, tot_mods, max_r, mb, tp_size_);
+    return matched_logical;
+}
+
+bool HyV4FlashEngine::set_active_lora(const std::string& name, float scale_mul) {
+    if (lora_reg_.active_name() == name && std::fabs(lora_reg_.active_scale() - scale_mul) < 1e-6f) {
+        return true;
+    }
+    if (!lora_reg_.set_active(name, scale_mul)) return false;
+    destroy_decode_graphs();
+    return true;
 }
 
 double HyV4FlashEngine::estimate_kv_vram_gb(int target_ctx, KVCodec kvc) const {

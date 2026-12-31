@@ -117,6 +117,9 @@ void HyV4FlashEngine::run_linear(int r, const DeviceMatrix& mat, const float* d_
     } else {
         throw std::runtime_error(std::string("Hy4.1 unsupported linear codec: ") + codec_name(mat.codec));
     }
+    if (mat.lora) {
+        launch_lora_add(d_in, *mat.lora, d_out, T, mat.rows, 0, s);
+    }
 }
 
 void HyV4FlashEngine::run_linear_reuse(int r, const float* d_in, int T, int num_projs,
@@ -131,10 +134,10 @@ void HyV4FlashEngine::run_linear_reuse(int r, const float* d_in, int T, int num_
         }
     }
     if (can_reuse) {
-        const void* ws[4];
-        int ns[4];
-        Codec cs[4];
-        uint32_t os[4];
+        const void* ws[4]{};
+        int ns[4]{};
+        Codec cs[4]{};
+        uint32_t os[4]{};
         for (int i = 0; i < num_projs; ++i) {
             ws[i] = mats[i]->d_ptr;
             ns[i] = mats[i]->rows;
@@ -142,6 +145,11 @@ void HyV4FlashEngine::run_linear_reuse(int r, const float* d_in, int T, int num_
             os[i] = mats[i]->out_fwht_seed;
         }
         launch_roq_ft_linear_reuse(d_in, T, K0, seed0, num_projs, ws, d_outs, ns, cs, os, ranks_[r].stream);
+        for (int i = 0; i < num_projs; ++i) {
+            if (mats[i]->lora) {
+                launch_lora_add(d_in, *mats[i]->lora, d_outs[i], T, mats[i]->rows, 0, ranks_[r].stream);
+            }
+        }
         return;
     }
     for (int i = 0; i < num_projs; ++i) {
@@ -733,12 +741,16 @@ void HyV4FlashEngine::record_decode_rank(int r, HyV4FlashSequenceState& st, int 
     launch_hy4_hc_head_norm(sc.d_hc_streams, rk.d_hc_head_fn, rk.d_hc_head_base, rk.d_hc_head_scale,
                             rk.d_final_norm, sc.d_x_sub, 1, H, hc, cfg_.rms_norm_eps, cfg_.hc_eps, s);
 
-    if (!want_topk && is_ft_codec(rk.lm_head.codec)) {
+    if (!want_topk && !rk.lm_head.lora && is_ft_codec(rk.lm_head.codec)) {
         launch_roq_ft_lm_head_argmax(sc.d_x_sub, rk.lm_head.d_ptr, rk.lm_head.codec,
                                      rk.lm_head.hadamard_seed, rk.lm_head.out_fwht_seed,
                                      1, rk.vocab_count, H,
                                      sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                      sc.d_argmax_val, sc.d_argmax_idx, s);
+    } else if (!want_topk) {
+        run_linear(r, rk.lm_head, sc.d_x_sub, sc.d_logits, 1, false);
+        launch_argmax_fp32(sc.d_logits, rk.vocab_count, sc.d_lm_blk_vals, sc.d_lm_blk_idx,
+                           sc.d_argmax_val, sc.d_argmax_idx, s);
     } else {
         run_linear(r, rk.lm_head, sc.d_x_sub, sc.d_logits, 1, false);
         launch_roq_logits_topk_sumexp(sc.d_logits, 1, rk.vocab_count,

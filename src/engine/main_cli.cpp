@@ -30,6 +30,8 @@ int main(int argc, char** argv) {
     bool tok_explicit = false;
     std::string vision_from_dir;
     std::string draft_from_dir;
+    std::string lora_path;
+    float lora_scale = 1.0f;
     bool no_vision = false;
     std::string prompt     = "Explain how AMD RDNA 4 Wave32 WMMA instructions accelerate quantized MoE inference.";
     std::vector<std::string> image_paths;
@@ -72,6 +74,8 @@ int main(int argc, char** argv) {
         else if (a == "--tokenizer" && i + 1 < argc) { tok_path = argv[++i]; tok_explicit = true; }
         else if (a == "--vision-from" && i + 1 < argc) vision_from_dir = argv[++i];
         else if (a == "--draft-from" && i + 1 < argc) draft_from_dir = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
+        else if (a == "--lora-scale" && i + 1 < argc) lora_scale = std::stof(argv[++i]);
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
@@ -146,14 +150,37 @@ int main(int argc, char** argv) {
         if (!mdir.empty()) engine->attach_mtp_from_dir(mdir);
     }
     if (mtp_steps <= 0) mtp_steps = engine->default_mtp_steps();
+    std::string lora_banner = "OFF";
+    if (!lora_path.empty()) {
+        std::string lora_name;
+        std::string actual_path = lora_path;
+        auto eq = lora_path.find('=');
+        if (eq != std::string::npos && eq > 0 && lora_path.find('/', 0) > eq) {
+            lora_name = lora_path.substr(0, eq);
+            actual_path = lora_path.substr(eq + 1);
+        } else {
+            std::string trimmed = actual_path;
+            while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+            std::filesystem::path lp(trimmed);
+            lora_name = (lp.extension() == ".safetensors") ? lp.stem().string() : lp.filename().string();
+            if (lora_name.empty()) lora_name = "default";
+        }
+        int matched = engine->load_lora_adapter(lora_name, actual_path, lora_scale);
+        engine->set_active_lora(lora_name, 1.0f);
+        char lbuf[160];
+        std::snprintf(lbuf, sizeof(lbuf), "%s(%d mods, scale=%.3g, +%.3f GB)",
+                      lora_name.c_str(), matched, lora_scale, engine->lora_vram_gb());
+        lora_banner = lbuf;
+    }
     const auto meta = engine->metadata();
-    printf("[roq-cli] Loaded arch=%s (%s) | tokenizer=%s | vocab=%d | layers=%d | mtp=%s | vision=%s | audio=%s\n",
+    printf("[roq-cli] Loaded arch=%s (%s) | tokenizer=%s | vocab=%d | layers=%d | mtp=%s | vision=%s | audio=%s | lora=%s\n",
            meta.arch_name.c_str(), meta.model_name.c_str(), tok->format_name(),
            meta.vocab_size, meta.num_layers,
            (use_mtp && engine->has_mtp()) ? ("ON(k=" + std::to_string(mtp_steps) + ")").c_str()
                                           : (engine->has_mtp() ? "ready" : "OFF"),
            engine->has_vision() ? "ON" : "OFF",
-           engine->has_audio() ? (engine->supports_audio_output() ? "ON(in+out)" : "ON(in)") : "OFF");
+           engine->has_audio() ? (engine->supports_audio_output() ? "ON(in+out)" : "ON(in)") : "OFF",
+           lora_banner.c_str());
 
     std::vector<RgbImage> images;
     std::vector<VideoClip> videos;

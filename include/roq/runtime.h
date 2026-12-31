@@ -7,6 +7,7 @@
 #include "roq/engine_common.h"
 #include "roq/format.h"
 #include "roq/kernels.h"
+#include "roq/lora.h"
 #include "roq/model_registry.h"
 #include "roq/persistent_decode.h"
 #include "roq/qwen4_config.h"
@@ -35,6 +36,7 @@ struct DeviceMatrix {
     bool     is_host_pinned = false;
     bool     is_soa = false;
     uint32_t out_fwht_seed = 0;
+    const LoraSlot* lora = nullptr;
 
     void free_on(int dev);
 };
@@ -330,6 +332,11 @@ public:
     bool attach_vision_from_dir(const std::string& model_dir) override;
     VisionEncoder* vision() { return vision_.get(); }
     double vram_used_gb() const override;
+    int load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale = 1.0f) override;
+    bool set_active_lora(const std::string& name, float scale_mul = 1.0f) override;
+    std::string active_lora_name() const override { return lora_reg_.active_name(); }
+    std::vector<std::string> loaded_lora_names() const override { return lora_reg_.loaded_names(); }
+    double lora_vram_gb() const override { return lora_reg_.total_vram_gb(); }
 
     // Create a fresh sequence state (concrete Qwen4 helper + polymorphic IModelEngine override)
     std::unique_ptr<SequenceState> create_state(int max_ctx = -1, KVCodec kvc = KVCodec::ROQ_KV3);
@@ -510,6 +517,7 @@ private:
         std::vector<float*>* d_save_moe = nullptr;
     };
     Q4DistillCapture* distill_cap_ = nullptr;
+    LoraRegistry lora_reg_;
 };
 
 } // namespace roq

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "roq/kernels.h"
+#include "roq/lora.h"
 #include "roq/hip_utils.h"
 #include "roq/soa_repack.h"
 #include <cfloat>
@@ -3232,7 +3233,8 @@ void launch_roq_moe_forward(const float* x_rot,
                             const void* shared_down_w, Codec shared_codec,
                             uint32_t shared_gu_seed, uint32_t shared_dn_seed,
                             const float* shared_gate_logit,
-                            bool is_soa, int32_t* d_dedup) {
+                            bool is_soa, int32_t* d_dedup,
+                            const LoraSlot* down_lora) {
     MoeQtPack qt_pack{
         cb.d_qt10_v2, cb.d_qt125_0_v2, cb.d_qt125_1_v2, cb.d_qt15_v2,
         cb.d_qt175_0_v2, cb.d_qt175_1_v2, cb.d_qt20_v2, cb.d_qt25_v2, cb.d_qt30_v2
@@ -3295,7 +3297,13 @@ void launch_roq_moe_forward(const float* x_rot,
                                scratch_inter, hidden_size, inter_size, is_soa && !has_v3_codec, qt_pack);
         }
 
-        // 4. FWHT-128 on sorted_inter for down projection
+        // 4. Optional routed-MoE LoRA Stage 1 (reads unrotated sorted scratch_inter BEFORE in-place FWHT-128!)
+        if (down_lora != nullptr) {
+            launch_lora_moe_down_stage1(scratch_inter, g.slot_to_sorted, topk_ids, topk_weights,
+                                        *down_lora, num_tokens, top_k, top_k, stream);
+        }
+
+        // 4b. FWHT-128 on sorted_inter for down projection
         if (down_hadamard_seed != 0) {
             launch_fwht128_rademacher(scratch_inter, scratch_inter, num_tokens * top_k, inter_size,
                                       down_hadamard_seed, false, stream);
@@ -3323,6 +3331,9 @@ void launch_roq_moe_forward(const float* x_rot,
                            has_shared ? g.sh_out : nullptr,
                            has_shared ? shared_gate_logit : nullptr,
                            out, num_tokens, hidden_size, top_k, accumulate);
+        if (down_lora != nullptr) {
+            launch_lora_moe_down_stage2(topk_ids, *down_lora, out, num_tokens, top_k, stream);
+        }
         return;
     }
 
@@ -3401,6 +3412,10 @@ void launch_roq_moe_forward(const float* x_rot,
         };
         if (inter_size == 256) launch_dn(std::integral_constant<int, 4>{});
         else                   launch_dn(std::integral_constant<int, 2>{});
+        if (down_lora != nullptr) {
+            launch_lora_moe_down_add(scratch_inter, nullptr, topk_ids, topk_weights,
+                                     *down_lora, out, num_tokens, top_k, slots, stream);
+        }
         return;
     }
     dim3 g1(gfx1201_safe_grid_x(static_cast<uint32_t>((inter_size + 7) / 8), 256), num_tokens * slots);
@@ -3434,6 +3449,10 @@ void launch_roq_moe_forward(const float* x_rot,
                            cb.d_cb_4d_256, cb.d_cb_4d_pos_256, cb.d_cb_2d_256,
                            out, num_tokens, hidden_size, inter_size, top_k, accumulate,
                            shared_down_w, shared_codec, sh_seed, shared_gate_logit, qt_pack);
+    }
+    if (down_lora != nullptr) {
+        launch_lora_moe_down_add(scratch_inter, nullptr, topk_ids, topk_weights,
+                                 *down_lora, out, num_tokens, top_k, slots, stream);
     }
 }
 

@@ -175,6 +175,20 @@ public:
     virtual VideoSpec video_spec() const { return {}; }
     virtual double vram_used_gb() const = 0;
 
+    // Unmodified Hugging Face PEFT LoRA / rsLoRA runtime adapter support (hot-swappable, 0 overhead when inactive)
+    virtual int load_lora_adapter(const std::string& /*name*/, const std::string& /*adapter_path*/,
+                                  float /*default_scale*/ = 1.0f) {
+        throw std::runtime_error("LoRA adapters are not yet implemented for architecture '" +
+                                 metadata().arch_name + "'");
+    }
+    virtual bool set_active_lora(const std::string& name, float /*scale_mul*/ = 1.0f) {
+        return name.empty();
+    }
+    virtual std::string active_lora_name() const { return ""; }
+    virtual std::vector<std::string> loaded_lora_names() const { return {}; }
+    virtual bool has_active_lora() const { return !active_lora_name().empty(); }
+    virtual double lora_vram_gb() const { return 0.0; }
+
     // Create a fresh per-request sequence state (dynamic 16K -> max_ctx KV allocation)
     virtual std::unique_ptr<ISequenceState> create_sequence_state(int max_ctx = -1,
                                                                   KVCodec kvc = KVCodec::FP8) = 0;
