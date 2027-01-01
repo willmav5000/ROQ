@@ -1400,6 +1400,7 @@ bool MuseGlimmerEngine::attach_vision_from_dir(const std::string& model_dir) {
 void MuseGlimmerEngine::free_all() {
     if (!loaded_) return;
     destroy_decode_graphs();
+    lora_reg_.clear_all();
     vision_.free_all();
     if (tp_size_ == 2) {
         runner_.stop();
@@ -1432,7 +1433,137 @@ ModelMetadata MuseGlimmerEngine::metadata() const {
 double MuseGlimmerEngine::vram_used_gb() const {
     size_t tot = vision_.vram_bytes();
     for (int r = 0; r < tp_size_; ++r) tot += ranks_[r].vram_bytes;
-    return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+    return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0) + lora_reg_.total_vram_gb();
+}
+
+int MuseGlimmerEngine::load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale) {
+    LoraAdapterHost host;
+    host.load(adapter_path);
+
+    LoraRegistry::Adapter ad;
+    ad.name = name;
+    ad.path = adapter_path;
+    ad.default_scale = default_scale;
+    ad.max_rank = host.max_rank();
+    ad.total_adapter_modules = static_cast<int>(host.num_projections());
+
+    int matched_logical = 0;
+    const int qn_loc  = (cfg_.num_attention_heads / tp_size_) * 128;
+    const int kvn_loc = (cfg_.num_key_value_heads / tp_size_) * 128;
+    const int I_loc   = cfg_.intermediate_size / tp_size_;
+
+    // LM head
+    if (const auto* p_lm = host.find("lm_head")) {
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            auto& rs = ranks_[r];
+            LoraSlot slot = LoraRegistry::upload_col_split(*p_lm, rs.vocab_start, rs.vocab_count, r);
+            ad.vram_bytes += slot.vram_bytes;
+            ad.bindings.push_back({&rs.lm_head, slot});
+        }
+    }
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        std::string lp = "model.layers." + std::to_string(l);
+        const auto* pq = host.find_any({lp + ".self_attn.q_proj"});
+        const auto* pk = host.find_any({lp + ".self_attn.k_proj"});
+        const auto* pv = host.find_any({lp + ".self_attn.v_proj"});
+        const auto* pg = host.find_any({lp + ".self_attn.gate_proj", lp + ".self_attn.g_proj"});
+        const auto* po = host.find_any({lp + ".self_attn.o_proj"});
+        const auto* pm_g = host.find_any({lp + ".mlp.gate_proj"});
+        const auto* pm_u = host.find_any({lp + ".mlp.up_proj"});
+        const auto* pm_d = host.find_any({lp + ".mlp.down_proj"});
+
+        if (pq) ++matched_logical;
+        if (pk) ++matched_logical;
+        if (pv) ++matched_logical;
+        if (pg) ++matched_logical;
+        if (po) ++matched_logical;
+        if (pm_g) ++matched_logical;
+        if (pm_u) ++matched_logical;
+        if (pm_d) ++matched_logical;
+
+        for (int r = 0; r < tp_size_; ++r) {
+            auto& ly = ranks_[r].layers[l];
+            const int q0  = r * qn_loc;
+            const int kv0 = r * kvn_loc;
+            const int i0  = r * I_loc;
+
+            if (!ly.split_qkvg) {
+                if (pq || pk || pv || pg) {
+                    LoraSlot slot = LoraRegistry::upload_segments_col_split(
+                        {pq, pk, pv, pg}, {q0, kv0, kv0, q0}, {qn_loc, kvn_loc, kvn_loc, qn_loc}, r);
+                    if (slot.d_A) { ad.vram_bytes += slot.vram_bytes; ad.bindings.push_back({&ly.qkvg_fused, slot}); }
+                }
+            } else {
+                if (pq) {
+                    LoraSlot s = LoraRegistry::upload_col_split(*pq, q0, qn_loc, r);
+                    ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.wq, s});
+                }
+                if (ly.fused_kv_in_split) {
+                    if (pk || pv) {
+                        LoraSlot s = LoraRegistry::upload_segments_col_split({pk, pv}, {kv0, kv0}, {kvn_loc, kvn_loc}, r);
+                        if (s.d_A) { ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.wkv, s}); }
+                    }
+                } else {
+                    if (pk) {
+                        LoraSlot s = LoraRegistry::upload_col_split(*pk, kv0, kvn_loc, r);
+                        ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.wk, s});
+                    }
+                    if (pv) {
+                        LoraSlot s = LoraRegistry::upload_col_split(*pv, kv0, kvn_loc, r);
+                        ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.wv, s});
+                    }
+                }
+                if (pg) {
+                    LoraSlot s = LoraRegistry::upload_col_split(*pg, q0, qn_loc, r);
+                    ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.wg, s});
+                }
+            }
+            if (po) {
+                LoraSlot s = LoraRegistry::upload_row_split(*po, q0, qn_loc, r);
+                ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.wo, s});
+            }
+
+            if (!ly.split_mlp_gu) {
+                if (pm_g || pm_u) {
+                    LoraSlot s = LoraRegistry::upload_segments_col_split({pm_g, pm_u}, {i0, i0}, {I_loc, I_loc}, r);
+                    if (s.d_A) { ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_gate_up, s}); }
+                }
+            } else {
+                if (pm_g) {
+                    LoraSlot s = LoraRegistry::upload_col_split(*pm_g, i0, I_loc, r);
+                    ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_gate, s});
+                }
+                if (pm_u) {
+                    LoraSlot s = LoraRegistry::upload_col_split(*pm_u, i0, I_loc, r);
+                    ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_up, s});
+                }
+            }
+            if (pm_d) {
+                LoraSlot s = LoraRegistry::upload_row_split(*pm_d, i0, I_loc, r);
+                ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_down, s});
+            }
+        }
+    }
+
+    ad.matched_modules = matched_logical;
+    const double mb = static_cast<double>(ad.vram_bytes) / (1024.0 * 1024.0);
+    const int tot_mods = ad.total_adapter_modules;
+    const int max_r = ad.max_rank;
+    lora_reg_.register_adapter(std::move(ad));
+    printf("[MuseGlimmer][LoRA] Loaded '%s' from %s (%d/%d modules matched, max_rank=%d, %.1f MB VRAM across TP=%d)\n",
+           name.c_str(), adapter_path.c_str(), matched_logical, tot_mods, max_r, mb, tp_size_);
+    return matched_logical;
+}
+
+bool MuseGlimmerEngine::set_active_lora(const std::string& name, float scale_mul) {
+    if (lora_reg_.active_name() == name && std::fabs(lora_reg_.active_scale() - scale_mul) < 1e-6f) {
+        return true;
+    }
+    if (!lora_reg_.set_active(name, scale_mul)) return false;
+    destroy_decode_graphs();
+    return true;
 }
 
 double MuseGlimmerEngine::estimate_kv_vram_gb(int target_ctx, KVCodec kvc) const {
@@ -1457,13 +1588,18 @@ std::unique_ptr<ISequenceState> MuseGlimmerEngine::create_sequence_state(int max
 void MuseGlimmerEngine::run_linear(int r, const float* d_x, const DeviceMatrix& W, float* d_y, int T, bool accumulate) {
     auto& rs = ranks_[r];
     hipStream_t st = rs.stream;
+    auto add_lora = [&]() {
+        if (W.lora) launch_lora_add(d_x, *W.lora, d_y, T, W.rows, 0, st);
+    };
     if (W.codec == Codec::BF16) {
         launch_bf16_linear(d_x, reinterpret_cast<const uint16_t*>(W.d_ptr), d_y, T, W.rows, W.cols, st, accumulate);
+        add_lora();
         return;
     }
     if (is_ft_codec(W.codec)) {
         launch_roq_ft_linear(d_x, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, st,
                              accumulate, W.hadamard_seed, W.out_fwht_seed, false, 0.0f);
+        add_lora();
         return;
     }
     if (T <= 6) {
@@ -1481,6 +1617,7 @@ void MuseGlimmerEngine::run_linear(int r, const float* d_x, const DeviceMatrix& 
         }
         launch_roq_gemv(x_in, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, rs.codebooks, st,
                         accumulate, seed_pass, 0.0f, W.is_soa, W.out_fwht_seed);
+        add_lora();
         return;
     }
     const float* x_in = d_x;
@@ -1490,6 +1627,7 @@ void MuseGlimmerEngine::run_linear(int r, const float* d_x, const DeviceMatrix& 
     }
     launch_roq_gemm_wmma(x_in, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, rs.codebooks, st,
                          accumulate, W.is_soa, false, 0.0f, W.out_fwht_seed);
+    add_lora();
 }
 
 void MuseGlimmerEngine::run_qkvg(int r, const float* d_x, const MgLayerWeightsGPU& ly, float* d_qkvg, int T) {
@@ -1500,6 +1638,17 @@ void MuseGlimmerEngine::run_qkvg(int r, const float* d_x, const MgLayerWeightsGP
     const int qn = ly.wq.rows;
     const int kvn = ly.fused_kv_in_split ? (ly.wkv.rows / 2) : ly.wk.rows;
     const int stride = 2 * qn + 2 * kvn;
+    auto apply_qkvg_lora = [&]() {
+        hipStream_t st = ranks_[r].stream;
+        if (ly.wq.lora) launch_lora_add(d_x, *ly.wq.lora, d_qkvg, T, stride, 0, st);
+        if (ly.fused_kv_in_split) {
+            if (ly.wkv.lora) launch_lora_add(d_x, *ly.wkv.lora, d_qkvg, T, stride, qn, st);
+        } else {
+            if (ly.wk.lora) launch_lora_add(d_x, *ly.wk.lora, d_qkvg, T, stride, qn, st);
+            if (ly.wv.lora) launch_lora_add(d_x, *ly.wv.lora, d_qkvg, T, stride, qn + kvn, st);
+        }
+        if (ly.wg.lora) launch_lora_add(d_x, *ly.wg.lora, d_qkvg, T, stride, qn + 2 * kvn, st);
+    };
 
     // Fast ROQ-FT unified path for BOTH T==1 decode AND T>1 prefill:
     //   1x A8 activation quantize + direct strided writes into d_qkvg (ZERO strided copy kernels!)
@@ -1512,6 +1661,7 @@ void MuseGlimmerEngine::run_qkvg(int r, const float* d_x, const MgLayerWeightsGP
                                         ly.wkv.d_ptr, 2 * kvn, ly.wkv.codec, ly.wkv.out_fwht_seed,
                                         ly.wg.d_ptr, qn, ly.wg.codec, ly.wg.out_fwht_seed,
                                         d_qkvg, ranks_[r].stream);
+            apply_qkvg_lora();
             return;
         }
         if (T >= 5 && T <= 16) {
@@ -1528,6 +1678,7 @@ void MuseGlimmerEngine::run_qkvg(int r, const float* d_x, const MgLayerWeightsGP
         const Codec cs[3] = {ly.wq.codec, ly.wkv.codec, ly.wg.codec};
         const uint32_t os[3] = {ly.wq.out_fwht_seed, ly.wkv.out_fwht_seed, ly.wg.out_fwht_seed};
         launch_roq_ft_linear_reuse(d_x, T, ly.wq.cols, ly.wq.hadamard_seed, 3, ws, ys, ns, cs, os, ranks_[r].stream, stride);
+        apply_qkvg_lora();
         return;
     }
     if (!ly.fused_kv_in_split &&
@@ -1542,6 +1693,7 @@ void MuseGlimmerEngine::run_qkvg(int r, const float* d_x, const MgLayerWeightsGP
         const Codec cs[4] = {ly.wq.codec, ly.wk.codec, ly.wv.codec, ly.wg.codec};
         const uint32_t os[4] = {ly.wq.out_fwht_seed, ly.wk.out_fwht_seed, ly.wv.out_fwht_seed, ly.wg.out_fwht_seed};
         launch_roq_ft_linear_reuse(d_x, T, ly.wq.cols, ly.wq.hadamard_seed, 4, ws, ys, ns, cs, os, ranks_[r].stream, stride);
+        apply_qkvg_lora();
         return;
     }
 
@@ -1588,6 +1740,8 @@ void MuseGlimmerEngine::run_mlp_gu(int r, const float* d_x, const MgLayerWeights
         const uint32_t os[2] = {ly.mlp_gate.out_fwht_seed, ly.mlp_up.out_fwht_seed};
         launch_roq_ft_linear_reuse(d_x, T, ly.mlp_gate.cols, ly.mlp_gate.hadamard_seed,
                                    2, ws, ys, ns, cs, os, ranks_[r].stream, 2 * in);
+        if (ly.mlp_gate.lora) launch_lora_add(d_x, *ly.mlp_gate.lora, d_mlp_gu, T, 2 * in, 0, ranks_[r].stream);
+        if (ly.mlp_up.lora)   launch_lora_add(d_x, *ly.mlp_up.lora,   d_mlp_gu, T, 2 * in, in, ranks_[r].stream);
         return;
     }
     if (T == 1) {
@@ -2317,13 +2471,13 @@ void MuseGlimmerEngine::launch_decode_body_rank(int r, MuseGlimmerSequenceState&
                                       sc.topk_sc.d_blk_max, sc.topk_sc.d_blk_sum,
                                       sc.topk_sc.d_out_vals, sc.topk_sc.d_out_idx,
                                       sc.topk_sc.d_out_max, sc.topk_sc.d_out_sum, stream);
-    } else if (is_ft_codec(rs.lm_head.codec)) {
+    } else if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec)) {
         launch_roq_ft_lm_head_argmax(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                      rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                      1, rs.vocab_count, H,
                                      sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                      sc.d_argmax_val, sc.d_argmax_idx, stream);
-    } else if (rs.lm_head.is_soa && H <= 8192 &&
+    } else if (!rs.lm_head.lora && rs.lm_head.is_soa && H <= 8192 &&
         (rs.lm_head.codec == Codec::ROQ_L4_NF4 || rs.lm_head.codec == Codec::ROQ_L4_INT || rs.lm_head.codec == Codec::ROQ_FP8M)) {
         // Strictly monotonic softcap preserves argmax bit-exactly -> 1 fused launch, ZERO 404 KB logit writes!
         launch_roq_lm_head_argmax_batched(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
@@ -2568,7 +2722,7 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
             }
         } else if (out_greedy_tok) {
             const float* last_h = sc.d_norm + static_cast<size_t>(T - 1) * H;
-            if (is_ft_codec(rs.lm_head.codec)) {
+            if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec)) {
                 launch_roq_ft_lm_head_argmax(last_h, rs.lm_head.d_ptr, rs.lm_head.codec,
                                              rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                              1, rs.vocab_count, H,
@@ -2777,13 +2931,13 @@ void MuseGlimmerEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
         }
 
         launch_mg_std_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, B, H, cfg_.rms_norm_eps, stream);
-        if (B <= 5 && is_ft_codec(rs.lm_head.codec)) {
+        if (!rs.lm_head.lora && B <= 5 && is_ft_codec(rs.lm_head.codec)) {
             launch_roq_ft_lm_head_argmax(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                          rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                          B, rs.vocab_count, H,
                                          sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                          sc.d_argmax_val, sc.d_argmax_idx, stream);
-        } else if (B <= 5 && rs.lm_head.is_soa && H <= 8192 &&
+        } else if (!rs.lm_head.lora && B <= 5 && rs.lm_head.is_soa && H <= 8192 &&
             (rs.lm_head.codec == Codec::ROQ_L4_NF4 || rs.lm_head.codec == Codec::ROQ_L4_INT || rs.lm_head.codec == Codec::ROQ_FP8M)) {
             launch_roq_lm_head_argmax_batched(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                               rs.lm_head.hadamard_seed, B, rs.vocab_count, H,

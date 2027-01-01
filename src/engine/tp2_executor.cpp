@@ -503,7 +503,7 @@ PersistentLayerDesc make_pers_layer(const LayerWeightsGPU& lw,
 } // namespace
 
 bool RoqEngine::can_use_persistent_decode() const {
-    if (is_bf16_ref_ || calib_.active) return false;
+    if (is_bf16_ref_ || calib_.active || lora_reg_.has_active()) return false;
     const char* dis = std::getenv("ROQ_NO_PERSISTENT");
     if (dis && dis[0] == '1') return false;
     if (!lm_head_[0].is_soa || !final_mixer_[0].down.is_soa || !final_mixer_[0].up.is_soa) return false;
@@ -681,7 +681,7 @@ void RoqEngine::ensure_persistent_decode(SequenceState& state) {
 }
 
 bool RoqEngine::can_use_persistent_mtp() const {
-    if (!has_mtp() || is_bf16_ref_ || calib_.active) return false;
+    if (!has_mtp() || is_bf16_ref_ || calib_.active || lora_reg_.has_active()) return false;
     const char* dis = std::getenv("ROQ_NO_PERSISTENT");
     if (dis && dis[0] == '1') return false;
     const auto& m = mtp_[0];
@@ -801,6 +801,7 @@ RoqEngine::RoqEngine() = default;
 
 RoqEngine::~RoqEngine() {
     dual_runner_.stop();
+    lora_reg_.clear_all();
     vision_.reset();
     free_calib_buffers();
     destroy_decode_graphs();
@@ -928,10 +929,20 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
 void RoqEngine::run_linear(int r, const DeviceMatrix& mat, const float* d_in, float* d_out,
                            int T, bool accumulate, bool input_already_rotated, float epilogue_silu_scale,
                            bool x_is_fp16) {
+    const bool has_lora = (mat.lora != nullptr);
+    const float base_epi = has_lora ? 0.0f : epilogue_silu_scale;
+    auto finish_lora = [&]() {
+        if (!has_lora) return;
+        launch_lora_add(d_in, *mat.lora, d_out, T, mat.rows, 0, stream_[r]);
+        if (epilogue_silu_scale > 0.0f) {
+            launch_silu_scale_inplace(d_out, T * mat.rows, epilogue_silu_scale, stream_[r]);
+        }
+    };
     if (is_ft_codec(mat.codec)) {
         uint32_t in_seed = input_already_rotated ? 0u : mat.hadamard_seed;
         launch_roq_ft_linear(d_in, mat.d_ptr, d_out, T, mat.rows, mat.cols, mat.codec, stream_[r],
-                             accumulate, in_seed, mat.out_fwht_seed, x_is_fp16, epilogue_silu_scale);
+                             accumulate, in_seed, mat.out_fwht_seed, x_is_fp16, base_epi);
+        finish_lora();
         return;
     }
     // Inline FWHT-128 is ONLY faster than a 5us pre-transform when N <= 640 (covers idx_qk 640 rows!)
@@ -940,7 +951,8 @@ void RoqEngine::run_linear(int r, const DeviceMatrix& mat, const float* d_in, fl
     if (can_inline_fwht) {
         uint32_t seed = input_already_rotated ? 0u : mat.hadamard_seed;
         launch_roq_gemv(d_in, mat.d_ptr, d_out, T, mat.rows, mat.cols,
-                        mat.codec, dev_cb_[r], stream_[r], accumulate, seed, epilogue_silu_scale, mat.is_soa);
+                        mat.codec, dev_cb_[r], stream_[r], accumulate, seed, base_epi, mat.is_soa);
+        finish_lora();
         return;
     }
 
@@ -952,24 +964,26 @@ void RoqEngine::run_linear(int r, const DeviceMatrix& mat, const float* d_in, fl
     if (T >= 7 && (mat.cols & 31) == 0) {
         launch_roq_gemm_wmma(x_src, mat.d_ptr, d_out, T, mat.rows, mat.cols,
                              mat.codec, dev_cb_[r], stream_[r], accumulate, mat.is_soa,
-                             x_is_fp16, (mat.codec != Codec::BF16) ? epilogue_silu_scale : 0.0f);
-        if (epilogue_silu_scale > 0.0f && (mat.codec == Codec::BF16)) {
+                             x_is_fp16, (mat.codec != Codec::BF16) ? base_epi : 0.0f);
+        if (!has_lora && epilogue_silu_scale > 0.0f && (mat.codec == Codec::BF16)) {
             launch_silu_scale_inplace(d_out, T * mat.rows, epilogue_silu_scale, stream_[r]);
         }
     } else {
         launch_roq_gemv(x_src, mat.d_ptr, d_out, T, mat.rows, mat.cols,
-                        mat.codec, dev_cb_[r], stream_[r], accumulate, 0u, epilogue_silu_scale, mat.is_soa);
-        if (epilogue_silu_scale > 0.0f && mat.codec != Codec::ROQ_L4_INT && mat.codec != Codec::ROQ_L4_NF4 && mat.codec != Codec::ROQ_FP8M) {
+                        mat.codec, dev_cb_[r], stream_[r], accumulate, 0u, base_epi, mat.is_soa);
+        if (!has_lora && epilogue_silu_scale > 0.0f && mat.codec != Codec::ROQ_L4_INT && mat.codec != Codec::ROQ_L4_NF4 && mat.codec != Codec::ROQ_FP8M) {
             launch_silu_scale_inplace(d_out, T * mat.rows, epilogue_silu_scale, stream_[r]);
         }
     }
+    finish_lora();
 }
 
 void RoqEngine::run_hc_block(int r, const HCWeightsGPU& hc, const float* d_hyper_in,
                              float* d_mixed_out, float* d_inj_w_out, int T,
                              bool norm_rot_already_done, bool hc_is_fp16, bool inject_is_part) {
     auto& w = ws_[r];
-    if (T <= 6 &&
+    const bool hc_has_lora = (hc.down.lora != nullptr || hc.up.lora != nullptr);
+    if (!hc_has_lora && T <= 6 &&
         (hc.down.codec == Codec::ROQ_L4_INT || hc.down.codec == Codec::ROQ_L4_NF4 || hc.down.codec == Codec::ROQ_FP8M) &&
         (hc.up.codec == Codec::ROQ_L4_INT || hc.up.codec == Codec::ROQ_L4_NF4 || hc.up.codec == Codec::ROQ_FP8M)) {
         // Ultra-fused HC path (skips hc_norm_fwht128 when already fused into previous P2P/inject!)
@@ -992,11 +1006,11 @@ void RoqEngine::run_hc_block(int r, const HCWeightsGPU& hc, const float* d_hyper
         launch_hc_pre_and_inject_weights(d_hyper_in, hc.d_hc_norm, nullptr, w.d_hyper_norm,
                                          T, cfg_.hc_count, cfg_.hidden_size, cfg_.rms_norm_eps, stream_[r]);
     }
-    const bool down_pre_rot = norm_rot_already_done && (hc.down.codec != Codec::BF16);
+    const bool down_pre_rot = norm_rot_already_done && (hc.down.codec != Codec::BF16) && !hc.down.lora;
     run_linear(r, hc.down, down_pre_rot ? w.d_rot : w.d_hyper_norm, w.d_hc_down, T, false, down_pre_rot,
                1.0f / static_cast<float>(cfg_.hc_count), hc_is_fp16 && down_pre_rot);
     static const bool use_hc_fused_wmma = (std::getenv("ROQ_NO_HC_FUSED") == nullptr);
-    if (use_hc_fused_wmma && T >= 16 && hc.up_interleaved && hc.up.is_soa && hc.up.cols == 256 && cfg_.hc_count == 4 &&
+    if (!hc_has_lora && use_hc_fused_wmma && T >= 16 && hc.up_interleaved && hc.up.is_soa && hc.up.cols == 256 && cfg_.hc_count == 4 &&
         (hc.up.codec == Codec::ROQ_L4_NF4 || hc.up.codec == Codec::ROQ_L4_INT || hc.up.codec == Codec::ROQ_FP8M)) {
         if (hc.inject.d_ptr != nullptr && d_inj_w_out != nullptr && !inject_is_part) {
             run_linear(r, hc.inject, w.d_hyper_norm, w.d_hc_inj_logits, T, false);
@@ -1069,7 +1083,7 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
     const int local_inter = cfg_.moe_intermediate_size / tp_size_;
 
     auto can_fuse_hc = [&](const HCWeightsGPU& hc) {
-        return (!calib_.active &&
+        return (!calib_.active && !hc.down.lora && !hc.up.lora &&
                 (hc.down.codec == Codec::ROQ_L4_INT || hc.down.codec == Codec::ROQ_L4_NF4 || hc.down.codec == Codec::ROQ_FP8M) &&
                 (hc.up.codec == Codec::ROQ_L4_INT || hc.up.codec == Codec::ROQ_L4_NF4 || hc.up.codec == Codec::ROQ_FP8M));
     };
@@ -1103,8 +1117,11 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                 const uint32_t os[2] = {lw.ple_key_proj.out_fwht_seed, lw.ple_val_proj.out_fwht_seed};
                 launch_roq_ft_linear_reuse(w.d_ple_emb, T, cfg_.ple_embed_dim, lw.ple_key_proj.hadamard_seed,
                                            2, ws, ys, ns, cs, os, s, 0);
+                if (lw.ple_key_proj.lora) launch_lora_add(w.d_ple_emb, *lw.ple_key_proj.lora, w.d_ple_k, T, lw.ple_key_proj.rows, 0, s);
+                if (lw.ple_val_proj.lora) launch_lora_add(w.d_ple_emb, *lw.ple_val_proj.lora, w.d_ple_v, T, lw.ple_val_proj.rows, 0, s);
             } else {
-                bool ple_rot = (lw.ple_key_proj.hadamard_seed != 0 && lw.ple_key_proj.codec != Codec::BF16);
+                bool ple_rot = (lw.ple_key_proj.hadamard_seed != 0 && lw.ple_key_proj.codec != Codec::BF16 &&
+                                !lw.ple_key_proj.lora && !lw.ple_val_proj.lora);
                 if (ple_rot) {
                     launch_fwht128_rademacher(w.d_ple_emb, w.d_rot, T, cfg_.ple_embed_dim,
                                               lw.ple_key_proj.hadamard_seed, false, s);
@@ -1144,11 +1161,14 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                 const uint32_t os[2] = {lw.gdn_qkv.out_fwht_seed, lw.gdn_z.out_fwht_seed};
                 launch_roq_ft_linear_reuse(w.d_mixed, T, cfg_.hidden_size, lw.gdn_qkv.hadamard_seed,
                                            2, ws, ys, ns, cs, os, s, 0);
+                if (lw.gdn_qkv.lora) launch_lora_add(w.d_mixed, *lw.gdn_qkv.lora, w.d_qkv, T, lw.gdn_qkv.rows, 0, s);
+                if (lw.gdn_z.lora)   launch_lora_add(w.d_mixed, *lw.gdn_z.lora,   w.d_z,   T, lw.gdn_z.rows,   0, s);
                 run_linear(r, lw.gdn_a, w.d_mixed, w.d_a, T, false);
                 run_linear(r, lw.gdn_b, w.d_mixed, w.d_b, T, false);
             } else {
-                bool gdn_rot = (lw.gdn_qkv.hadamard_seed != 0 && lw.gdn_qkv.codec != Codec::BF16);
-                bool can_gdn_fused = (T <= 6 &&
+                const bool gdn_has_lora = (lw.gdn_qkv.lora || lw.gdn_z.lora || lw.gdn_a.lora || lw.gdn_b.lora);
+                bool gdn_rot = (lw.gdn_qkv.hadamard_seed != 0 && lw.gdn_qkv.codec != Codec::BF16 && !gdn_has_lora);
+                bool can_gdn_fused = (T <= 6 && !gdn_has_lora &&
                     (lw.gdn_qkv.codec == Codec::ROQ_L4_INT || lw.gdn_qkv.codec == Codec::ROQ_L4_NF4 || lw.gdn_qkv.codec == Codec::ROQ_FP8M) &&
                     (lw.gdn_z.codec == Codec::ROQ_L4_INT || lw.gdn_z.codec == Codec::ROQ_L4_NF4 || lw.gdn_z.codec == Codec::ROQ_FP8M));
                 bool inline_gdn_fwht = (can_gdn_fused && gdn_rot &&
@@ -1182,7 +1202,7 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                                        w.d_qkv_conv, T, 8192 / tp_size_, cfg_.linear_conv_kernel_dim, s,
                                        save_mtp_snaps ? state.rank[r].d_gdn_conv_snaps[gdn_idx] : nullptr);
             }
-            uint32_t out_seed = (lw.gdn_out.codec != Codec::BF16) ? lw.gdn_out.hadamard_seed : 0u;
+            uint32_t out_seed = (lw.gdn_out.codec != Codec::BF16 && !lw.gdn_out.lora) ? lw.gdn_out.hadamard_seed : 0u;
             launch_gdn_recurrence_step(w.d_qkv_conv, w.d_a, w.d_b, lw.d_gdn_A_log, lw.d_gdn_dt_bias,
                                        state.rank[r].d_gdn_ssm[gdn_idx], w.d_attn_out,
                                        T, local_kh, local_vh, cfg_.linear_key_head_dim, s,
@@ -1211,10 +1231,14 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                 const uint32_t os[3] = {lw.qsa_q.out_fwht_seed, lw.qsa_k.out_fwht_seed, lw.qsa_v.out_fwht_seed};
                 launch_roq_ft_linear_reuse(w.d_mixed, T, cfg_.hidden_size, lw.qsa_q.hadamard_seed,
                                            3, ws, ys, ns, cs, os, s, 0);
+                if (lw.qsa_q.lora) launch_lora_add(w.d_mixed, *lw.qsa_q.lora, w.d_qkv,   T, lw.qsa_q.rows, 0, s);
+                if (lw.qsa_k.lora) launch_lora_add(w.d_mixed, *lw.qsa_k.lora, w.d_qsa_k, T, lw.qsa_k.rows, 0, s);
+                if (lw.qsa_v.lora) launch_lora_add(w.d_mixed, *lw.qsa_v.lora, w.d_qsa_v, T, lw.qsa_v.rows, 0, s);
                 launch_q_gate_deinterleave(w.d_qkv, w.d_qsa_q, w.d_qsa_gate, T, local_qh, cfg_.head_dim, s);
             } else {
-                bool qsa_rot = (lw.qsa_q.hadamard_seed != 0 && lw.qsa_q.codec != Codec::BF16);
-                bool can_qsa_fused = (T <= 6 &&
+                const bool qsa_has_lora = (lw.qsa_q.lora || lw.qsa_k.lora || lw.qsa_v.lora);
+                bool qsa_rot = (lw.qsa_q.hadamard_seed != 0 && lw.qsa_q.codec != Codec::BF16 && !qsa_has_lora);
+                bool can_qsa_fused = (T <= 6 && !qsa_has_lora &&
                     (lw.qsa_q.codec == Codec::ROQ_L4_INT || lw.qsa_q.codec == Codec::ROQ_L4_NF4 || lw.qsa_q.codec == Codec::ROQ_FP8M) &&
                     (lw.qsa_k.codec == Codec::ROQ_L4_INT || lw.qsa_k.codec == Codec::ROQ_L4_NF4 || lw.qsa_k.codec == Codec::ROQ_FP8M) &&
                     (lw.qsa_v.codec == Codec::ROQ_L4_INT || lw.qsa_v.codec == Codec::ROQ_L4_NF4 || lw.qsa_v.codec == Codec::ROQ_FP8M));
@@ -1249,7 +1273,7 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                 (!use_dev_tok_pos) ? mm_mrope_pos3_[r] : nullptr, state.mrope_delta);
 
             bool pass_sparse = use_dev_tok_pos || (state.cur_pos + T > cfg_.indexer_budget);
-            uint32_t o_seed = (!calib_.active && lw.qsa_o.codec != Codec::BF16) ? lw.qsa_o.hadamard_seed : 0u;
+            uint32_t o_seed = (!calib_.active && lw.qsa_o.codec != Codec::BF16 && !lw.qsa_o.lora) ? lw.qsa_o.hadamard_seed : 0u;
             launch_qsa_roqkv_attention(
                 w.d_qsa_q, w.d_qsa_gate, kv,
                 pass_sparse ? w.d_idx_sel : nullptr,
@@ -1332,6 +1356,11 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                                       T, cfg_.hidden_size, local_inter, cfg_.hidden_size,
                                       0, cfg_.num_experts, cfg_.num_experts_per_tok,
                                       FtMoeAct::SWIGLU, 0.0f, 0.0f, false, s);
+            if (lw.moe_experts_dn.lora) {
+                launch_lora_moe_down_add(w.d_moe_inter, nullptr, w.d_topk_ids, w.d_topk_w,
+                                         *lw.moe_experts_dn.lora, w.d_block_out,
+                                         T, cfg_.num_experts_per_tok, cfg_.num_experts_per_tok, s);
+            }
             if (lw.shared_gate.d_ptr != nullptr && lw.shared_up.d_ptr != nullptr && lw.shared_down.d_ptr != nullptr) {
                 const int sh_inter = lw.shared_gate.rows;
                 if (is_ft_codec(lw.shared_gate.codec) && is_ft_codec(lw.shared_up.codec) &&
@@ -1343,6 +1372,8 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                     const uint32_t os[2] = {lw.shared_gate.out_fwht_seed, lw.shared_up.out_fwht_seed};
                     launch_roq_ft_linear_reuse(w.d_mixed, T, cfg_.hidden_size, lw.shared_gate.hadamard_seed,
                                                2, ws, ys, ns, cs, os, s, 0);
+                    if (lw.shared_gate.lora) launch_lora_add(w.d_mixed, *lw.shared_gate.lora, w.d_qkv, T, sh_inter, 0, s);
+                    if (lw.shared_up.lora)   launch_lora_add(w.d_mixed, *lw.shared_up.lora,   w.d_z,   T, sh_inter, 0, s);
                 } else {
                     run_linear(r, lw.shared_gate, w.d_mixed, w.d_qkv, T, false);
                     run_linear(r, lw.shared_up,   w.d_mixed, w.d_z,   T, false);
@@ -1353,8 +1384,9 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
             }
         } else {
             const float* moe_x = need_moe_rot ? w.d_rot : w.d_mixed;
+            const bool sh_has_lora = (lw.shared_gate.lora || lw.shared_up.lora || lw.shared_down.lora);
             const bool moe_is_soa = lw.moe_experts_gu.is_soa && lw.moe_experts_dn.is_soa &&
-                                    (!lw.shared_gate.d_ptr || (lw.shared_gate.is_soa && lw.shared_up.is_soa && lw.shared_down.is_soa));
+                                    (!lw.shared_gate.d_ptr || sh_has_lora || (lw.shared_gate.is_soa && lw.shared_up.is_soa && lw.shared_down.is_soa));
             launch_roq_moe_forward(moe_x, w.d_topk_ids, w.d_topk_w,
                                    lw.moe_experts_gu.d_ptr, lw.moe_experts_dn.d_ptr,
                                    lw.moe_experts_gu.codec, lw.moe_experts_dn.codec,
@@ -1362,10 +1394,22 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
                                    w.d_block_out, w.d_moe_inter,
                                    T, cfg_.hidden_size, local_inter, cfg_.num_experts,
                                    cfg_.num_experts_per_tok, dev_cb_[r], s, false,
-                                   w.d_mixed, lw.shared_gate.d_ptr, lw.shared_up.d_ptr,
-                                   lw.shared_down.d_ptr, lw.shared_gate.codec,
+                                   sh_has_lora ? nullptr : w.d_mixed,
+                                   sh_has_lora ? nullptr : lw.shared_gate.d_ptr,
+                                   sh_has_lora ? nullptr : lw.shared_up.d_ptr,
+                                   sh_has_lora ? nullptr : lw.shared_down.d_ptr,
+                                   lw.shared_gate.codec,
                                    lw.shared_gate.hadamard_seed, lw.shared_down.hadamard_seed,
-                                   w.d_shared_gate, moe_is_soa, w.d_dedup);
+                                   sh_has_lora ? nullptr : w.d_shared_gate, moe_is_soa, w.d_dedup,
+                                   lw.moe_experts_dn.lora);
+            if (sh_has_lora && lw.shared_gate.d_ptr && lw.shared_up.d_ptr && lw.shared_down.d_ptr) {
+                const int sh_inter = lw.shared_gate.rows;
+                run_linear(r, lw.shared_gate, w.d_mixed, w.d_qkv, T, false);
+                run_linear(r, lw.shared_up,   w.d_mixed, w.d_z,   T, false);
+                launch_swiglu_mul(w.d_qkv, w.d_z, w.d_qkv, T * sh_inter, s);
+                run_linear(r, lw.shared_down, w.d_qkv, w.d_attn_out, T, false);
+                launch_sigmoid_gate_add(w.d_attn_out, w.d_shared_gate, w.d_block_out, T, cfg_.hidden_size, s);
+            }
         }
         if (calib_.active) {
             launch_accum_moe_stats_fp32(w.d_topk_ids, w.d_moe_inter,
@@ -1441,13 +1485,13 @@ void RoqEngine::enqueue_rank_chunk(int r, const int32_t* tokens, int T, Sequence
     // --- LM Head (vocab-sharded across TP=2!) ---
     // NOTE: Do NOT do unpinned D2H hipMemcpyAsync here — caller copies after BOTH ranks are enqueued!
     if (gpu_argmax_only) {
-        if (is_ft_codec(lm_head_[r].codec) && T <= 8) {
+        if (!lm_head_[r].lora && is_ft_codec(lm_head_[r].codec) && T <= 8) {
             launch_roq_ft_lm_head_argmax(w.d_mixed, lm_head_[r].d_ptr, lm_head_[r].codec,
                                          lm_head_[r].hadamard_seed, lm_head_[r].out_fwht_seed,
                                          T, local_vocab_[r], cfg_.hidden_size,
                                          w.d_argmax_vals, w.d_argmax_idx,
                                          w.d_out_val, w.d_out_idx, s);
-        } else if (lm_head_[r].is_soa && T <= 5 &&
+        } else if (!lm_head_[r].lora && lm_head_[r].is_soa && T <= 5 &&
             (lm_head_[r].codec == Codec::ROQ_L4_NF4 || lm_head_[r].codec == Codec::ROQ_L4_INT || lm_head_[r].codec == Codec::ROQ_FP8M)) {
             uint32_t lm_seed = (lm_head_[r].codec != Codec::BF16) ? lm_head_[r].hadamard_seed : 0u;
             launch_roq_lm_head_argmax_batched(w.d_mixed, lm_head_[r].d_ptr, lm_head_[r].codec, lm_seed,
@@ -1664,7 +1708,8 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
         const int kv_stride   = local_kvh * cfg_.head_dim;
 
         auto can_fuse_hc = [&](const HCWeightsGPU& hc) {
-            return ((hc.down.codec == Codec::ROQ_L4_INT || hc.down.codec == Codec::ROQ_L4_NF4 || hc.down.codec == Codec::ROQ_FP8M) &&
+            return (!hc.down.lora && !hc.up.lora &&
+                    (hc.down.codec == Codec::ROQ_L4_INT || hc.down.codec == Codec::ROQ_L4_NF4 || hc.down.codec == Codec::ROQ_FP8M) &&
                     (hc.up.codec == Codec::ROQ_L4_INT || hc.up.codec == Codec::ROQ_L4_NF4 || hc.up.codec == Codec::ROQ_FP8M));
         };
         bool next_hc_prefused = false;
@@ -1677,7 +1722,8 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                 next_hc_prefused = false;
                 launch_ple_dequant_rows(ple_table_.d_staging[r], w.d_ple_emb, B, 16, 128,
                                         ple_table_.codec, ple_table_.hadamard_seed, dev_cb_[r], s);
-                bool ple_rot = (lw.ple_key_proj.hadamard_seed != 0 && lw.ple_key_proj.codec != Codec::BF16);
+                bool ple_rot = (lw.ple_key_proj.hadamard_seed != 0 && lw.ple_key_proj.codec != Codec::BF16 &&
+                                !lw.ple_key_proj.lora && !lw.ple_val_proj.lora);
                 if (ple_rot) {
                     launch_fwht128_rademacher(w.d_ple_emb, w.d_rot, B, cfg_.ple_embed_dim,
                                               lw.ple_key_proj.hadamard_seed, false, s);
@@ -1704,8 +1750,9 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
             next_hc_prefused = false;
 
             if (!lw.is_full_attn) {
-                bool gdn_rot = (lw.gdn_qkv.hadamard_seed != 0 && lw.gdn_qkv.codec != Codec::BF16);
-                bool can_gdn_fused = (B <= 6 &&
+                const bool gdn_has_lora = (lw.gdn_qkv.lora || lw.gdn_z.lora || lw.gdn_a.lora || lw.gdn_b.lora);
+                bool gdn_rot = (lw.gdn_qkv.hadamard_seed != 0 && lw.gdn_qkv.codec != Codec::BF16 && !gdn_has_lora);
+                bool can_gdn_fused = (B <= 6 && !gdn_has_lora &&
                     (lw.gdn_qkv.codec == Codec::ROQ_L4_INT || lw.gdn_qkv.codec == Codec::ROQ_L4_NF4 || lw.gdn_qkv.codec == Codec::ROQ_FP8M) &&
                     (lw.gdn_z.codec == Codec::ROQ_L4_INT || lw.gdn_z.codec == Codec::ROQ_L4_NF4 || lw.gdn_z.codec == Codec::ROQ_FP8M));
                 bool inline_gdn_fwht = (can_gdn_fused && gdn_rot && B <= 5 &&
@@ -1729,7 +1776,7 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                     run_linear(r, lw.gdn_a,   w.d_mixed, w.d_a, B, false);
                     run_linear(r, lw.gdn_b,   w.d_mixed, w.d_b, B, false);
                 }
-                uint32_t out_seed = (lw.gdn_out.codec != Codec::BF16) ? lw.gdn_out.hadamard_seed : 0u;
+                uint32_t out_seed = (lw.gdn_out.codec != Codec::BF16 && !lw.gdn_out.lora) ? lw.gdn_out.hadamard_seed : 0u;
                 launch_gdn_conv1d_silu_batched(w.d_qkv, lw.d_gdn_conv,
                                                w.d_batch_gdn_ptrs + gdn_idx * 64,
                                                w.d_qkv_conv, B, local_qkv, cfg_.linear_conv_kernel_dim, s);
@@ -1742,8 +1789,9 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                 ++gdn_idx;
             } else {
                 run_linear(r, lw.idx_qk, w.d_mixed, w.d_idx_qk, B, false);
-                bool qsa_rot = (lw.qsa_q.hadamard_seed != 0 && lw.qsa_q.codec != Codec::BF16);
-                bool can_qsa_fused = (B <= 6 &&
+                const bool qsa_has_lora = (lw.qsa_q.lora || lw.qsa_k.lora || lw.qsa_v.lora);
+                bool qsa_rot = (lw.qsa_q.hadamard_seed != 0 && lw.qsa_q.codec != Codec::BF16 && !qsa_has_lora);
+                bool can_qsa_fused = (B <= 6 && !qsa_has_lora &&
                     (lw.qsa_q.codec == Codec::ROQ_L4_INT || lw.qsa_q.codec == Codec::ROQ_L4_NF4 || lw.qsa_q.codec == Codec::ROQ_FP8M) &&
                     (lw.qsa_k.codec == Codec::ROQ_L4_INT || lw.qsa_k.codec == Codec::ROQ_L4_NF4 || lw.qsa_k.codec == Codec::ROQ_FP8M) &&
                     (lw.qsa_v.codec == Codec::ROQ_L4_INT || lw.qsa_v.codec == Codec::ROQ_L4_NF4 || lw.qsa_v.codec == Codec::ROQ_FP8M));
@@ -1769,7 +1817,7 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                     run_linear(r, lw.qsa_k, qkv_in, w.d_qsa_k, B, false, qsa_rot);
                     run_linear(r, lw.qsa_v, qkv_in, w.d_qsa_v, B, false, qsa_rot);
                 }
-                uint32_t o_seed = (lw.qsa_o.codec != Codec::BF16) ? lw.qsa_o.hadamard_seed : 0u;
+                uint32_t o_seed = (lw.qsa_o.codec != Codec::BF16 && !lw.qsa_o.lora) ? lw.qsa_o.hadamard_seed : 0u;
                 for (int b = 0; b < B; ++b) {
                     auto& kv = states[b]->rank[r].qsa_kv[qsa_idx];
                     const int pos = states[b]->cur_pos;
@@ -1840,6 +1888,11 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                           B, cfg_.hidden_size, local_inter, cfg_.hidden_size,
                                           0, cfg_.num_experts, cfg_.num_experts_per_tok,
                                           FtMoeAct::SWIGLU, 0.0f, 0.0f, false, s);
+                if (lw.moe_experts_dn.lora) {
+                    launch_lora_moe_down_add(w.d_moe_inter, nullptr, w.d_topk_ids, w.d_topk_w,
+                                             *lw.moe_experts_dn.lora, w.d_block_out,
+                                             B, cfg_.num_experts_per_tok, cfg_.num_experts_per_tok, s);
+                }
                 if (lw.shared_gate.d_ptr != nullptr && lw.shared_up.d_ptr != nullptr && lw.shared_down.d_ptr != nullptr) {
                     const int sh_inter = lw.shared_gate.rows;
                     if (is_ft_codec(lw.shared_gate.codec) && is_ft_codec(lw.shared_up.codec) &&
@@ -1851,6 +1904,8 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                         const uint32_t os[2] = {lw.shared_gate.out_fwht_seed, lw.shared_up.out_fwht_seed};
                         launch_roq_ft_linear_reuse(w.d_mixed, B, cfg_.hidden_size, lw.shared_gate.hadamard_seed,
                                                    2, ws, ys, ns, cs, os, s, 0);
+                        if (lw.shared_gate.lora) launch_lora_add(w.d_mixed, *lw.shared_gate.lora, w.d_qkv, B, sh_inter, 0, s);
+                        if (lw.shared_up.lora)   launch_lora_add(w.d_mixed, *lw.shared_up.lora,   w.d_z,   B, sh_inter, 0, s);
                     } else {
                         run_linear(r, lw.shared_gate, w.d_mixed, w.d_qkv, B, false);
                         run_linear(r, lw.shared_up,   w.d_mixed, w.d_z,   B, false);
@@ -1861,8 +1916,9 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                 }
             } else {
                 const float* moe_x = need_moe_rot ? w.d_rot : w.d_mixed;
+                const bool sh_has_lora = (lw.shared_gate.lora || lw.shared_up.lora || lw.shared_down.lora);
                 const bool moe_is_soa = lw.moe_experts_gu.is_soa && lw.moe_experts_dn.is_soa &&
-                                        (!lw.shared_gate.d_ptr || (lw.shared_gate.is_soa && lw.shared_up.is_soa && lw.shared_down.is_soa));
+                                        (!lw.shared_gate.d_ptr || sh_has_lora || (lw.shared_gate.is_soa && lw.shared_up.is_soa && lw.shared_down.is_soa));
                 launch_roq_moe_forward(moe_x, w.d_topk_ids, w.d_topk_w,
                                        lw.moe_experts_gu.d_ptr, lw.moe_experts_dn.d_ptr,
                                        lw.moe_experts_gu.codec, lw.moe_experts_dn.codec,
@@ -1870,10 +1926,22 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                        w.d_block_out, w.d_moe_inter,
                                        B, cfg_.hidden_size, local_inter, cfg_.num_experts,
                                        cfg_.num_experts_per_tok, dev_cb_[r], s, false,
-                                       w.d_mixed, lw.shared_gate.d_ptr, lw.shared_up.d_ptr,
-                                       lw.shared_down.d_ptr, lw.shared_gate.codec,
+                                       sh_has_lora ? nullptr : w.d_mixed,
+                                       sh_has_lora ? nullptr : lw.shared_gate.d_ptr,
+                                       sh_has_lora ? nullptr : lw.shared_up.d_ptr,
+                                       sh_has_lora ? nullptr : lw.shared_down.d_ptr,
+                                       lw.shared_gate.codec,
                                        lw.shared_gate.hadamard_seed, lw.shared_down.hadamard_seed,
-                                       w.d_shared_gate, moe_is_soa, w.d_dedup);
+                                       sh_has_lora ? nullptr : w.d_shared_gate, moe_is_soa, w.d_dedup,
+                                       lw.moe_experts_dn.lora);
+                if (sh_has_lora && lw.shared_gate.d_ptr && lw.shared_up.d_ptr && lw.shared_down.d_ptr) {
+                    const int sh_inter = lw.shared_gate.rows;
+                    run_linear(r, lw.shared_gate, w.d_mixed, w.d_qkv, B, false);
+                    run_linear(r, lw.shared_up,   w.d_mixed, w.d_z,   B, false);
+                    launch_swiglu_mul(w.d_qkv, w.d_z, w.d_qkv, B * sh_inter, s);
+                    run_linear(r, lw.shared_down, w.d_qkv, w.d_attn_out, B, false);
+                    launch_sigmoid_gate_add(w.d_attn_out, w.d_shared_gate, w.d_block_out, B, cfg_.hidden_size, s);
+                }
             }
 
             const HCWeightsGPU* next_hc = nullptr;
@@ -1905,13 +1973,13 @@ void RoqEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
 
         // Final Mixer + Batched LM Head + Per-Sequence GPU Argmax (only 8*B bytes D2H!)
         run_hc_block(r, final_mixer_[r], w.d_hyper, w.d_mixed, nullptr, B, next_hc_prefused);
-        if (is_ft_codec(lm_head_[r].codec) && B <= 8) {
+        if (!lm_head_[r].lora && is_ft_codec(lm_head_[r].codec) && B <= 8) {
             launch_roq_ft_lm_head_argmax(w.d_mixed, lm_head_[r].d_ptr, lm_head_[r].codec,
                                          lm_head_[r].hadamard_seed, lm_head_[r].out_fwht_seed,
                                          B, local_vocab_[r], cfg_.hidden_size,
                                          w.d_argmax_vals, w.d_argmax_idx,
                                          w.d_out_val, w.d_out_idx, s);
-        } else if (lm_head_[r].is_soa && B <= 5 &&
+        } else if (!lm_head_[r].lora && lm_head_[r].is_soa && B <= 5 &&
             (lm_head_[r].codec == Codec::ROQ_L4_NF4 || lm_head_[r].codec == Codec::ROQ_L4_INT || lm_head_[r].codec == Codec::ROQ_FP8M)) {
             uint32_t lm_seed = (lm_head_[r].codec != Codec::BF16) ? lm_head_[r].hadamard_seed : 0u;
             launch_roq_lm_head_argmax_batched(w.d_mixed, lm_head_[r].d_ptr, lm_head_[r].codec, lm_seed,

@@ -5,6 +5,7 @@ This note covers the core technical design choices in **ROQ (ROCm-Optimal Quanti
 2. **ROQ v4 Quantization Design (`ROQ-FT`, Two-Sided `FWHT-128`, Shrinkage LDLQ & MCKP)**
 3. **Verified AMD RDNA 4 (`gfx1201`, Wave32) Kernel & Systems Findings**
 4. **Multi-GPU Scaling (`TP=1/2` and `PP=2..8`) & ROCm 7.x / 10.x Support**
+5. **Unmodified PEFT LoRA, rsLoRA & 3D MoE `target_parameters` Adapters on Quantized ROQ Weights**
 
 ---
 
@@ -61,3 +62,21 @@ Raw quantized weights *can* be stored in GGUF by registering custom `ggml_type` 
 - **Tensor Parallelism (`--tp 1|2`)**: Uses `DualR9700Comm` direct-VRAM P2P AllReduce across 2× R9700.
 - **Pipeline Layer Splitting (`--pp 2..8`)**: Uses exact dynamic-programming VRAM-balanced block partitioning (`compute_pp_partition`) and event-chained asynchronous `PipelineStageComm` handoffs across arbitrary GPU counts (including odd counts like **`3× R9700 = 96 GB`**, which places `NemoChonk-Flash-422B v4-turbo` 100% in pure VRAM with zero GTT spillover and zero per-layer AllReduce).
 - **ROCm 7.x & 10.x Auto-Detection**: Starting with ROCm 7.14 and continuing through ROCm 10.x, AMD moved to **TheRock** modular packaging (`/opt/rocm/core-*`, `/opt/rocm/llvm/bin/clang++`). [CMakeLists.txt](../CMakeLists.txt) automatically probes `ROCM_PATH` and locates `clang++` across both ROCm 7.x and 10.x without manual flags, and [Dockerfile](../Dockerfile) builds against either base via `--build-arg ROCM_BASE=rocm/dev-ubuntu-24.04:10.1.0-full`.
+
+---
+
+## 5. Unmodified PEFT LoRA, rsLoRA & 3D MoE `target_parameters` Adapters on Quantized ROQ Weights
+
+Standard Hugging Face PEFT LoRA adapters (`adapter_config.json` + `adapter_model.safetensors`, storing `lora_A [r, K]` and `lora_B [N, r]`) work **unmodified** on top of every ROQ v3 and ROQ v4 quantization tier without re-quantizing or merging base weights:
+
+1. **Exact Rotation Invariance**: Although ROQ stores base weights in one-sided (`W · U^T`) or two-sided (`V · W · U^T`) `FWHT-128` rotated coordinates, every linear projection applies the inverse output transform back into the canonical unrotated activation space. Adding the low-rank delta directly in unrotated space (`y = Q(W)x + s · B(Ax)`) is mathematically exact, and projections with fused activation epilogues (e.g., Qwen4 HC `silu * 0.25`, Mistral-5 `clamped_relu2`) apply the nonlinearity *after* adding the LoRA delta.
+2. **Zero Extra `TP=2` P2P AllReduce**:
+   - Column-parallel projections (`q/k/v/gate/up_proj`, `lm_head`) keep `A` replicated and slice `B` along output rows (`B_r`), matching the local weight shard.
+   - Row-parallel projections (`o_proj`, `out_proj`, `down_proj`, `w2`) slice `A` along input columns (`A_r`) and replicate `B`. The existing P2P AllReduce sums `sum_r (W_r x_r + s · B(A_r x_r)) = (W + s · BA) x` with **zero additional inter-GPU communication**.
+   - Fused multi-projection weights (`qkv_fused`, `qkvg_fused`, `mlp_gate_up`, `in_proj_qkv`) combine active and omitted (`nullptr`) segment LoRAs into a single block-diagonal `LoraSlot` (`upload_segments_col_split`) so fused ROQ-FT kernels remain active.
+3. **Register-Direct Split-K `gfx1201` BF16 WMMA (`SCR=0B`, 16 waves/SIMD)**:
+   - Decode (`T = 1..8`) streams `A` once across all `T` tokens via coalesced `uint4` loads (`lora_stage1/2_decode_kernel`).
+   - Prefill and block-speculative verification (`T > 8`, e.g., DFlash-2 `T=16`) map `gfx1201`'s `v_wmma_f32_16x16x16_bf16` operand layout directly from `float4`/`uint4` loads into registers — **zero LDS and zero `__syncthreads()` inside the K-loop** — plus `grid.z` Split-K across all 64 CUs so even narrow `T=16, r=16` tiles saturate the GPU.
+4. **Native PEFT 0.22 `target_parameters` 3D Routed-MoE Support**:
+   - PEFT 0.22 encodes LoRA on fused 3D MoE expert parameters `[E, H, I]` (e.g., `mlp.experts.down_proj`) as `lora_A [E * r, I]` (`[E, r, I]`) and `lora_B [H, r * E]` (`[H, r, E]`). [lora_loader.cpp](../src/common/lora_loader.cpp) detects `target_parameters`, resolves the true per-expert rank `r` and `alpha / r` scaling, and repacks `B` on host into contiguous `[E, H, r]`.
+   - On GPU, [roq_lora.hip](../src/kernels/roq_lora.hip) runs deterministic 2-stage Wave32 kernels (`lora_moe_down_stage1_kernel` / `lora_moe_down_stage2_kernel`, `8–19` VGPRs, `SCR=0B`) before in-place down-proj FWHT-128 rotation on grouped-WMMA prefill and directly on unrotated post-SwiGLU intermediates during decode (`ROQ v3` and `ROQ-FT v4`).

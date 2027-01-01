@@ -33,17 +33,23 @@ void Mistral5Engine::run_linear(int r, const float* d_x, const DeviceMatrix& W, 
     auto& rs = ranks_[r];
     hipStream_t st = rs.stream;
     const bool apply_r2 = (relu2_clamp > 0.0f);
+    const bool has_lora = (W.lora != nullptr);
+    auto finish_lora_r2 = [&]() {
+        if (has_lora) launch_lora_add(d_x, *W.lora, d_y, T, W.rows, 0, st);
+        if (apply_r2) launch_m5_clamped_relu2(d_y, T * W.rows, relu2_clamp, st);
+    };
     if (W.codec == Codec::BF16) {
         launch_bf16_linear(d_x, reinterpret_cast<const uint16_t*>(W.d_ptr), d_y,
                            T, W.rows, W.cols, st, accumulate);
-        if (apply_r2) launch_m5_clamped_relu2(d_y, T * W.rows, relu2_clamp, st);
+        finish_lora_r2();
         return;
     }
     if (is_ft_codec(W.codec)) {
         // Negative sentinel fuses exact Mistral-5 soft-tanh BF16-rounded clamped_relu2 (-40 launches/step!)
-        float epi = apply_r2 ? (-relu2_clamp) : 0.0f;
+        float epi = (apply_r2 && !has_lora) ? (-relu2_clamp) : 0.0f;
         launch_roq_ft_linear(d_x, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, st,
                              accumulate, W.hadamard_seed, W.out_fwht_seed, false, epi);
+        if (has_lora) finish_lora_r2();
         return;
     }
     if (T <= 6) {
@@ -60,9 +66,10 @@ void Mistral5Engine::run_linear(int r, const float* d_x, const DeviceMatrix& W, 
             seed_pass = 0;
         }
         // Negative epilogue_silu_scale fuses exact Mistral-5 clamped squared ReLU inside roq_gemv (-32 launches/tok!)
-        float epi = apply_r2 ? (-relu2_clamp) : 0.0f;
+        float epi = (apply_r2 && !has_lora) ? (-relu2_clamp) : 0.0f;
         launch_roq_gemv(x_in, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, rs.codebooks, st,
                         accumulate, seed_pass, epi, W.is_soa);
+        if (has_lora) finish_lora_r2();
         return;
     }
     // Pre-quantized FP8 path for large ROQ_FP8M SoA prefill (4x less A VRAM traffic, 0 redundant FP32->FP8 quant!)
@@ -72,7 +79,7 @@ void Mistral5Engine::run_linear(int r, const float* d_x, const DeviceMatrix& W, 
         auto* x_sc  = reinterpret_cast<float*>(x_fp8 + fp8_bytes);
         launch_fwht128_rademacher_fp8(d_x, x_fp8, x_sc, T, W.cols, W.hadamard_seed, W.hadamard_seed != 0, st);
         launch_roq_gemm_wmma_fp8in(x_fp8, x_sc, W.d_ptr, d_y, T, W.rows, W.cols, st, false, 0.0f);
-        if (apply_r2) launch_m5_clamped_relu2(d_y, T * W.rows, relu2_clamp, st);
+        finish_lora_r2();
         return;
     }
     const float* x_in = d_x;
@@ -82,7 +89,7 @@ void Mistral5Engine::run_linear(int r, const float* d_x, const DeviceMatrix& W, 
     }
     launch_roq_gemm_wmma(x_in, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, rs.codebooks, st,
                          accumulate, W.is_soa, false, 0.0f);
-    if (apply_r2) launch_m5_clamped_relu2(d_y, T * W.rows, relu2_clamp, st);
+    finish_lora_r2();
 }
 
 void Mistral5Engine::run_moe_experts(int r, const M5MoeWeightsGPU& moe,
@@ -472,6 +479,9 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
                                          T, qkvg_cols, H, blk.gdp.qkvg_fused.codec, stream,
                                          false, blk.gdp.qkvg_fused.hadamard_seed,
                                          blk.gdp.qkvg_fused.out_fwht_seed, false, 0.0f, tot_cols);
+                    if (blk.gdp.qkvg_fused.lora) {
+                        launch_lora_add(sc.d_x_mixer, *blk.gdp.qkvg_fused.lora, sc.d_gdp_qkvg, T, tot_cols, 0, stream);
+                    }
                 } else {
                     run_linear(r, sc.d_x_mixer, blk.gdp.qkvg_fused, sc.d_gdp_qkvg, T);
                 }
@@ -621,6 +631,7 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
 
             const bool fuse_gd = (T >= 1 && T <= 5 && (H & 127) == 0 && H <= 4096 &&
                                   (T == 1 || H <= 3072) &&
+                                  !blk.moe.gate.lora && !blk.moe.down_proj.lora &&
                                   blk.moe.gate.is_soa && blk.moe.down_proj.is_soa &&
                                   blk.moe.gate.codec == Codec::ROQ_FP8M && blk.moe.down_proj.codec == Codec::ROQ_FP8M);
             if (fuse_gd) {
@@ -735,13 +746,13 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
     } else if (lr > 0 && argmax_only && lr <= 16) {
         int row0 = T - lr;
         const float* h_ptr = sc.d_h_final + static_cast<size_t>(row0) * H;
-        if (is_ft_codec(rs.lm_head.codec) && lr <= 8) {
+        if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec) && lr <= 8) {
             launch_roq_ft_lm_head_argmax(h_ptr, rs.lm_head.d_ptr, rs.lm_head.codec,
                                          rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                          lr, rs.vocab_count, H,
                                          sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                          sc.d_argmax_val, sc.d_argmax_idx, stream);
-        } else if (rs.lm_head.is_soa && lr <= 5 && H <= 8192) {
+        } else if (!rs.lm_head.lora && rs.lm_head.is_soa && lr <= 5 && H <= 8192) {
             launch_roq_lm_head_argmax_batched(h_ptr, rs.lm_head.d_ptr, rs.lm_head.codec,
                                               rs.lm_head.hadamard_seed, lr, rs.vocab_count, H,
                                               sc.d_lm_blk_vals, sc.d_lm_blk_idx,
@@ -1148,6 +1159,7 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
         const float* x_routed = has_sc ? sc.d_x_shortcut : sc.d_x_ffn;
         const bool fuse_mtp_gd = (T >= 1 && T <= 5 && (H & 127) == 0 && H <= 4096 &&
                                   (T == 1 || H <= 3072) &&
+                                  !mtp.moe.gate.lora && !mtp.moe.down_proj.lora &&
                                   mtp.moe.gate.is_soa && mtp.moe.down_proj.is_soa &&
                                   mtp.moe.gate.codec == Codec::ROQ_FP8M && mtp.moe.down_proj.codec == Codec::ROQ_FP8M);
         if (fuse_mtp_gd) {
@@ -1219,13 +1231,13 @@ int32_t Mistral5Engine::run_mtp_step(const std::vector<int32_t>& tokens, Mistral
                                           sc.d_tk_blk_max, sc.d_tk_blk_sum,
                                           sc.d_tk_out_vals, sc.d_tk_out_idx,
                                           sc.d_tk_out_max, sc.d_tk_out_sum, stream);
-        } else if (is_ft_codec(rs.lm_head.codec)) {
+        } else if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec)) {
             launch_roq_ft_lm_head_argmax(h_last, rs.lm_head.d_ptr, rs.lm_head.codec,
                                          rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                          1, rs.vocab_count, H,
                                          sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                          sc.d_argmax_val, sc.d_argmax_idx, stream);
-        } else if (rs.lm_head.is_soa && H <= 8192) {
+        } else if (!rs.lm_head.lora && rs.lm_head.is_soa && H <= 8192) {
             launch_roq_lm_head_argmax_batched(h_last, rs.lm_head.d_ptr, rs.lm_head.codec,
                                               rs.lm_head.hadamard_seed, 1, rs.vocab_count, H,
                                               sc.d_lm_blk_vals, sc.d_lm_blk_idx,
@@ -1536,6 +1548,9 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
                                              B, qkvg_cols, H, blk.gdp.qkvg_fused.codec, stream,
                                              false, blk.gdp.qkvg_fused.hadamard_seed,
                                              blk.gdp.qkvg_fused.out_fwht_seed, false, 0.0f, tot_cols);
+                        if (blk.gdp.qkvg_fused.lora) {
+                            launch_lora_add(sc.d_x_mixer, *blk.gdp.qkvg_fused.lora, sc.d_gdp_qkvg, B, tot_cols, 0, stream);
+                        }
                     } else {
                         run_linear(r, sc.d_x_mixer, blk.gdp.qkvg_fused, sc.d_gdp_qkvg, B);
                     }
@@ -1659,13 +1674,13 @@ void Mistral5Engine::decode_batch_greedy(const std::vector<int32_t>& tokens,
         }
 
         // 4. Batched LM Head + Argmax
-        if (is_ft_codec(rs.lm_head.codec) && B <= 5) {
+        if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec) && B <= 5) {
             launch_roq_ft_lm_head_argmax(sc.d_h_final, rs.lm_head.d_ptr, rs.lm_head.codec,
                                          rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                          B, rs.vocab_count, H,
                                          sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                          sc.d_argmax_val, sc.d_argmax_idx, stream);
-        } else if (rs.lm_head.is_soa && B <= 5 && H <= 8192) {
+        } else if (!rs.lm_head.lora && rs.lm_head.is_soa && B <= 5 && H <= 8192) {
             launch_roq_lm_head_argmax_batched(sc.d_h_final, rs.lm_head.d_ptr, rs.lm_head.codec,
                                               rs.lm_head.hadamard_seed, B, rs.vocab_count, H,
                                               sc.d_lm_blk_vals, sc.d_lm_blk_idx,
@@ -2066,7 +2081,7 @@ void Mistral5Engine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& inp
             launch_m5_add_rmsnorm(sc.d_mtp_res, sc.d_f_out, extra, mtp.d_final_norm, sc.d_mtp_h_out, B, H, cfg_.norm_eps, stream);
 
             if (!any_stochastic) {
-                if (is_ft_codec(rs.lm_head.codec) && B <= 5) {
+                if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec) && B <= 5) {
                     launch_roq_ft_lm_head_argmax(sc.d_mtp_h_out, rs.lm_head.d_ptr, rs.lm_head.codec,
                                                  rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                                  B, rs.vocab_count, H, sc.d_lm_blk_vals, sc.d_lm_blk_idx,
@@ -2228,6 +2243,9 @@ void Mistral5Engine::decode_batch_spec(const std::vector<SpecBatchSeqInput>& inp
                                              T_tot, qkvg_cols, H, blk.gdp.qkvg_fused.codec, stream,
                                              false, blk.gdp.qkvg_fused.hadamard_seed,
                                              blk.gdp.qkvg_fused.out_fwht_seed, false, 0.0f, tot_cols);
+                        if (blk.gdp.qkvg_fused.lora) {
+                            launch_lora_add(sc.d_x_mixer, *blk.gdp.qkvg_fused.lora, sc.d_gdp_qkvg, T_tot, tot_cols, 0, stream);
+                        }
                     } else {
                         run_linear(r, sc.d_x_mixer, blk.gdp.qkvg_fused, sc.d_gdp_qkvg, T_tot);
                     }

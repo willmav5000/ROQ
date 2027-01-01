@@ -1223,6 +1223,7 @@ bool DeepSeekV4Engine::attach_vision_from_dir(const std::string& model_dir) {
 
 void DeepSeekV4Engine::free_all() {
     destroy_decode_graphs();
+    lora_reg_.clear_all();
     has_host_staged_layers_ = false;
     vision_.free_all();
     for (int r = 0; r < tp_size_; ++r) ranks_[r].free_all();
@@ -1233,6 +1234,110 @@ void DeepSeekV4Engine::free_all() {
     kept_st_ref_.reset();
     kept_roq_reader_.reset();
     engram_tables_.clear();
+}
+
+int DeepSeekV4Engine::load_lora_adapter(const std::string& name, const std::string& adapter_path,
+                                        float default_scale) {
+    LoraAdapterHost host;
+    host.load(adapter_path);
+
+    LoraRegistry::Adapter ad;
+    ad.name = name;
+    ad.path = adapter_path;
+    ad.default_scale = default_scale;
+    ad.max_rank = host.max_rank();
+    ad.total_adapter_modules = static_cast<int>(host.num_projections());
+
+    int matched_logical = 0;
+
+    if (const auto* p_lm = host.find_any({"head", "lm_head"})) {
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            LoraSlot s = LoraRegistry::upload_col_split(*p_lm, ranks_[r].vocab_start, ranks_[r].vocab_count, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({&ranks_[r].lm_head, s});
+        }
+    }
+
+    auto bind_full = [&](const LoraProjection* p, auto getter) {
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            LoraSlot s = LoraRegistry::upload_full(*p, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({dm, s});
+        }
+    };
+    auto bind_col = [&](const LoraProjection* p, auto getter) {
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            LoraSlot s = LoraRegistry::upload_col_split(*p, r * dm->rows, dm->rows, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({dm, s});
+        }
+    };
+    auto bind_row = [&](const LoraProjection* p, auto getter) {
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            LoraSlot s = LoraRegistry::upload_row_split(*p, r * dm->cols, dm->cols, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({dm, s});
+        }
+    };
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        std::string lp = "layers." + std::to_string(l) + ".";
+        if (ranks_[0].layers[l].engram.present) {
+            bind_full(host.find(lp + "engram.wkv"), [&](int r) { return &ranks_[r].layers[l].engram.wkv.mat; });
+        }
+        bind_full(host.find(lp + "attn.wq_a"), [&](int r) { return &ranks_[r].layers[l].wq_a.mat; });
+        bind_col (host.find(lp + "attn.wq_b"), [&](int r) { return &ranks_[r].layers[l].wq_b.mat; });
+        bind_full(host.find(lp + "attn.wkv"),  [&](int r) { return &ranks_[r].layers[l].wkv.mat; });
+        bind_row (host.find(lp + "attn.wo_b"), [&](int r) { return &ranks_[r].layers[l].wo_b.mat; });
+        if (ranks_[0].layers[l].is_kv_source) {
+            bind_full(host.find(lp + "attn.compressor.wkv"), [&](int r) { return &ranks_[r].layers[l].comp_wkv.mat; });
+            if (ranks_[0].layers[l].compress_ratio > 1) {
+                bind_full(host.find(lp + "attn.compressor.wgate"), [&](int r) { return &ranks_[r].layers[l].comp_wgate.mat; });
+            }
+        }
+        if (ranks_[0].layers[l].is_index_source) {
+            bind_col (host.find(lp + "attn.indexer.wq_b"),         [&](int r) { return &ranks_[r].layers[l].ix_wq_b.mat; });
+            bind_col (host.find(lp + "attn.indexer.weights_proj"), [&](int r) { return &ranks_[r].layers[l].ix_weights_proj.mat; });
+            if (ranks_[0].layers[l].is_kv_source) {
+                bind_full(host.find(lp + "attn.indexer.wk"), [&](int r) { return &ranks_[r].layers[l].ix_wk.mat; });
+            }
+        }
+        bind_full(host.find(lp + "ffn.shared_experts.w1"), [&](int r) { return &ranks_[r].layers[l].shared_w1.mat; });
+        bind_full(host.find(lp + "ffn.shared_experts.w3"), [&](int r) { return &ranks_[r].layers[l].shared_w3.mat; });
+        bind_full(host.find(lp + "ffn.shared_experts.w2"), [&](int r) { return &ranks_[r].layers[l].shared_w2.mat; });
+    }
+
+    ad.matched_modules = matched_logical;
+    const double mb = static_cast<double>(ad.vram_bytes) / (1024.0 * 1024.0);
+    const int tot_mods = ad.total_adapter_modules;
+    const int max_r = ad.max_rank;
+    lora_reg_.register_adapter(std::move(ad));
+    printf("[DeepSeekV4][LoRA] Loaded '%s' from %s (%d/%d modules matched, max_rank=%d, %.2f MB VRAM across TP=%d)\n",
+           name.c_str(), adapter_path.c_str(), matched_logical, tot_mods, max_r, mb, tp_size_);
+    fflush(stdout);
+    return matched_logical;
+}
+
+bool DeepSeekV4Engine::set_active_lora(const std::string& name, float scale_mul) {
+    if (lora_reg_.active_name() == name && std::fabs(lora_reg_.active_scale() - scale_mul) < 1e-6f) {
+        return true;
+    }
+    if (!lora_reg_.set_active(name, scale_mul)) return false;
+    destroy_decode_graphs();
+    return true;
 }
 
 } // namespace roq

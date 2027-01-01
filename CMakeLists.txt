@@ -86,6 +86,7 @@ add_library(roq_kernels STATIC
     src/kernels/roq_gemv_decode.hip
     src/kernels/roq_gemm_wmma.hip
     src/kernels/roq_ft_kernels.hip
+    src/kernels/roq_lora.hip
     src/kernels/roq_moe_fused.hip
     src/kernels/qwen4_hc_fused.hip
     src/kernels/qwen4_gdn_fused.hip
@@ -137,6 +138,7 @@ endif()
 # Inference engine, CLI, server & benchmark suite (enabled once Phase 3/5 sources exist)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/tp2_executor.cpp")
     add_library(roq_engine STATIC
+        src/common/lora_loader.cpp
         src/engine/engine_common.cpp
         src/engine/model_registry.cpp
         src/engine/model_loader.cpp
@@ -267,4 +269,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fast_io.hip")
     set_target_properties(test_fast_io PROPERTIES HIP_ARCHITECTURES "gfx1201")
     target_link_libraries(test_fast_io PRIVATE roq_common hip::host Threads::Threads)
     add_test(NAME test_fast_io COMMAND test_fast_io)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lora.hip")
+    add_executable(test_lora tests/test_lora.hip)
+    set_target_properties(test_lora PROPERTIES HIP_ARCHITECTURES "gfx1201")
+    target_link_libraries(test_lora PRIVATE roq_engine)
+    add_test(NAME test_lora COMMAND test_lora)
 endif()

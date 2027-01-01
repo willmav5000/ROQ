@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace roq;
@@ -420,6 +422,8 @@ int main(int argc, char** argv) {
     bool tok_explicit = false;
     std::string vision_from_dir;
     std::string draft_from_dir;
+    std::vector<std::pair<std::string, std::string>> lora_specs; // (name, path)
+    float default_lora_scale = 1.0f;
     bool no_vision = false;
     std::string model_name;
     bool model_name_explicit = false;
@@ -463,6 +467,23 @@ int main(int argc, char** argv) {
         else if (a == "--tokenizer" && i + 1 < argc) { tok_path = argv[++i]; tok_explicit = true; }
         else if (a == "--vision-from" && i + 1 < argc) vision_from_dir = argv[++i];
         else if (a == "--draft-from" && i + 1 < argc) draft_from_dir = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            std::string lname, lpath = spec;
+            auto eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0 && spec.find('/', 0) > eq) {
+                lname = spec.substr(0, eq);
+                lpath = spec.substr(eq + 1);
+            } else {
+                std::string trimmed = lpath;
+                while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+                std::filesystem::path lp(trimmed);
+                lname = (lp.extension() == ".safetensors") ? lp.stem().string() : lp.filename().string();
+                if (lname.empty()) lname = "lora-" + std::to_string(lora_specs.size() + 1);
+            }
+            lora_specs.emplace_back(std::move(lname), std::move(lpath));
+        }
+        else if (a == "--lora-scale" && i + 1 < argc) default_lora_scale = std::stof(argv[++i]);
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--name" && i + 1 < argc) { model_name = argv[++i]; model_name_explicit = true; }
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
@@ -596,6 +617,21 @@ int main(int argc, char** argv) {
         }
     }
     const bool is_tekken = (std::string(tok->format_name()).find("tekken") != std::string::npos);
+
+    // Load any requested unmodified PEFT LoRA / rsLoRA adapters into GPU memory for <0.05 ms hot-swapping
+    std::vector<std::string> loaded_loras;
+    std::unordered_set<std::string> loaded_lora_set;
+    for (const auto& [lname, lpath] : lora_specs) {
+        int matched = engine->load_lora_adapter(lname, lpath, default_lora_scale);
+        if (loaded_lora_set.insert(lname).second) {
+            loaded_loras.push_back(lname);
+        }
+        printf("[roq-serve] Loaded LoRA '%s' from %s (%d modules, scale=%.3g)\n",
+               lname.c_str(), lpath.c_str(), matched, default_lora_scale);
+        fflush(stdout);
+    }
+    engine->set_active_lora("", 1.0f);
+    const double lora_vram_gb = engine->lora_vram_gb();
     const double vram_gb = engine->vram_used_gb();
     if (prefix_cache_slots < 0) {
         prefix_cache_slots = (vram_gb > 45.0) ? 1 : 4;
@@ -657,10 +693,21 @@ int main(int argc, char** argv) {
     std::string aud_banner = engine->has_audio()
                                  ? (engine->supports_audio_output() ? "ON(in+out)" : "ON(in)")
                                  : "OFF";
-    printf("[roq-serve] Listening on http://%s:%d/v1 (arch=%s, model=%s, TP=%d, PP=%d, max_ctx=%d, max_batch=%d, MTP=%s, Vision=%s, Audio=%s, PrefixCache=%s, Auth=%s, VRAM=%.2f GB)\n",
+    std::string lora_banner = "OFF";
+    if (!loaded_loras.empty()) {
+        lora_banner = std::to_string(loaded_loras.size()) + " [";
+        for (size_t i = 0; i < loaded_loras.size(); ++i) {
+            if (i > 0) lora_banner += ",";
+            lora_banner += loaded_loras[i];
+        }
+        char lvbuf[48];
+        std::snprintf(lvbuf, sizeof(lvbuf), "] (+%.3f GB)", lora_vram_gb);
+        lora_banner += lvbuf;
+    }
+    printf("[roq-serve] Listening on http://%s:%d/v1 (arch=%s, model=%s, TP=%d, PP=%d, max_ctx=%d, max_batch=%d, MTP=%s, Vision=%s, Audio=%s, LoRA=%s, PrefixCache=%s, Auth=%s, VRAM=%.2f GB)\n",
            host.c_str(), port, meta.arch_name.c_str(), model_name.c_str(), engine->tp_size(), engine->pp_size(), max_ctx, max_batch,
            mtp_banner.c_str(), engine->has_vision() ? (engine->supports_native_video() ? "ON(img+video)" : "ON") : "OFF",
-           aud_banner.c_str(), cache_banner.c_str(), api_key.empty() ? "OFF" : "Bearer", vram_gb);
+           aud_banner.c_str(), lora_banner.c_str(), cache_banner.c_str(), api_key.empty() ? "OFF" : "Bearer", vram_gb);
     fflush(stdout);
 
     const std::string cors_hdr =
@@ -672,6 +719,9 @@ int main(int argc, char** argv) {
         int cfd = -1;
         uint64_t req_id = 0;
         bool is_chat = true;
+        std::string response_model;
+        std::string lora_name;
+        float lora_scale = 1.0f;
         std::vector<int32_t> prompt_ids;
         int checkpoint_pos = -1;
         std::vector<RgbImage> images;
@@ -736,6 +786,20 @@ int main(int argc, char** argv) {
     std::atomic<int> prefix_cache_used{0};
     std::atomic<double> last_prefill_tok_s{0.0};
     std::atomic<double> last_decode_tok_s{0.0};
+    std::mutex active_lora_mu;
+    std::string active_lora_snapshot;
+
+    auto set_engine_lora = [&](const std::string& lname, float lscale) {
+        const float eff_scale = lname.empty() ? 1.0f : lscale;
+        engine->set_active_lora(lname, eff_scale);
+        std::lock_guard<std::mutex> lk(active_lora_mu);
+        active_lora_snapshot = lname;
+    };
+    auto lora_matches = [](const std::string& a_name, float a_scale,
+                           const std::string& b_name, float b_scale) -> bool {
+        if (a_name != b_name) return false;
+        return a_name.empty() || std::fabs(a_scale - b_scale) < 1e-5f;
+    };
 
     auto ensure_sse_headers = [&](ServeRequest& r) {
         if (!r.sse_headers_sent) {
@@ -769,7 +833,7 @@ int main(int argc, char** argv) {
         Json chunk = Json::object();
         chunk.set("id", "roq-" + std::to_string(r.req_id));
         chunk.set("object", r.is_chat ? "chat.completion.chunk" : "text_completion");
-        chunk.set("model", model_name);
+        chunk.set("model", r.response_model.empty() ? model_name : r.response_model);
         chunk.set("choices", std::move(choices));
         if (usage) {
             chunk.set("usage", *usage);
@@ -1145,9 +1209,23 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 2. Handle normal text + <tool_call>...</tool_call> (or Hy4.1 <tool_calls:opensource>...) detection
-        const std::string kOpen  = (meta.arch == ModelArch::HY_V4_FLASH) ? "<tool_calls:opensource>" : "<tool_call>";
-        const std::string kClose = (meta.arch == ModelArch::HY_V4_FLASH) ? "</tool_calls:opensource>" : "</tool_call>";
+        // 2. Handle normal text + tool-call block detection:
+        //    - Qwen4 / LFM3  : <tool_call>...</tool_call>
+        //    - DeepSeek-V4.1 : <｜DSML｜ calls>...</｜DSML｜ calls>
+        //    - Hy4.1-flash   : <tool_calls:opensource>...</tool_calls:opensource>
+        //    - LFM2          : <|tool_call_start|>...<|tool_call_end|>
+        std::string kOpen  = "<tool_call>";
+        std::string kClose = "</tool_call>";
+        if (meta.arch == ModelArch::DEEPSEEK_V4) {
+            kOpen  = "<｜DSML｜ calls>";
+            kClose = "</｜DSML｜ calls>";
+        } else if (meta.arch == ModelArch::HY_V4_FLASH) {
+            kOpen  = "<tool_calls:opensource>";
+            kClose = "</tool_calls:opensource>";
+        } else if (meta.arch == ModelArch::LFM2) {
+            kOpen  = "<|tool_call_start|>";
+            kClose = "<|tool_call_end|>";
+        }
         while (!r.stream_buf.empty()) {
             if (!r.in_tool_call) {
                 size_t open_pos = r.stream_buf.find(kOpen);
@@ -1173,12 +1251,21 @@ int main(int argc, char** argv) {
             }
             if (r.in_tool_call) {
                 size_t close_pos = r.stream_buf.find(kClose);
-                if (close_pos == std::string::npos) break; // wait for closing tag
-                std::string one_block = r.stream_buf.substr(0, close_pos + kClose.size());
-                r.stream_buf.erase(0, close_pos + kClose.size());
+                if (close_pos == std::string::npos && !is_final) break; // wait for closing tag
+                size_t end_i = (close_pos != std::string::npos) ? (close_pos + kClose.size()) : r.stream_buf.size();
+                std::string one_block = r.stream_buf.substr(0, end_i);
+                r.stream_buf.erase(0, end_i);
                 r.in_tool_call = false;
 
                 auto parsed = tok->parse_assistant_response(one_block, r.tools);
+                if (parsed.tool_calls.empty()) {
+                    if (!one_block.empty()) {
+                        Json d = Json::object();
+                        d.set("content", one_block);
+                        send_sse_delta(r, std::move(d));
+                    }
+                    continue;
+                }
                 for (const auto& tc : parsed.tool_calls) {
                     int idx = r.emitted_tool_calls++;
                     Json fn = Json::object();
@@ -1261,7 +1348,7 @@ int main(int argc, char** argv) {
         } else {
             Json resp = Json::object();
             resp.set("id", "roq-" + std::to_string(r.req_id));
-            resp.set("model", model_name);
+            resp.set("model", r.response_model.empty() ? model_name : r.response_model);
             resp.set("usage", std::move(usage));
 
             if (r.is_chat) {
@@ -1349,12 +1436,18 @@ int main(int argc, char** argv) {
         } else {
             std::snprintf(mtp_str, sizeof(mtp_str), "off");
         }
-        printf("[roq-serve] #%llu | Prefill: %.1f tok/s (%d/%d tok, %.1f ms) | Decode: %.1f tok/s (%d tok, %.1f ms) | Cache: %.1f%% (%d/%d) | MTP: %s | B=%d | %s\n",
+        std::string lora_tag;
+        if (!r.lora_name.empty()) {
+            char lt[96];
+            std::snprintf(lt, sizeof(lt), " | LoRA=%s(%.3g)", r.lora_name.c_str(), r.lora_scale);
+            lora_tag = lt;
+        }
+        printf("[roq-serve] #%llu | Prefill: %.1f tok/s (%d/%d tok, %.1f ms) | Decode: %.1f tok/s (%d tok, %.1f ms) | Cache: %.1f%% (%d/%d) | MTP: %s | B=%d%s | %s\n",
                (unsigned long long)r.req_id,
                r.prefill_tok_s, prefill_toks, prompt_toks, r.prefill_ms,
                dec_tps, r.generated, dec_ms,
                cache_rate * 100.0, cached_toks, prompt_toks,
-               mtp_str, r.peak_batch, final_reason);
+               mtp_str, r.peak_batch, lora_tag.c_str(), final_reason);
         fflush(stdout);
     };
 
@@ -1376,10 +1469,14 @@ int main(int argc, char** argv) {
         struct PrefixCacheEntry {
             std::vector<int32_t> fed_tokens;
             std::unique_ptr<ISequenceState> state;
+            std::string lora_name;
+            float lora_scale = 1.0f;
         };
         std::vector<PrefixCacheEntry> prefix_cache;
 
-        auto acquire_state = [&](const std::vector<int32_t>& prompt_ids, bool want_mtp, int& out_cached) -> std::unique_ptr<ISequenceState> {
+        auto acquire_state = [&](const std::vector<int32_t>& prompt_ids, bool want_mtp,
+                                 const std::string& req_lora, float req_lora_scale,
+                                 int& out_cached) -> std::unique_ptr<ISequenceState> {
             out_cached = 0;
             const int P = static_cast<int>(prompt_ids.size());
             if (prefix_cache_slots > 0 && P > 1 && !prefix_cache.empty()) {
@@ -1388,6 +1485,8 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < static_cast<int>(prefix_cache.size()); ++i) {
                     const auto& e = prefix_cache[i];
                     if (!e.state || e.fed_tokens.empty()) continue;
+                    // Never reuse KV cache computed under a different LoRA adapter or scale!
+                    if (!lora_matches(e.lora_name, e.lora_scale, req_lora, req_lora_scale)) continue;
                     int cur_pos = e.state->get_cur_pos();
                     if (cur_pos != static_cast<int>(e.fed_tokens.size())) continue;
                     int lim = std::min(P - 1, cur_pos);
@@ -1412,8 +1511,18 @@ int main(int argc, char** argv) {
                     return st;
                 }
             }
-            // No prefix hit: recycle LRU cached state (avoids hipMalloc/hipFree churn!) when pool is non-empty
-            if (!prefix_cache.empty()) {
+            // No prefix hit: reuse an empty prewarmed slot immediately, or recycle LRU only once full
+            // so Base and LoRA conversations can coexist across up to prefix_cache_slots cached states!
+            for (int i = 0; i < static_cast<int>(prefix_cache.size()); ++i) {
+                if (prefix_cache[i].fed_tokens.empty()) {
+                    auto st = std::move(prefix_cache[i].state);
+                    prefix_cache.erase(prefix_cache.begin() + i);
+                    prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
+                    st->reset_state();
+                    return st;
+                }
+            }
+            if (!prefix_cache.empty() && static_cast<int>(prefix_cache.size()) >= std::max(1, prefix_cache_slots)) {
                 auto st = std::move(prefix_cache.front().state);
                 prefix_cache.erase(prefix_cache.begin());
                 prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
@@ -1423,7 +1532,8 @@ int main(int argc, char** argv) {
             return engine->create_sequence_state(max_ctx, kvc);
         };
 
-        auto release_state = [&](std::unique_ptr<ISequenceState> st, std::vector<int32_t> fed_tokens) {
+        auto release_state = [&](std::unique_ptr<ISequenceState> st, std::vector<int32_t> fed_tokens,
+                                 std::string req_lora, float req_lora_scale) {
             if (!st) return;
             if (prefix_cache_slots > 0 && !fed_tokens.empty() &&
                 st->get_cur_pos() == static_cast<int>(fed_tokens.size())) {
@@ -1431,7 +1541,7 @@ int main(int argc, char** argv) {
                     engine->destroy_decode_graphs();
                     prefix_cache.erase(prefix_cache.begin());
                 }
-                prefix_cache.push_back({std::move(fed_tokens), std::move(st)});
+                prefix_cache.push_back({std::move(fed_tokens), std::move(st), std::move(req_lora), req_lora_scale});
                 prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
             } else {
                 engine->destroy_decode_graphs();
@@ -1443,7 +1553,7 @@ int main(int argc, char** argv) {
         std::vector<float> logits;
 
         if (prewarmed_state) {
-            prefix_cache.push_back({{}, std::move(prewarmed_state)});
+            prefix_cache.push_back({{}, std::move(prewarmed_state), "", 1.0f});
             prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
         }
 
@@ -1458,9 +1568,18 @@ int main(int argc, char** argv) {
                 }
                 while (g_running.load(std::memory_order_acquire) && !pending_q.empty() &&
                        static_cast<int>(active.size()) < max_batch) {
+                    // Never co-batch requests with different active LoRA adapters or scales!
+                    if (!active.empty() &&
+                        !lora_matches(active.front()->lora_name, active.front()->lora_scale,
+                                      pending_q.front()->lora_name, pending_q.front()->lora_scale)) {
+                        break;
+                    }
                     auto req = std::move(pending_q.front());
                     pending_q.pop_front();
-                    bool solo_mtp = (use_mtp && engine->has_mtp() && active.empty() && pending_q.empty());
+                    bool next_compatible = !pending_q.empty() &&
+                                           lora_matches(req->lora_name, req->lora_scale,
+                                                        pending_q.front()->lora_name, pending_q.front()->lora_scale);
+                    bool solo_mtp = (use_mtp && engine->has_mtp() && active.empty() && !next_compatible);
                     lk.unlock();
 
                     // Skip requests whose client already timed out/disconnected while waiting in queue!
@@ -1477,6 +1596,8 @@ int main(int argc, char** argv) {
                         IModelEngine* eng = nullptr;
                         ~CancelGuard() { if (eng) eng->set_cancel_check(nullptr); }
                     };
+
+                    set_engine_lora(req->lora_name, req->lora_scale);
 
                     // Multimodal (image/video/audio I/O), or stochastic/solo-MTP when batched spec is unavailable
                     const bool has_media = (!req->images.empty() || !req->videos.empty() ||
@@ -1496,7 +1617,7 @@ int main(int argc, char** argv) {
                         CancelGuard cg{engine.get()};
                         if (!has_media) {
                             int cached_len = 0;
-                            req->state = acquire_state(req->prompt_ids, solo_mtp, cached_len);
+                            req->state = acquire_state(req->prompt_ids, solo_mtp, req->lora_name, req->lora_scale, cached_len);
                             engine->generate_with_state(req->prompt_ids, *req->state, cached_len,
                                                         req->max_tokens, req->temp, req->top_p,
                                                         solo_mtp, mtp_steps, cb, &gm, &req->fed_tokens,
@@ -1512,7 +1633,7 @@ int main(int argc, char** argv) {
                             if (req->state) {
                                 req->state->reset_state();
                                 if (prefix_cache_slots > 0 && static_cast<int>(prefix_cache.size()) < prefix_cache_slots) {
-                                    prefix_cache.push_back({{}, std::move(req->state)});
+                                    prefix_cache.push_back({{}, std::move(req->state), "", 1.0f});
                                     prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
                                 } else {
                                     engine->destroy_decode_graphs();
@@ -1543,12 +1664,12 @@ int main(int argc, char** argv) {
                         req->generated = gm.generated_tokens;
                         req->peak_batch = 1;
                         finish_request(*req);
-                        release_state(std::move(req->state), std::move(req->fed_tokens));
+                        release_state(std::move(req->state), std::move(req->fed_tokens), req->lora_name, req->lora_scale);
                     } else {
                         // Prefill (with prefix KV cache reuse!) & admit into continuous-batching active pool
                         // Supports BOTH plain greedy continuous batching AND batched speculative decoding (greedy + stochastic)!
                         int cached_len = 0;
-                        req->state = acquire_state(req->prompt_ids, use_spec_batch, cached_len);
+                        req->state = acquire_state(req->prompt_ids, use_spec_batch, req->lora_name, req->lora_scale, cached_len);
                         int P = static_cast<int>(req->prompt_ids.size());
                         int pf_toks = std::max(1, P - cached_len);
                         int cp = (req->checkpoint_pos > cached_len && req->checkpoint_pos < P) ? req->checkpoint_pos : P;
@@ -1598,7 +1719,7 @@ int main(int argc, char** argv) {
                             if (req->state) {
                                 req->state->reset_state();
                                 if (prefix_cache_slots > 0 && static_cast<int>(prefix_cache.size()) < prefix_cache_slots) {
-                                    prefix_cache.push_back({{}, std::move(req->state)});
+                                    prefix_cache.push_back({{}, std::move(req->state), "", 1.0f});
                                     prefix_cache_used.store(static_cast<int>(prefix_cache.size()));
                                 } else {
                                     engine->destroy_decode_graphs();
@@ -1634,7 +1755,7 @@ int main(int argc, char** argv) {
 
                         if (req->generated >= req->max_tokens || req->hit_eos_or_stop || req->client_disconnected) {
                             finish_request(*req);
-                            release_state(std::move(req->state), std::move(req->fed_tokens));
+                            release_state(std::move(req->state), std::move(req->fed_tokens), req->lora_name, req->lora_scale);
                         } else {
                             active.push_back(std::move(req));
                         }
@@ -1646,6 +1767,9 @@ int main(int argc, char** argv) {
 
             active_batch_size.store(static_cast<int>(active.size()));
             if (active.empty()) continue;
+
+            // Ensure active batch LoRA matches (O(1) no-op when already active)
+            set_engine_lora(active.front()->lora_name, active.front()->lora_scale);
 
             // 2. Step ALL active requests simultaneously via ONE shared weight pass!
             if (use_spec_batch) {
@@ -1705,7 +1829,7 @@ int main(int argc, char** argv) {
                         }
                         if (r.generated >= r.max_tokens || r.hit_eos_or_stop || r.client_disconnected) {
                             finish_request(r);
-                            release_state(std::move(r.state), std::move(r.fed_tokens));
+                            release_state(std::move(r.state), std::move(r.fed_tokens), r.lora_name, r.lora_scale);
                         } else {
                             keep.push_back(std::move(active[off + i]));
                         }
@@ -1740,7 +1864,7 @@ int main(int argc, char** argv) {
                     }
                     if (r.generated >= r.max_tokens || r.hit_eos_or_stop || r.client_disconnected) {
                         finish_request(r);
-                        release_state(std::move(r.state), std::move(r.fed_tokens));
+                        release_state(std::move(r.state), std::move(r.fed_tokens), r.lora_name, r.lora_scale);
                     } else {
                         keep.push_back(std::move(active[i]));
                     }
@@ -1854,18 +1978,42 @@ int main(int argc, char** argv) {
                 double cum_cache_rate = (pt > 0) ? (static_cast<double>(ct) / pt) : 0.0;
                 double cum_mtp_rate = (md > 0) ? (static_cast<double>(ma) / md) : 0.0;
                 double cum_mtp_tps = (ms > 0) ? (static_cast<double>(ma + ms) / ms) : 0.0;
-                char mbuf[1024];
-                std::snprintf(mbuf, sizeof(mbuf),
-                              "{\"status\":\"ok\",\"arch\":\"%s\",\"model\":\"%s\",\"has_vision\":%s,\"has_audio\":%s,\"has_audio_out\":%s,\"vram_gb\":%.2f,\"max_ctx\":%d,\"max_batch\":%d,\"active_batch\":%d,\"requests\":%llu,\"prompt_tokens\":%llu,\"cached_tokens\":%llu,\"cache_hit_rate\":%.4f,\"generated_tokens\":%llu,\"mtp_drafted\":%llu,\"mtp_accepted\":%llu,\"mtp_verify_steps\":%llu,\"mtp_accept_rate\":%.4f,\"mtp_tok_per_step\":%.2f,\"last_prefill_tok_s\":%.2f,\"last_decode_tok_s\":%.2f,\"prefix_cache_slots\":%d,\"prefix_cache_used\":%d}",
-                              meta.arch_name.c_str(), model_name.c_str(),
-                              engine->has_vision() ? "true" : "false",
-                              engine->has_audio() ? "true" : "false",
-                              engine->supports_audio_output() ? "true" : "false",
-                              engine->vram_used_gb(), max_ctx, max_batch, active_batch_size.load(),
-                              (unsigned long long)total_reqs.load(), (unsigned long long)pt, (unsigned long long)ct, cum_cache_rate,
-                              (unsigned long long)total_gen_toks.load(), (unsigned long long)md, (unsigned long long)ma, (unsigned long long)ms, cum_mtp_rate, cum_mtp_tps,
-                              last_prefill_tok_s.load(), last_decode_tok_s.load(), prefix_cache_slots, prefix_cache_used.load());
-                std::string json(mbuf);
+                std::string cur_lora;
+                {
+                    std::lock_guard<std::mutex> lk(active_lora_mu);
+                    cur_lora = active_lora_snapshot;
+                }
+                Json loras_arr = Json::array();
+                for (const auto& ln : loaded_loras) loras_arr.push_back(ln);
+                Json hj = Json::object();
+                hj.set("status", "ok");
+                hj.set("arch", meta.arch_name);
+                hj.set("model", model_name);
+                hj.set("has_vision", engine->has_vision());
+                hj.set("has_audio", engine->has_audio());
+                hj.set("has_audio_out", engine->supports_audio_output());
+                hj.set("loras", std::move(loras_arr));
+                hj.set("active_lora", cur_lora);
+                hj.set("lora_vram_gb", lora_vram_gb);
+                hj.set("vram_gb", engine->vram_used_gb());
+                hj.set("max_ctx", static_cast<int64_t>(max_ctx));
+                hj.set("max_batch", static_cast<int64_t>(max_batch));
+                hj.set("active_batch", static_cast<int64_t>(active_batch_size.load()));
+                hj.set("requests", static_cast<int64_t>(total_reqs.load()));
+                hj.set("prompt_tokens", static_cast<int64_t>(pt));
+                hj.set("cached_tokens", static_cast<int64_t>(ct));
+                hj.set("cache_hit_rate", cum_cache_rate);
+                hj.set("generated_tokens", static_cast<int64_t>(total_gen_toks.load()));
+                hj.set("mtp_drafted", static_cast<int64_t>(md));
+                hj.set("mtp_accepted", static_cast<int64_t>(ma));
+                hj.set("mtp_verify_steps", static_cast<int64_t>(ms));
+                hj.set("mtp_accept_rate", cum_mtp_rate);
+                hj.set("mtp_tok_per_step", cum_mtp_tps);
+                hj.set("last_prefill_tok_s", last_prefill_tok_s.load());
+                hj.set("last_decode_tok_s", last_decode_tok_s.load());
+                hj.set("prefix_cache_slots", static_cast<int64_t>(prefix_cache_slots));
+                hj.set("prefix_cache_used", static_cast<int64_t>(prefix_cache_used.load()));
+                std::string json = hj.dump();
                 send_all(cfd, "HTTP/1.1 200 OK\r\n" + cors_hdr + "Content-Type: application/json\r\nContent-Length: " +
                               std::to_string(json.size()) + "\r\n\r\n" + json);
                 ::close(cfd);
@@ -1885,8 +2033,26 @@ int main(int argc, char** argv) {
             }
 
             if (first_line.find("GET /v1/models") != std::string::npos) {
-                std::string json = "{\"object\":\"list\",\"data\":[{\"id\":\"" + model_name +
-                                   "\",\"object\":\"model\",\"owned_by\":\"roq-amd-gfx1201\"}]}";
+                Json data = Json::array();
+                {
+                    Json bm = Json::object();
+                    bm.set("id", model_name);
+                    bm.set("object", "model");
+                    bm.set("owned_by", "roq-amd-gfx1201");
+                    data.push_back(std::move(bm));
+                }
+                for (const auto& ln : loaded_loras) {
+                    Json lm = Json::object();
+                    lm.set("id", ln);
+                    lm.set("object", "model");
+                    lm.set("owned_by", "roq-lora");
+                    lm.set("parent", model_name);
+                    data.push_back(std::move(lm));
+                }
+                Json resp = Json::object();
+                resp.set("object", "list");
+                resp.set("data", std::move(data));
+                std::string json = resp.dump();
                 send_all(cfd, "HTTP/1.1 200 OK\r\n" + cors_hdr + "Content-Type: application/json\r\nContent-Length: " +
                               std::to_string(json.size()) + "\r\n\r\n" + json);
                 ::close(cfd);
@@ -1906,6 +2072,27 @@ int main(int argc, char** argv) {
                 sr->req_id = ++total_reqs;
                 sr->is_chat = (first_line.find("/v1/chat/completions") != std::string::npos);
                 sr->is_http11 = (first_line.find("HTTP/1.1") != std::string::npos);
+                sr->response_model = model_name;
+                if (!loaded_lora_set.empty()) {
+                    std::string req_model = req_json.contains("model") && req_json.get("model").is_string()
+                                                ? req_json.get("model").as_string() : "";
+                    std::string explicit_lora;
+                    if (req_json.contains("lora") && req_json.get("lora").is_string()) {
+                        explicit_lora = req_json.get("lora").as_string();
+                    } else if (req_json.contains("lora_adapter") && req_json.get("lora_adapter").is_string()) {
+                        explicit_lora = req_json.get("lora_adapter").as_string();
+                    }
+                    if (!explicit_lora.empty() && loaded_lora_set.count(explicit_lora)) {
+                        sr->lora_name = explicit_lora;
+                        sr->response_model = explicit_lora;
+                    } else if (!req_model.empty() && loaded_lora_set.count(req_model)) {
+                        sr->lora_name = req_model;
+                        sr->response_model = req_model;
+                    }
+                    if (!sr->lora_name.empty() && req_json.contains("lora_scale") && req_json.get("lora_scale").is_number()) {
+                        sr->lora_scale = static_cast<float>(req_json.get("lora_scale").as_double(1.0));
+                    }
+                }
 
                 int req_max = default_max_tokens;
                 if (req_json.contains("max_completion_tokens") && req_json.get("max_completion_tokens").is_number()) {

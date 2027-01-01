@@ -759,4 +759,239 @@ void RoqEngine::load_bf16_reference(const std::string& bf16_dir, int tp_size,
     printf("[RoqEngine] BF16 reference loaded! VRAM used: %.2f GB\n", vram_used_gb());
 }
 
+// ============================================================================
+// Unmodified Hugging Face PEFT LoRA / rsLoRA Adapter Support (Qwen4-35B-A3B)
+// ============================================================================
+int RoqEngine::load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale) {
+    LoraAdapterHost host;
+    host.load(adapter_path);
+
+    LoraRegistry::Adapter ad;
+    ad.name = name;
+    ad.path = adapter_path;
+    ad.default_scale = default_scale;
+    ad.max_rank = host.max_rank();
+    ad.total_adapter_modules = static_cast<int>(host.num_projections());
+
+    int matched_logical = 0;
+
+    auto bind_full = [&](const std::vector<std::string>& keys, auto mat_getter) {
+        const auto* p = host.find_any(keys);
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = mat_getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            if (p->rows != dm->rows || p->cols != dm->cols) {
+                throw std::runtime_error("LoRA shape mismatch on " + p->module_name +
+                                         ": expected [" + std::to_string(dm->rows) + "," + std::to_string(dm->cols) +
+                                         "], got [" + std::to_string(p->rows) + "," + std::to_string(p->cols) + "]");
+            }
+            LoraSlot slot = LoraRegistry::upload_full(*p, r);
+            ad.vram_bytes += slot.vram_bytes;
+            ad.bindings.push_back({dm, slot});
+        }
+    };
+
+    auto bind_col_split = [&](const std::vector<std::string>& keys, auto mat_getter) {
+        const auto* p = host.find_any(keys);
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = mat_getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            int local_rows = dm->rows;
+            int full_rows  = local_rows * tp_size_;
+            if (p->rows != full_rows || p->cols != dm->cols) {
+                throw std::runtime_error("LoRA col-split shape mismatch on " + p->module_name +
+                                         ": expected [" + std::to_string(full_rows) + "," + std::to_string(dm->cols) +
+                                         "], got [" + std::to_string(p->rows) + "," + std::to_string(p->cols) + "]");
+            }
+            LoraSlot slot = LoraRegistry::upload_col_split(*p, r * local_rows, local_rows, r);
+            ad.vram_bytes += slot.vram_bytes;
+            ad.bindings.push_back({dm, slot});
+        }
+    };
+
+    auto bind_row_split = [&](const std::vector<std::string>& keys, auto mat_getter) {
+        const auto* p = host.find_any(keys);
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            DeviceMatrix* dm = mat_getter(r);
+            if (!dm || !dm->d_ptr) continue;
+            int local_cols = dm->cols;
+            int full_cols  = local_cols * tp_size_;
+            if (p->rows != dm->rows || p->cols != full_cols) {
+                throw std::runtime_error("LoRA row-split shape mismatch on " + p->module_name +
+                                         ": expected [" + std::to_string(dm->rows) + "," + std::to_string(full_cols) +
+                                         "], got [" + std::to_string(p->rows) + "," + std::to_string(p->cols) + "]");
+            }
+            LoraSlot slot = LoraRegistry::upload_row_split(*p, r * local_cols, local_cols, r);
+            ad.vram_bytes += slot.vram_bytes;
+            ad.bindings.push_back({dm, slot});
+        }
+    };
+
+    auto bind_hc_up = [&](const std::vector<std::string>& keys, auto hc_getter) {
+        const auto* p = host.find_any(keys);
+        if (!p) return;
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            HCWeightsGPU* hc = hc_getter(r);
+            if (!hc || !hc->up.d_ptr) continue;
+            if (p->rows != hc->up.rows || p->cols != hc->up.cols) {
+                throw std::runtime_error("LoRA HC-up shape mismatch on " + p->module_name);
+            }
+            if (!hc->up_interleaved) {
+                LoraSlot slot = LoraRegistry::upload_full(*p, r);
+                ad.vram_bytes += slot.vram_bytes;
+                ad.bindings.push_back({&hc->up, slot});
+            } else {
+                // Reorder B rows from [hc_count, hidden_size, rank] -> [hidden_size, hc_count, rank]
+                LoraProjection reord = *p;
+                const int hc_cnt = cfg_.hc_count;
+                const int H = cfg_.hidden_size;
+                for (int d = 0; d < H; ++d) {
+                    for (int c = 0; c < hc_cnt; ++c) {
+                        int src_r = c * H + d;
+                        int dst_r = d * hc_cnt + c;
+                        std::memcpy(reord.b_bf16.data() + static_cast<size_t>(dst_r) * p->rank,
+                                    p->b_bf16.data() + static_cast<size_t>(src_r) * p->rank,
+                                    static_cast<size_t>(p->rank) * sizeof(uint16_t));
+                        if (!p->bias_fp32.empty()) reord.bias_fp32[dst_r] = p->bias_fp32[src_r];
+                    }
+                }
+                LoraSlot slot = LoraRegistry::upload_full(reord, r);
+                ad.vram_bytes += slot.vram_bytes;
+                ad.bindings.push_back({&hc->up, slot});
+            }
+        }
+    };
+
+    // LM Head & Final HC Mixer
+    bind_col_split({"lm_head"}, [&](int r) { return &lm_head_[r]; });
+    bind_full({"model.language_model.hyper_connection_mixer.input_mix_weight_down"},
+              [&](int r) { return &final_mixer_[r].down; });
+    bind_hc_up({"model.language_model.hyper_connection_mixer.input_mix_weight_up"},
+               [&](int r) { return &final_mixer_[r]; });
+
+    // 40 Decoder Layers
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        std::string pfx = "model.language_model.layers." + std::to_string(l) + ".";
+        bind_full({pfx + "attn_hyper_connection.input_mix_weight_down"},
+                  [&](int r) { return &layers_[r][l].attn_hc.down; });
+        bind_hc_up({pfx + "attn_hyper_connection.input_mix_weight_up"},
+                   [&](int r) { return &layers_[r][l].attn_hc; });
+        bind_full({pfx + "mlp_hyper_connection.input_mix_weight_down"},
+                  [&](int r) { return &layers_[r][l].mlp_hc.down; });
+        bind_hc_up({pfx + "mlp_hyper_connection.input_mix_weight_up"},
+                   [&](int r) { return &layers_[r][l].mlp_hc; });
+
+        if (cfg_.is_full_attention(l)) {
+            std::string ap = pfx + "self_attn.";
+            bind_col_split({ap + "q_proj"}, [&](int r) { return &layers_[r][l].qsa_q; });
+            bind_col_split({ap + "k_proj"}, [&](int r) { return &layers_[r][l].qsa_k; });
+            bind_col_split({ap + "v_proj"}, [&](int r) { return &layers_[r][l].qsa_v; });
+            bind_row_split({ap + "o_proj"}, [&](int r) { return &layers_[r][l].qsa_o; });
+            bind_full({ap + "indexer.index_qk_proj"}, [&](int r) { return &layers_[r][l].idx_qk; });
+        } else {
+            std::string lp = pfx + "linear_attn.";
+            // Qwen4 GDN in_proj_qkv [8192 = Q(2048)+K(2048)+V(4096), 2048] splits Q, K, V independently per TP rank!
+            if (const auto* p_qkv = host.find(lp + "in_proj_qkv")) {
+                if (p_qkv->rows != 8192 || p_qkv->cols != cfg_.hidden_size) {
+                    throw std::runtime_error("LoRA shape mismatch on " + p_qkv->module_name);
+                }
+                ++matched_logical;
+                for (int r = 0; r < tp_size_; ++r) {
+                    DeviceMatrix* dm = &layers_[r][l].gdn_qkv;
+                    if (tp_size_ == 1) {
+                        LoraSlot slot = LoraRegistry::upload_full(*p_qkv, r);
+                        ad.vram_bytes += slot.vram_bytes;
+                        ad.bindings.push_back({dm, slot});
+                    } else {
+                        int qr = 2048 / tp_size_, kr = 2048 / tp_size_, vr = 4096 / tp_size_;
+                        int out_r = qr + kr + vr;
+                        LoraProjection sl;
+                        sl.module_name = p_qkv->module_name;
+                        sl.rank = p_qkv->rank;
+                        sl.rows = out_r;
+                        sl.cols = p_qkv->cols;
+                        sl.scale = p_qkv->scale;
+                        sl.a_bf16 = p_qkv->a_bf16;
+                        sl.b_bf16.resize(static_cast<size_t>(out_r) * sl.rank);
+                        const size_t rk = static_cast<size_t>(sl.rank);
+                        std::memcpy(sl.b_bf16.data(),
+                                    p_qkv->b_bf16.data() + static_cast<size_t>(r * qr) * rk,
+                                    static_cast<size_t>(qr) * rk * sizeof(uint16_t));
+                        std::memcpy(sl.b_bf16.data() + static_cast<size_t>(qr) * rk,
+                                    p_qkv->b_bf16.data() + static_cast<size_t>(2048 + r * kr) * rk,
+                                    static_cast<size_t>(kr) * rk * sizeof(uint16_t));
+                        std::memcpy(sl.b_bf16.data() + static_cast<size_t>(qr + kr) * rk,
+                                    p_qkv->b_bf16.data() + static_cast<size_t>(4096 + r * vr) * rk,
+                                    static_cast<size_t>(vr) * rk * sizeof(uint16_t));
+                        if (!p_qkv->bias_fp32.empty()) {
+                            sl.bias_fp32.resize(out_r);
+                            std::memcpy(sl.bias_fp32.data(), p_qkv->bias_fp32.data() + r * qr, qr * 4);
+                            std::memcpy(sl.bias_fp32.data() + qr, p_qkv->bias_fp32.data() + 2048 + r * kr, kr * 4);
+                            std::memcpy(sl.bias_fp32.data() + qr + kr, p_qkv->bias_fp32.data() + 4096 + r * vr, vr * 4);
+                        }
+                        LoraSlot slot = LoraRegistry::upload_full(sl, r);
+                        ad.vram_bytes += slot.vram_bytes;
+                        ad.bindings.push_back({dm, slot});
+                    }
+                }
+            }
+            bind_col_split({lp + "in_proj_z"}, [&](int r) { return &layers_[r][l].gdn_z; });
+            bind_col_split({lp + "in_proj_a"}, [&](int r) { return &layers_[r][l].gdn_a; });
+            bind_col_split({lp + "in_proj_b"}, [&](int r) { return &layers_[r][l].gdn_b; });
+            bind_row_split({lp + "out_proj"},  [&](int r) { return &layers_[r][l].gdn_out; });
+        }
+
+        std::string mp = pfx + "mlp.";
+        bind_full({mp + "gate"}, [&](int r) { return &layers_[r][l].moe_router; });
+        bind_col_split({mp + "shared_expert.gate_proj"}, [&](int r) { return &layers_[r][l].shared_gate; });
+        bind_col_split({mp + "shared_expert.up_proj"},   [&](int r) { return &layers_[r][l].shared_up; });
+        bind_row_split({mp + "shared_expert.down_proj"}, [&](int r) { return &layers_[r][l].shared_down; });
+        if (const auto* p_ex_dn = host.find_any({mp + "experts.down_proj"})) {
+            if (p_ex_dn->num_experts == cfg_.num_experts &&
+                p_ex_dn->rows == cfg_.hidden_size &&
+                p_ex_dn->cols == cfg_.moe_intermediate_size) {
+                ++matched_logical;
+                const int local_inter = cfg_.moe_intermediate_size / tp_size_;
+                for (int r = 0; r < tp_size_; ++r) {
+                    LoraSlot slot = LoraRegistry::upload_moe_row_split(*p_ex_dn, r * local_inter, local_inter, r);
+                    ad.vram_bytes += slot.vram_bytes;
+                    ad.bindings.push_back({&layers_[r][l].moe_experts_dn, slot});
+                }
+            }
+        }
+
+        if (l + 1 == cfg_.ple_layer_id) {
+            bind_full({pfx + "ple.key_proj"},   [&](int r) { return &layers_[r][l].ple_key_proj; });
+            bind_full({pfx + "ple.value_proj"}, [&](int r) { return &layers_[r][l].ple_val_proj; });
+        }
+    }
+
+    ad.matched_modules = matched_logical;
+    const double mb = static_cast<double>(ad.vram_bytes) / (1024.0 * 1024.0);
+    const int tot_mods = ad.total_adapter_modules;
+    const int max_r = ad.max_rank;
+    lora_reg_.register_adapter(std::move(ad));
+    printf("[Qwen4][LoRA] Loaded '%s' from %s (%d/%d modules matched, max_rank=%d, %.1f MB VRAM across TP=%d)\n",
+           name.c_str(), adapter_path.c_str(), matched_logical, tot_mods, max_r, mb, tp_size_);
+    return matched_logical;
+}
+
+bool RoqEngine::set_active_lora(const std::string& name, float scale_mul) {
+    if (lora_reg_.active_name() == name && std::fabs(lora_reg_.active_scale() - scale_mul) < 1e-6f) {
+        return true;
+    }
+    if (!lora_reg_.set_active(name, scale_mul)) return false;
+    destroy_decode_graphs();
+    pers_state_id_ = 0;
+    pers_mtp_state_id_ = 0;
+    return true;
+}
+
 } // namespace roq

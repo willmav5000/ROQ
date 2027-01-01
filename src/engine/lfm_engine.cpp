@@ -448,6 +448,7 @@ void LfmSequenceState::debug_populate_to_pos(int pos) {
 void LfmEngine::free_all() {
     if (!loaded_) return;
     destroy_decode_graphs();
+    lora_reg_.clear_all();
     lfm3_vision_.free_all();
     lfm3_audio_.free_all();
     lfm3_speech_.free_all();
@@ -932,8 +933,160 @@ ModelMetadata LfmEngine::metadata() const {
 double LfmEngine::vram_used_gb() const {
     size_t tot = 0;
     for (int r = 0; r < tp_size_; ++r) tot += ranks_[r].vram_bytes;
-    return static_cast<double>(tot) / 1e9 +
+    return static_cast<double>(tot) / 1e9 + lora_reg_.total_vram_gb() +
            lfm3_vision_.vram_gb() + lfm3_audio_.vram_gb() + lfm3_speech_.vram_gb() + siglip2_vision_.vram_gb();
+}
+
+int LfmEngine::load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale) {
+    LoraAdapterHost host;
+    host.load(adapter_path);
+
+    LoraRegistry::Adapter ad;
+    ad.name = name;
+    ad.path = adapter_path;
+    ad.default_scale = default_scale;
+    ad.max_rank = host.max_rank();
+    ad.total_adapter_modules = static_cast<int>(host.num_projections());
+
+    int matched_logical = 0;
+    const int H = cfg_.hidden_size;
+    const int H_local = H / tp_size_;
+    const int q_loc  = (cfg_.num_attention_heads / tp_size_) * cfg_.head_dim;
+    const int kv_loc = (cfg_.num_key_value_heads / tp_size_) * cfg_.head_dim;
+
+    if (const auto* p_lm = host.find("lm_head")) {
+        ++matched_logical;
+        for (int r = 0; r < tp_size_; ++r) {
+            LoraSlot s = LoraRegistry::upload_col_split(*p_lm, ranks_[r].vocab_start, ranks_[r].vocab_count, r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({&ranks_[r].lm_head, s});
+        }
+    }
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        bool is_conv = (ranks_[0].layers[l].kind == LfmLayerKind::CONV);
+        if (is_conv) {
+            if (const auto* p_in = host.find(lp + "conv.in_proj")) {
+                ++matched_logical;
+                for (int r = 0; r < tp_size_; ++r) {
+                    if (tp_size_ == 1) {
+                        LoraSlot s = LoraRegistry::upload_full(*p_in, r);
+                        ad.vram_bytes += s.vram_bytes;
+                        ad.bindings.push_back({&ranks_[r].layers[l].conv_in_proj, s});
+                    } else {
+                        // LFM ShortConv conv.in_proj [3*H, H] splits as [B_r, C_r, x_r] per rank
+                        LoraProjection sl = *p_in;
+                        sl.rows = 3 * H_local;
+                        sl.b_bf16.resize(static_cast<size_t>(3 * H_local) * p_in->rank);
+                        if (!p_in->bias_fp32.empty()) sl.bias_fp32.resize(3 * H_local);
+                        const size_t rk = static_cast<size_t>(p_in->rank);
+                        for (int seg = 0; seg < 3; ++seg) {
+                            std::memcpy(sl.b_bf16.data() + static_cast<size_t>(seg * H_local) * rk,
+                                        p_in->b_bf16.data() + static_cast<size_t>(seg * H + r * H_local) * rk,
+                                        static_cast<size_t>(H_local) * rk * sizeof(uint16_t));
+                            if (!p_in->bias_fp32.empty()) {
+                                std::memcpy(sl.bias_fp32.data() + seg * H_local,
+                                            p_in->bias_fp32.data() + seg * H + r * H_local,
+                                            static_cast<size_t>(H_local) * sizeof(float));
+                            }
+                        }
+                        LoraSlot s = LoraRegistry::upload_full(sl, r);
+                        ad.vram_bytes += s.vram_bytes;
+                        ad.bindings.push_back({&ranks_[r].layers[l].conv_in_proj, s});
+                    }
+                }
+            }
+            if (const auto* p_out = host.find(lp + "conv.out_proj")) {
+                ++matched_logical;
+                for (int r = 0; r < tp_size_; ++r) {
+                    LoraSlot s = LoraRegistry::upload_row_split(*p_out, r * H_local, H_local, r);
+                    ad.vram_bytes += s.vram_bytes;
+                    ad.bindings.push_back({&ranks_[r].layers[l].conv_out_proj, s});
+                }
+            }
+        } else {
+            const auto* pq = host.find(lp + "self_attn.q_proj");
+            const auto* pk = host.find(lp + "self_attn.k_proj");
+            const auto* pv = host.find(lp + "self_attn.v_proj");
+            const auto* po = host.find_any({lp + "self_attn.o_proj", lp + "self_attn.out_proj"});
+            const auto* pg = ranks_[0].layers[l].has_attn_gate ? host.find(lp + "self_attn.gate_proj") : nullptr;
+            if (pq) ++matched_logical;
+            if (pk) ++matched_logical;
+            if (pv) ++matched_logical;
+            if (po) ++matched_logical;
+            if (pg) ++matched_logical;
+            for (int r = 0; r < tp_size_; ++r) {
+                auto& ly = ranks_[r].layers[l];
+                if (ly.has_fused_qkv) {
+                    if (pq || pk || pv) {
+                        LoraSlot s = LoraRegistry::upload_segments_col_split(
+                            {pq, pk, pv}, {r * q_loc, r * kv_loc, r * kv_loc}, {q_loc, kv_loc, kv_loc}, r);
+                        if (s.d_A) { ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.qkv_fused, s}); }
+                    }
+                } else {
+                    if (pq) { LoraSlot s = LoraRegistry::upload_col_split(*pq, r * q_loc, q_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.q_proj, s}); }
+                    if (pk) { LoraSlot s = LoraRegistry::upload_col_split(*pk, r * kv_loc, kv_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.k_proj, s}); }
+                    if (pv) { LoraSlot s = LoraRegistry::upload_col_split(*pv, r * kv_loc, kv_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.v_proj, s}); }
+                }
+                if (pg && ly.gate_proj.d_ptr) {
+                    LoraSlot s = LoraRegistry::upload_col_split(*pg, r * ly.gate_proj.rows, ly.gate_proj.rows, r);
+                    ad.vram_bytes += s.vram_bytes;
+                    ad.bindings.push_back({&ly.gate_proj, s});
+                }
+                if (po) {
+                    LoraSlot s = LoraRegistry::upload_row_split(*po, r * q_loc, q_loc, r);
+                    ad.vram_bytes += s.vram_bytes;
+                    ad.bindings.push_back({&ly.o_proj, s});
+                }
+            }
+        }
+
+        if (!ranks_[0].layers[l].is_moe) {
+            const auto* pw1 = host.find_any({lp + "feed_forward.w1", lp + "mlp.gate_proj"});
+            const auto* pw3 = host.find_any({lp + "feed_forward.w3", lp + "mlp.up_proj"});
+            const auto* pw2 = host.find_any({lp + "feed_forward.w2", lp + "mlp.down_proj"});
+            if (pw1) ++matched_logical;
+            if (pw3) ++matched_logical;
+            if (pw2) ++matched_logical;
+            const int I_loc = cfg_.intermediate_size / tp_size_;
+            for (int r = 0; r < tp_size_; ++r) {
+                auto& ly = ranks_[r].layers[l];
+                if (ly.mlp_gate_up.d_ptr) {
+                    if (pw1 || pw3) {
+                        LoraSlot s = LoraRegistry::upload_segments_col_split({pw1, pw3}, {r * I_loc, r * I_loc}, {I_loc, I_loc}, r);
+                        if (s.d_A) { ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_gate_up, s}); }
+                    }
+                } else {
+                    if (pw1) { LoraSlot s = LoraRegistry::upload_col_split(*pw1, r * I_loc, I_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_w1, s}); }
+                    if (pw3) { LoraSlot s = LoraRegistry::upload_col_split(*pw3, r * I_loc, I_loc, r); ad.vram_bytes += s.vram_bytes; ad.bindings.push_back({&ly.mlp_w3, s}); }
+                }
+                if (pw2) {
+                    LoraSlot s = LoraRegistry::upload_row_split(*pw2, r * I_loc, I_loc, r);
+                    ad.vram_bytes += s.vram_bytes;
+                    ad.bindings.push_back({&ly.mlp_w2, s});
+                }
+            }
+        }
+    }
+
+    ad.matched_modules = matched_logical;
+    const double mb = static_cast<double>(ad.vram_bytes) / (1024.0 * 1024.0);
+    const int tot_mods = ad.total_adapter_modules;
+    const int max_r = ad.max_rank;
+    lora_reg_.register_adapter(std::move(ad));
+    printf("[LFM][LoRA] Loaded '%s' from %s (%d/%d modules matched, max_rank=%d, %.1f MB VRAM across TP=%d)\n",
+           name.c_str(), adapter_path.c_str(), matched_logical, tot_mods, max_r, mb, tp_size_);
+    return matched_logical;
+}
+
+bool LfmEngine::set_active_lora(const std::string& name, float scale_mul) {
+    if (lora_reg_.active_name() == name && std::fabs(lora_reg_.active_scale() - scale_mul) < 1e-6f) {
+        return true;
+    }
+    if (!lora_reg_.set_active(name, scale_mul)) return false;
+    destroy_decode_graphs();
+    return true;
 }
 
 double LfmEngine::estimate_kv_vram_gb(int target_ctx, KVCodec kvc) const {
@@ -968,13 +1121,18 @@ bool LfmEngine::is_suppressed_text_token(int32_t tok) const {
 // ============================================================================
 void LfmEngine::run_linear(int r, const float* d_x, const DeviceMatrix& W, float* d_y, int T, bool accumulate) {
     auto& rs = ranks_[r];
+    auto add_lora = [&]() {
+        if (W.lora) launch_lora_add(d_x, *W.lora, d_y, T, W.rows, 0, rs.stream);
+    };
     if (W.codec == Codec::BF16) {
         launch_bf16_linear(d_x, static_cast<const uint16_t*>(W.d_ptr), d_y, T, W.rows, W.cols, rs.stream, accumulate);
+        add_lora();
         return;
     }
     if (is_ft_codec(W.codec)) {
         launch_roq_ft_linear(d_x, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, rs.stream,
                              accumulate, W.hadamard_seed, W.out_fwht_seed, false);
+        add_lora();
         return;
     }
     const float* x_in = d_x;
@@ -990,6 +1148,7 @@ void LfmEngine::run_linear(int r, const float* d_x, const DeviceMatrix& W, float
         launch_roq_gemv(x_in, W.d_ptr, d_y, T, W.rows, W.cols, W.codec, rs.codebooks,
                         rs.stream, accumulate, inline_seed, 0.0f, W.is_soa, W.out_fwht_seed);
     }
+    add_lora();
 }
 
 void LfmEngine::run_layer_rank(int r, int i, LfmSequenceState& st, int T, int start_pos,
@@ -1205,7 +1364,7 @@ void LfmEngine::forward_chunk(const std::vector<int32_t>& tokens, LfmSequenceSta
         const int local_kv = cfg_.num_key_value_heads / tp_size_;
         const int hd = cfg_.head_dim;
         const int I_local = cfg_.intermediate_size / tp_size_;
-        const bool can_fuse_pf = ((H & 127) == 0 && H <= 16384);
+        const bool can_fuse_pf = ((H & 127) == 0 && H <= 16384 && !lora_reg_.has_active());
 
         if (!can_fuse_pf) {
             for (int i = 0; i < L; ++i) {
@@ -1538,7 +1697,7 @@ void LfmEngine::launch_decode_body_rank(int r, LfmSequenceState& st, int pos_sta
                                       sc.d_tokens, sc.d_res, 1, H, 1, rs.codebooks, rs.stream, cfg_.vocab_size);
     }
 
-    const bool can_fuse_m1 = ((H & 127) == 0 && H <= 16384);
+    const bool can_fuse_m1 = ((H & 127) == 0 && H <= 16384 && !lora_reg_.has_active());
     if (!can_fuse_m1) {
         for (int i = 0; i < L; ++i) run_layer_rank(r, i, st, 1, pos_static, d_pos_ptr, true);
         launch_lfm_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, 1, H, cfg_.norm_eps, rs.stream);
@@ -1802,13 +1961,13 @@ void LfmEngine::launch_decode_body_rank(int r, LfmSequenceState& st, int pos_sta
             }
         }
     }
-    if (!topk_mode && is_ft_codec(rs.lm_head.codec)) {
+    if (!topk_mode && !rs.lm_head.lora && is_ft_codec(rs.lm_head.codec)) {
         launch_roq_ft_lm_head_argmax(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                      rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                      1, rs.vocab_count, H,
                                      sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                      sc.d_argmax_val, sc.d_argmax_idx, rs.stream);
-    } else if (!topk_mode && rs.lm_head.is_soa &&
+    } else if (!topk_mode && !rs.lm_head.lora && rs.lm_head.is_soa &&
                (rs.lm_head.codec == Codec::ROQ_FP8M || rs.lm_head.codec == Codec::ROQ_L4_NF4)) {
         launch_roq_lm_head_argmax_batched(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                           rs.lm_head.hadamard_seed, 1, rs.vocab_count, H,
@@ -2122,13 +2281,13 @@ void LfmEngine::decode_batch_greedy(const std::vector<int32_t>& tokens,
         }
 
         launch_lfm_rmsnorm(sc.d_res, rs.d_final_norm, sc.d_norm, B, H, cfg_.norm_eps, rs.stream);
-        if (is_ft_codec(rs.lm_head.codec) && B <= 5) {
+        if (!rs.lm_head.lora && is_ft_codec(rs.lm_head.codec) && B <= 5) {
             launch_roq_ft_lm_head_argmax(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                          rs.lm_head.hadamard_seed, rs.lm_head.out_fwht_seed,
                                          B, rs.vocab_count, H,
                                          sc.d_lm_blk_vals, sc.d_lm_blk_idx,
                                          sc.d_argmax_val, sc.d_argmax_idx, rs.stream);
-        } else if (rs.lm_head.is_soa && B <= 5 && H <= 8192) {
+        } else if (!rs.lm_head.lora && rs.lm_head.is_soa && B <= 5 && H <= 8192) {
             launch_roq_lm_head_argmax_batched(sc.d_norm, rs.lm_head.d_ptr, rs.lm_head.codec,
                                               rs.lm_head.hadamard_seed, B, rs.vocab_count, H,
                                               sc.d_lm_blk_vals, sc.d_lm_blk_idx,

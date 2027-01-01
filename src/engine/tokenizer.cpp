@@ -1385,26 +1385,61 @@ std::vector<int32_t> Qwen4Tokenizer::apply_chat_template(
         }
 
         size_t start_i = has_leading_sys ? 1 : 0;
+        std::vector<std::string> last_asst_tc_ids;
         for (size_t i = start_i; i < messages.size(); ++i) {
             const auto& m = messages[i];
             if (m.role == "system" || m.role == "developer") {
                 if (ds_system_id_ >= 0) out.push_back(ds_system_id_);
                 push_text(m.content, false);
-            } else if (m.role == "user") {
-                if (ds_user_id_ >= 0) out.push_back(ds_user_id_);
-                // Preserve exact <｜deepseek_image｜> placeholder tokens while sanitizing all other special tokens
-                const std::string img_tag = "<｜deepseek_image｜>";
-                size_t p = 0;
-                while (p < m.content.size()) {
-                    size_t f = m.content.find(img_tag, p);
-                    if (f == std::string::npos) { push_text(m.content.substr(p), false); break; }
-                    if (f > p) push_text(m.content.substr(p, f - p), false);
-                    out.push_back(ds_image_id_);
-                    p = f + img_tag.size();
+            } else if (m.role == "user" || m.role == "tool") {
+                // Match chat_template.jinja: merge consecutive user/tool messages into ONE <｜User｜> turn
+                // joined by "\n\n", ordering tool results to match the preceding assistant's tool_calls IDs.
+                size_t j = i;
+                while (j + 1 < messages.size() && (messages[j + 1].role == "user" || messages[j + 1].role == "tool")) {
+                    ++j;
                 }
-            } else if (m.role == "tool") {
                 if (ds_user_id_ >= 0) out.push_back(ds_user_id_);
-                push_text("<tool_result>" + m.content + "</tool_result>", false);
+
+                // Collect & reorder tool results in this contiguous block if >1
+                std::vector<size_t> tool_idxs;
+                for (size_t k = i; k <= j; ++k) {
+                    if (messages[k].role == "tool") tool_idxs.push_back(k);
+                }
+                std::vector<size_t> sorted_tools = tool_idxs;
+                if (sorted_tools.size() > 1 && !last_asst_tc_ids.empty()) {
+                    auto order_of = [&](size_t idx) -> size_t {
+                        const std::string& cid = messages[idx].tool_call_id;
+                        if (!cid.empty()) {
+                            for (size_t ti = 0; ti < last_asst_tc_ids.size(); ++ti) {
+                                if (last_asst_tc_ids[ti] == cid) return ti;
+                            }
+                        }
+                        return 0;
+                    };
+                    std::stable_sort(sorted_tools.begin(), sorted_tools.end(),
+                                     [&](size_t a, size_t b) { return order_of(a) < order_of(b); });
+                }
+
+                size_t t_cursor = 0;
+                const std::string img_tag = "<｜deepseek_image｜>";
+                for (size_t k = i; k <= j; ++k) {
+                    if (k > i) push_text("\n\n", false);
+                    if (messages[k].role == "tool") {
+                        const auto& tm = messages[sorted_tools[t_cursor++]];
+                        push_text("<tool_result>" + tm.content + "</tool_result>", false);
+                    } else {
+                        const auto& um = messages[k];
+                        size_t p = 0;
+                        while (p < um.content.size()) {
+                            size_t f = um.content.find(img_tag, p);
+                            if (f == std::string::npos) { push_text(um.content.substr(p), false); break; }
+                            if (f > p) push_text(um.content.substr(p, f - p), false);
+                            out.push_back(ds_image_id_);
+                            p = f + img_tag.size();
+                        }
+                    }
+                }
+                i = j;
             } else if (m.role == "assistant") {
                 if (ds_assistant_id_ >= 0) out.push_back(ds_assistant_id_);
                 bool keep_think = thinking && (!effective_drop || static_cast<int>(i) > last_user);
@@ -1416,9 +1451,11 @@ std::vector<int32_t> Qwen4Tokenizer::apply_chat_template(
                     if (ds_think_end_id_ >= 0) out.push_back(ds_think_end_id_);
                 }
                 push_text(m.content, false);
+                last_asst_tc_ids.clear();
                 if (!m.tool_calls.empty()) {
                     std::string dsml = "\n\n<｜DSML｜ calls>\n";
                     for (const auto& tc : m.tool_calls) {
+                        last_asst_tc_ids.push_back(tc.id);
                         dsml += "<｜DSML｜ invoke name=\"" + tc.name + "\">\n";
                         Json args_obj;
                         if (!tc.arguments_json.empty() && Json::try_parse(tc.arguments_json, args_obj) && args_obj.is_object()) {
@@ -2235,63 +2272,69 @@ ParsedAssistantResponse Qwen4Tokenizer::parse_assistant_response(
         body = body.substr(close_think + 8);
     }
 
-    // 2. Extract DeepSeek-V4.1 <｜DSML｜ calls> blocks if present
+    // 2. Extract DeepSeek-V4.1 <｜DSML｜ calls> blocks if present (supports 1 or multiple blocks)
     const std::string kDsmlOpen = "<｜DSML｜ calls>";
     const std::string kDsmlClose = "</｜DSML｜ calls>";
     size_t dsml_pos = body.find(kDsmlOpen);
     if (is_deepseek_v4_ && dsml_pos != std::string::npos) {
         res.content = trim_ws(body.substr(0, dsml_pos));
-        size_t dsml_end = body.find(kDsmlClose, dsml_pos + kDsmlOpen.size());
-        std::string calls_blk = (dsml_end != std::string::npos)
-            ? body.substr(dsml_pos + kDsmlOpen.size(), dsml_end - (dsml_pos + kDsmlOpen.size()))
-            : body.substr(dsml_pos + kDsmlOpen.size());
         const std::string kInvOpen  = "<｜DSML｜ invoke name=\"";
         const std::string kInvClose = "</｜DSML｜ invoke>";
         const std::string kParOpen  = "<｜DSML｜ parameter name=\"";
         const std::string kParClose = "</｜DSML｜ parameter>";
-        size_t iscan = 0;
         int call_idx = 0;
-        while (iscan < calls_blk.size()) {
-            size_t i0 = calls_blk.find(kInvOpen, iscan);
-            if (i0 == std::string::npos) break;
-            size_t n_start = i0 + kInvOpen.size();
-            size_t n_end = calls_blk.find('"', n_start);
-            if (n_end == std::string::npos) break;
-            std::string fn_name = calls_blk.substr(n_start, n_end - n_start);
-            size_t gt = calls_blk.find('>', n_end);
-            if (gt == std::string::npos) break;
-            size_t ic = calls_blk.find(kInvClose, gt + 1);
-            std::string ibody = (ic != std::string::npos) ? calls_blk.substr(gt + 1, ic - (gt + 1)) : calls_blk.substr(gt + 1);
-            iscan = (ic != std::string::npos) ? (ic + kInvClose.size()) : calls_blk.size();
+        size_t bscan = dsml_pos;
+        while (bscan < body.size()) {
+            size_t b0 = body.find(kDsmlOpen, bscan);
+            if (b0 == std::string::npos) break;
+            size_t dsml_end = body.find(kDsmlClose, b0 + kDsmlOpen.size());
+            std::string calls_blk = (dsml_end != std::string::npos)
+                ? body.substr(b0 + kDsmlOpen.size(), dsml_end - (b0 + kDsmlOpen.size()))
+                : body.substr(b0 + kDsmlOpen.size());
+            bscan = (dsml_end != std::string::npos) ? (dsml_end + kDsmlClose.size()) : body.size();
+            size_t iscan = 0;
+            while (iscan < calls_blk.size()) {
+                size_t i0 = calls_blk.find(kInvOpen, iscan);
+                if (i0 == std::string::npos) break;
+                size_t n_start = i0 + kInvOpen.size();
+                size_t n_end = calls_blk.find('"', n_start);
+                if (n_end == std::string::npos) break;
+                std::string fn_name = calls_blk.substr(n_start, n_end - n_start);
+                size_t gt = calls_blk.find('>', n_end);
+                if (gt == std::string::npos) break;
+                size_t ic = calls_blk.find(kInvClose, gt + 1);
+                std::string ibody = (ic != std::string::npos) ? calls_blk.substr(gt + 1, ic - (gt + 1)) : calls_blk.substr(gt + 1);
+                iscan = (ic != std::string::npos) ? (ic + kInvClose.size()) : calls_blk.size();
 
-            Json args = Json::object();
-            size_t pscan = 0;
-            while (pscan < ibody.size()) {
-                size_t p0 = ibody.find(kParOpen, pscan);
-                if (p0 == std::string::npos) break;
-                size_t pn0 = p0 + kParOpen.size();
-                size_t pn1 = ibody.find('"', pn0);
-                if (pn1 == std::string::npos) break;
-                std::string pname = ibody.substr(pn0, pn1 - pn0);
-                size_t pgt = ibody.find('>', pn1);
-                if (pgt == std::string::npos) break;
-                std::string attrs = ibody.substr(pn1, pgt - pn1);
-                bool is_str_attr = (attrs.find("string=\"false\"") == std::string::npos);
-                size_t pc = ibody.find(kParClose, pgt + 1);
-                if (pc == std::string::npos) break;
-                std::string raw_v = ibody.substr(pgt + 1, pc - (pgt + 1));
-                pscan = pc + kParClose.size();
-                if (!is_str_attr) {
-                    Json pv;
-                    if (Json::try_parse(raw_v, pv)) { args.set(pname, std::move(pv)); continue; }
+                Json args = Json::object();
+                size_t pscan = 0;
+                while (pscan < ibody.size()) {
+                    size_t p0 = ibody.find(kParOpen, pscan);
+                    if (p0 == std::string::npos) break;
+                    size_t pn0 = p0 + kParOpen.size();
+                    size_t pn1 = ibody.find('"', pn0);
+                    if (pn1 == std::string::npos) break;
+                    std::string pname = ibody.substr(pn0, pn1 - pn0);
+                    size_t pgt = ibody.find('>', pn1);
+                    if (pgt == std::string::npos) break;
+                    std::string attrs = ibody.substr(pn1, pgt - pn1);
+                    bool is_str_attr = (attrs.find("string=\"false\"") == std::string::npos);
+                    size_t pc = ibody.find(kParClose, pgt + 1);
+                    if (pc == std::string::npos) break;
+                    std::string raw_v = ibody.substr(pgt + 1, pc - (pgt + 1));
+                    pscan = pc + kParClose.size();
+                    if (!is_str_attr) {
+                        Json pv;
+                        if (Json::try_parse(raw_v, pv)) { args.set(pname, std::move(pv)); continue; }
+                    }
+                    args.set(pname, Json(raw_v));
                 }
-                args.set(pname, Json(raw_v));
+                ToolCall tc;
+                tc.id = "call_roq_" + std::to_string(++call_idx);
+                tc.name = fn_name;
+                tc.arguments_json = args.dump();
+                res.tool_calls.push_back(std::move(tc));
             }
-            ToolCall tc;
-            tc.id = "call_roq_" + std::to_string(++call_idx);
-            tc.name = fn_name;
-            tc.arguments_json = args.dump();
-            res.tool_calls.push_back(std::move(tc));
         }
         return res;
     }

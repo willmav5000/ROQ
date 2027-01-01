@@ -8,6 +8,7 @@
 #include "roq/engine_common.h"
 #include "roq/format.h"
 #include "roq/kernels.h"
+#include "roq/lora.h"
 #include "roq/model_registry.h"
 #include "roq/multimodal_vision.h"
 #include "roq/runtime.h"
@@ -312,6 +313,13 @@ public:
     double vram_used_gb() const override;
     double estimate_kv_vram_gb(int target_ctx, KVCodec kvc) const override;
 
+    int load_lora_adapter(const std::string& name, const std::string& adapter_path,
+                          float default_scale = 1.0f) override;
+    bool set_active_lora(const std::string& name, float scale_mul = 1.0f) override;
+    std::string active_lora_name() const override { return lora_reg_.active_name(); }
+    std::vector<std::string> loaded_lora_names() const override { return lora_reg_.loaded_names(); }
+    double lora_vram_gb() const override { return lora_reg_.total_vram_gb(); }
+
     std::unique_ptr<ISequenceState> create_sequence_state(int max_ctx = -1,
                                                           KVCodec kvc = KVCodec::FP8) override;
 
@@ -370,6 +378,7 @@ private:
     DualR9700Comm comm_;
     DualRankRunner rank_runner_;
     DeepSeekV4VisionEncoder vision_;
+    LoraRegistry lora_reg_;
 
     // Transient per-chunk multimodal injection state (active ONLY during multimodal prefill)
     const float*   mm_vis_embeds_[2]  = {nullptr, nullptr};

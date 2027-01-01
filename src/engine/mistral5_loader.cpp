@@ -2422,6 +2422,7 @@ bool Mistral5Engine::attach_vision_from_dir(const std::string& model_dir) {
 void Mistral5Engine::free_all() {
     if (!loaded_) return;
     destroy_decode_graphs();
+    lora_reg_.clear_all();
     vision_.free_all();
     if (pp_size_ > 1) {
         pp_comm_.destroy();
@@ -2470,7 +2471,232 @@ double Mistral5Engine::vram_used_gb() const {
     size_t tot = vision_.vram_bytes();
     const int n_ranks = active_ranks();
     for (int r = 0; r < n_ranks; ++r) tot += ranks_[r].vram_bytes;
-    return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+    return static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0) + lora_reg_.total_vram_gb();
+}
+
+int Mistral5Engine::load_lora_adapter(const std::string& name, const std::string& adapter_path, float default_scale) {
+    LoraAdapterHost host;
+    host.load(adapter_path);
+
+    LoraRegistry::Adapter ad;
+    ad.name = name;
+    ad.path = adapter_path;
+    ad.default_scale = default_scale;
+    ad.max_rank = host.max_rank();
+    ad.total_adapter_modules = static_cast<int>(host.num_projections());
+
+    int matched_logical = 0;
+    const int n_ranks = active_ranks();
+    const int head_r = head_rank();
+
+    // LM Head (on head_r in PP mode, sharded across TP ranks in TP mode)
+    if (const auto* p_lm = host.find_any({"output", "lm_head"})) {
+        ++matched_logical;
+        if (pp_size_ > 1) {
+            LoraSlot s = LoraRegistry::upload_col_split(*p_lm, ranks_[head_r].vocab_start, ranks_[head_r].vocab_count, head_r);
+            ad.vram_bytes += s.vram_bytes;
+            ad.bindings.push_back({&ranks_[head_r].lm_head, s});
+        } else {
+            for (int r = 0; r < tp_size_; ++r) {
+                LoraSlot s = LoraRegistry::upload_col_split(*p_lm, ranks_[r].vocab_start, ranks_[r].vocab_count, r);
+                ad.vram_bytes += s.vram_bytes;
+                ad.bindings.push_back({&ranks_[r].lm_head, s});
+            }
+        }
+    }
+
+    const int n_blks = static_cast<int>(cfg_.blocks.size());
+    for (int l = 0; l < n_blks; ++l) {
+        const auto& bspec = cfg_.blocks[l];
+        std::string mpfx = "layers." + std::to_string(bspec.mixer_sub) + ".";
+        std::string fpfx = "layers." + std::to_string(bspec.ffn_sub) + ".";
+
+        // Collect all ranks that own block l (all tp_size_ ranks in TP mode; single stage in PP mode)
+        std::vector<int> owners;
+        if (pp_size_ > 1) {
+            if (l < static_cast<int>(block_to_stage_.size())) owners.push_back(block_to_stage_[l]);
+        } else {
+            for (int r = 0; r < n_ranks; ++r) owners.push_back(r);
+        }
+        if (owners.empty()) continue;
+
+        auto bind_col_blk = [&](const LoraProjection* p, auto getter) {
+            if (!p) return;
+            ++matched_logical;
+            for (int r : owners) {
+                DeviceMatrix* dm = getter(ranks_[r].blocks[l]);
+                if (!dm || !dm->d_ptr) continue;
+                int local_r = dm->rows;
+                int row0 = (pp_size_ > 1) ? 0 : (r * local_r);
+                LoraSlot s = LoraRegistry::upload_col_split(*p, row0, local_r, r);
+                ad.vram_bytes += s.vram_bytes;
+                ad.bindings.push_back({dm, s});
+            }
+        };
+        auto bind_row_blk = [&](const LoraProjection* p, auto getter) {
+            if (!p) return;
+            ++matched_logical;
+            for (int r : owners) {
+                DeviceMatrix* dm = getter(ranks_[r].blocks[l]);
+                if (!dm || !dm->d_ptr) continue;
+                int local_c = dm->cols;
+                int col0 = (pp_size_ > 1) ? 0 : (r * local_c);
+                LoraSlot s = LoraRegistry::upload_row_split(*p, col0, local_c, r);
+                ad.vram_bytes += s.vram_bytes;
+                ad.bindings.push_back({dm, s});
+            }
+        };
+        auto bind_full_blk = [&](const LoraProjection* p, auto getter) {
+            if (!p) return;
+            ++matched_logical;
+            for (int r : owners) {
+                DeviceMatrix* dm = getter(ranks_[r].blocks[l]);
+                if (!dm || !dm->d_ptr) continue;
+                LoraSlot s = LoraRegistry::upload_full(*p, r);
+                ad.vram_bytes += s.vram_bytes;
+                ad.bindings.push_back({dm, s});
+            }
+        };
+
+        if (bspec.mixer == M5MixerKind::GDP) {
+            const auto* pqkvg = host.find_any({mpfx + "attention.wqkvg", mpfx + "self_attn.qkvg_proj"});
+            if (pqkvg) {
+                bind_col_blk(pqkvg, [](M5BlockWeightsGPU& b) { return &b.gdp.qkvg_fused; });
+            } else {
+                const auto* pq = host.find_any({mpfx + "attention.wq", mpfx + "self_attn.q_proj"});
+                const auto* pk = host.find_any({mpfx + "attention.wk", mpfx + "self_attn.k_proj"});
+                const auto* pv = host.find_any({mpfx + "attention.wv", mpfx + "self_attn.v_proj"});
+                const auto* pg = host.find_any({mpfx + "attention.wo_gate", mpfx + "attention.wg",
+                                                mpfx + "self_attn.g_proj", mpfx + "self_attn.gate_proj"});
+                const auto* pd = host.find_any({mpfx + "attention.w_decay"});
+                const auto* pb = host.find_any({mpfx + "attention.w_beta"});
+                if (pq || pk || pv || pg || pd || pb) {
+                    if (pq) ++matched_logical;
+                    if (pk) ++matched_logical;
+                    if (pv) ++matched_logical;
+                    if (pg) ++matched_logical;
+                    if (pd) ++matched_logical;
+                    if (pb) ++matched_logical;
+                    const int local_h = cfg_.gdp_heads / tp_size_;
+                    const int q_loc = local_h * cfg_.gdp_qk_head_dim;
+                    const int k_loc = local_h * cfg_.gdp_householder * cfg_.gdp_qk_head_dim;
+                    const int v_loc = local_h * cfg_.gdp_householder * cfg_.gdp_v_head_dim;
+                    const int g_loc = local_h * cfg_.gdp_v_head_dim;
+                    const int d_loc = local_h;
+                    const int b_loc = local_h * cfg_.gdp_householder;
+                    for (int r : owners) {
+                        int rk = (pp_size_ > 1) ? 0 : r;
+                        auto& gdp = ranks_[r].blocks[l].gdp;
+                        if (gdp.db_fused.d_ptr != nullptr) {
+                            if (pq || pk || pv || pg) {
+                                LoraSlot s = LoraRegistry::upload_segments_col_split(
+                                    {pq, pk, pv, pg},
+                                    {rk * q_loc, rk * k_loc, rk * v_loc, rk * g_loc},
+                                    {q_loc, k_loc, v_loc, g_loc}, r);
+                                if (s.d_A) {
+                                    ad.vram_bytes += s.vram_bytes;
+                                    ad.bindings.push_back({&gdp.qkvg_fused, s});
+                                }
+                            }
+                            if (pd || pb) {
+                                LoraSlot s = LoraRegistry::upload_segments_col_split(
+                                    {pd, pb}, {rk * d_loc, rk * b_loc}, {d_loc, b_loc}, r);
+                                if (s.d_A) {
+                                    ad.vram_bytes += s.vram_bytes;
+                                    ad.bindings.push_back({&gdp.db_fused, s});
+                                }
+                            }
+                        } else {
+                            LoraSlot s = LoraRegistry::upload_segments_col_split(
+                                {pq, pk, pv, pg, pd, pb},
+                                {rk * q_loc, rk * k_loc, rk * v_loc, rk * g_loc, rk * d_loc, rk * b_loc},
+                                {q_loc, k_loc, v_loc, g_loc, d_loc, b_loc}, r);
+                            if (s.d_A) {
+                                ad.vram_bytes += s.vram_bytes;
+                                ad.bindings.push_back({&gdp.qkvg_fused, s});
+                            }
+                        }
+                    }
+                }
+            }
+            bind_row_blk(host.find_any({mpfx + "attention.wo", mpfx + "self_attn.o_proj"}),
+                         [](M5BlockWeightsGPU& b) { return &b.gdp.wo; });
+        } else {
+            const auto* pqkv = host.find_any({mpfx + "attention.wqkv", mpfx + "self_attn.qkv_proj"});
+            if (pqkv) {
+                bind_col_blk(pqkv, [](M5BlockWeightsGPU& b) { return &b.dsa.qkv_fused; });
+            } else {
+                const auto* pq = host.find_any({mpfx + "attention.wq", mpfx + "self_attn.q_proj"});
+                const auto* pk = host.find_any({mpfx + "attention.wk", mpfx + "self_attn.k_proj"});
+                const auto* pv = host.find_any({mpfx + "attention.wv", mpfx + "self_attn.v_proj"});
+                const auto* pix = host.find_any({mpfx + "attention.indexer.wk"});
+                if (pq || pk || pv || pix) {
+                    if (pq) ++matched_logical;
+                    if (pk) ++matched_logical;
+                    if (pv) ++matched_logical;
+                    if (pix) ++matched_logical;
+                    const int q_loc  = (cfg_.n_heads / tp_size_) * cfg_.head_dim;
+                    const int kv_loc = cfg_.dsa_kv_dim(); // MQA (n_kv_heads=1) replicated on each TP rank
+                    for (int r : owners) {
+                        int rk = (pp_size_ > 1) ? 0 : r;
+                        auto& dsa = ranks_[r].blocks[l].dsa;
+                        std::vector<const LoraProjection*> segs = {pq, pk, pv};
+                        std::vector<int> r0s = {rk * q_loc, 0, 0};
+                        std::vector<int> lrs = {q_loc, kv_loc, kv_loc};
+                        if (dsa.has_indexer) {
+                            segs.push_back(pix);
+                            r0s.push_back(0);
+                            lrs.push_back(cfg_.ix_dim);
+                        }
+                        LoraSlot s = LoraRegistry::upload_segments_col_split(segs, r0s, lrs, r);
+                        if (s.d_A) {
+                            ad.vram_bytes += s.vram_bytes;
+                            ad.bindings.push_back({&dsa.qkv_fused, s});
+                        }
+                    }
+                }
+            }
+            bind_row_blk(host.find_any({mpfx + "attention.wo", mpfx + "self_attn.o_proj"}),
+                         [](M5BlockWeightsGPU& b) { return &b.dsa.wo; });
+        }
+
+        if (bspec.ffn == M5FfnKind::DENSE) {
+            bind_col_blk(host.find_any({fpfx + "feed_forward.w1", fpfx + "mlp.w1", fpfx + "mlp.up_proj"}),
+                         [](M5BlockWeightsGPU& b) { return &b.dense.w1; });
+            bind_row_blk(host.find_any({fpfx + "feed_forward.w2", fpfx + "mlp.w2", fpfx + "mlp.down_proj"}),
+                         [](M5BlockWeightsGPU& b) { return &b.dense.w2; });
+        } else if (bspec.ffn == M5FfnKind::MOE) {
+            bind_full_blk(host.find_any({fpfx + "feed_forward.gate", fpfx + "mlp.gate"}),
+                          [](M5BlockWeightsGPU& b) { return &b.moe.gate; });
+            bind_full_blk(host.find_any({fpfx + "feed_forward.down_proj", fpfx + "mlp.down_proj"}),
+                          [](M5BlockWeightsGPU& b) { return &b.moe.down_proj; });
+            bind_full_blk(host.find_any({fpfx + "feed_forward.up_proj", fpfx + "mlp.up_proj"}),
+                          [](M5BlockWeightsGPU& b) { return &b.moe.up_proj; });
+            bind_col_blk(host.find_any({fpfx + "feed_forward.shared_experts.w1", fpfx + "mlp.shared_experts.w1"}),
+                         [](M5BlockWeightsGPU& b) { return &b.moe.shared_w1; });
+            bind_row_blk(host.find_any({fpfx + "feed_forward.shared_experts.w2", fpfx + "mlp.shared_experts.w2"}),
+                         [](M5BlockWeightsGPU& b) { return &b.moe.shared_w2; });
+        }
+    }
+
+    ad.matched_modules = matched_logical;
+    const double mb = static_cast<double>(ad.vram_bytes) / (1024.0 * 1024.0);
+    const int tot_mods = ad.total_adapter_modules;
+    const int max_r = ad.max_rank;
+    lora_reg_.register_adapter(std::move(ad));
+    printf("[Mistral5][LoRA] Loaded '%s' from %s (%d/%d modules matched, max_rank=%d, %.1f MB VRAM across %s=%d)\n",
+           name.c_str(), adapter_path.c_str(), matched_logical, tot_mods, max_r, mb,
+           pp_size_ > 1 ? "PP" : "TP", pp_size_ > 1 ? pp_size_ : tp_size_);
+    return matched_logical;
+}
+
+bool Mistral5Engine::set_active_lora(const std::string& name, float scale_mul) {
+    if (lora_reg_.active_name() == name && std::fabs(lora_reg_.active_scale() - scale_mul) < 1e-6f) {
+        return true;
+    }
+    if (!lora_reg_.set_active(name, scale_mul)) return false;
+    destroy_decode_graphs();
+    return true;
 }
 
 std::unique_ptr<ISequenceState> Mistral5Engine::create_sequence_state(int max_ctx, KVCodec kvc) {

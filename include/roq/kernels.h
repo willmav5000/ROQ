@@ -12,6 +12,8 @@
 
 namespace roq {
 
+struct LoraSlot;
+
 // Device-resident universal VQ codebooks (uploaded once per GPU, loaded into 1-2KB LDS)
 struct DeviceCodebooks {
     __half* d_cb_4d_256 = nullptr;      // [256, 4] FP16 (2048 B)
@@ -336,7 +338,8 @@ void launch_roq_moe_forward(const float* x_rot,            // [T, K] (FWHT-128 r
                             uint32_t shared_gu_seed = 0, uint32_t shared_dn_seed = 0,
                             const float* shared_gate_logit = nullptr,
                             bool is_soa = false,
-                            int32_t* d_dedup = nullptr);
+                            int32_t* d_dedup = nullptr,
+                            const LoraSlot* down_lora = nullptr);
 
 // ============================================================================
 // 5. Qwen4 Hyper-Connections (src/kernels/qwen4_hc_fused.hip)

@@ -28,7 +28,7 @@ cmake -B build -S . -G Ninja \
 cmake --build build -j$(nproc)
 ```
 
-### Run All Unit Tests (14 CTest Suites)
+### Run All Unit Tests (15 CTest Suites)
 ```bash
 ctest --test-dir build --output-on-failure
 ```
@@ -50,12 +50,12 @@ Compile `.hip` to `.o` with `-c` first, then link `.o` + `build/libroq_*.a` with
 
 | Path | Responsibility |
 |---|---|
-| `include/roq/` | Public headers: `.roq` container (`format.h`), fast weight loader (`fast_io.h`), codecs (`codecs.h`, `ft_codecs.h`), `ModelRegistry` (`model_registry.h`), per-arch config/kernels/runtime headers, media (`media.h`), JSON (`json.h`) |
-| `src/common/` | `.roq` I/O, `io_uring`/`O_DIRECT`/`cachestat` fast loader (`fast_io.cpp`), SafeTensors mmap reader, universal/QT-v2 codebooks, per-arch config parsers |
-| `src/kernels/` | All AMD `gfx1201` HIP kernels: `roq_ft_kernels.hip` (ROQ v4 trellis GEMV/WMMA/MoE), `roq_gemv_decode.hip` (ROQ v3 GEMV + `bf16_linear_wmma_kernel`), `roq_gemm_wmma.hip`, `roq_moe_fused.hip`, `fwht_wave32.hip`, `p2p_allreduce.hip` (`DualR9700Comm`), `multimodal_vision.hip`, plus per-arch `*_ops.hip` |
+| `include/roq/` | Public headers: `.roq` container (`format.h`), fast weight loader (`fast_io.h`), codecs (`codecs.h`, `ft_codecs.h`), PEFT/3D-MoE LoRA (`lora.h`), `ModelRegistry` (`model_registry.h`), per-arch config/kernels/runtime headers, media (`media.h`), JSON (`json.h`) |
+| `src/common/` | `.roq` I/O, `io_uring`/`O_DIRECT`/`cachestat` fast loader (`fast_io.cpp`), PEFT LoRA loader & GPU registry (`lora_loader.cpp`), SafeTensors mmap reader, universal/QT-v2 codebooks, per-arch config parsers |
+| `src/kernels/` | All AMD `gfx1201` HIP kernels: `roq_ft_kernels.hip` (ROQ v4 trellis GEMV/WMMA/MoE), `roq_lora.hip` (Wave32 decode + Split-K BF16 WMMA + 3D MoE LoRA), `roq_gemv_decode.hip` (ROQ v3 GEMV + `bf16_linear_wmma_kernel`), `roq_gemm_wmma.hip`, `roq_moe_fused.hip`, `fwht_wave32.hip`, `p2p_allreduce.hip` (`DualR9700Comm`), `multimodal_vision.hip`, plus per-arch `*_ops.hip` |
 | `src/quantizer/` | Multi-GPU quantizers, Wave32 trellis/LDLQ/lattice encoders, MCKP bit allocator, Hessian/KL calibrator (`roq-calib`) |
 | `src/engine/` | `ModelRegistry`, all 8 model loaders & executors, tokenizers (BPE / Tekken v15 / `o200k_base`), `media_codec.cpp`, multimodal vision/audio, `roq-cli`, `roq-serve` |
-| `tests/` | 14 GPU/CPU unit tests covering codecs, fast I/O (`test_fast_io`), P2P AllReduce, media, multimodal vision, registry, and every architecture's kernels |
+| `tests/` | 15 GPU/CPU unit tests covering codecs, fast I/O (`test_fast_io`), LoRA/3D-MoE LoRA (`test_lora`), P2P AllReduce, media, multimodal vision, registry, and every architecture's kernels |
 | `scripts/` | Portable `roq-serve` launcher scripts (resolve repo root dynamically via `BASH_SOURCE`; zero hardcoded paths) |
 | `benchmarks/` | Full per-model benchmark reports, raw logs, per-task JSONs, and SVG charts |
 | `third_party/` | Vendored third-party headers (`stb_image.h` — MIT / Public Domain; **do not alter its license header**) |
