@@ -2404,7 +2404,11 @@ void Mistral5Engine::load_roq_impl(const std::string& roq_path, int tp_size, int
         comm_.init(static_cast<size_t>(max_prefill_chunk_) * H);
         runner_.start();
     }
-    vision_.load_from_roq(rd, 0);
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        printf("[Mistral5Vision] Skipped (ROQ_SKIP_VISION=1, text-only mode)\n");
+    } else {
+        vision_.load_from_roq(rd, 0);
+    }
     loaded_ = true;
 }
 

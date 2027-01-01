@@ -33,10 +33,9 @@ __device__ __forceinline__ uint16_t hy4_f32_to_bf16(float x) {
 
 __device__ __forceinline__ float2 hy4_fp8x2_to_f32x2(uint16_t packed2) {
 #if defined(__gfx1201__) || defined(__GFX12__)
-    uint32_t src = static_cast<uint32_t>(packed2);
-    float2 out;
-    asm volatile("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(out) : "v"(src));
-    return out;
+    const uint32_t src = static_cast<uint32_t>(packed2) << 16;
+    const auto r = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(src), true);
+    return make_float2(r[0], r[1]);
 #else
     uint8_t lo = static_cast<uint8_t>(packed2 & 0xFFu);
     uint8_t hi = static_cast<uint8_t>((packed2 >> 8) & 0xFFu);

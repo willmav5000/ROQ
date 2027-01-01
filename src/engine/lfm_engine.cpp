@@ -860,7 +860,8 @@ void LfmEngine::load_roq(const std::string& roq_path, int tp_size,
     }
 
     // Load bundled multimodal towers from .roq if packed
-    if ((rd.header().flags & ROQ_FLAG_HAS_VISION) && cfg_.vision.present) {
+    const bool skip_vis = (std::getenv("ROQ_SKIP_VISION") && std::getenv("ROQ_SKIP_VISION")[0] == '1');
+    if (!skip_vis && (rd.header().flags & ROQ_FLAG_HAS_VISION) && cfg_.vision.present) {
         if (cfg_.vision.is_lfm3_vl && rd.find_tensor("model.vision_tower.patchifier.weight")) {
             lfm3_vision_.load_from_roq(rd, cfg_.vision, 0);
             printf("[%s] Vision Tower (LFM3-VL ROQ-FP8M) loaded (%.2f GB VRAM)\n", cfg_.model_name.c_str(), lfm3_vision_.vram_gb());

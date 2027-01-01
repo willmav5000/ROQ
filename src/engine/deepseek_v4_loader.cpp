@@ -1207,7 +1207,11 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
     }
     const char* env_g = std::getenv("ROQ_GRAPH");
     graph_enabled_ = (!env_g || std::strcmp(env_g, "0") != 0);
-    vision_.load_from_roq(rr, 0);
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        fprintf(stderr, "[DeepSeekV4Vision] Skipped (ROQ_SKIP_VISION=1, text-only mode)\n");
+    } else {
+        vision_.load_from_roq(rr, 0);
+    }
 }
 
 bool DeepSeekV4Engine::attach_vision_from_dir(const std::string& model_dir) {

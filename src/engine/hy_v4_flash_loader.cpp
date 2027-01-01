@@ -1448,6 +1448,7 @@ bool HyV4FlashEngine::load_dfly_from_roq() {
     } else {
         load_rank(0);
     }
+    for (int r = 0; r < tp_size_; ++r) roq_ft_release_scratch_cache(r);
     has_mtp_ = true;
     printf("[Hy4DFly] Loaded %dL DFly2.1 speculative draft model from .roq (block=%d, k=%d, LC=%s)\n",
            n_dfly, cfg_.dfly_block_size, cfg_.dfly_num_spec_tokens(),
@@ -1663,6 +1664,7 @@ bool HyV4FlashEngine::load_dfly_from_safetensors(const SafeTensorsDir& st, bool 
     } else {
         load_rank(0);
     }
+    for (int r = 0; r < tp_size_; ++r) roq_ft_release_scratch_cache(r);
     has_mtp_ = true;
     printf("[Hy4DFly] Attached %dL %s DFly2.1 speculative draft model (block=%d, k=%d, LC=%s, VRAM=+%.2f GB)\n",
            n_dfly, quantize_ft ? "ROQ-PLAIN8" : "BF16",
@@ -2319,7 +2321,11 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
     }
 
     // 3. Load embedded 27L ViT and DFly2.1 speculative draft model if present in .roq
-    vision_.load_from_roq(*roq_reader_, cfg_, 0);
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        printf("[Hy4Vision] Skipped (ROQ_SKIP_VISION=1, text-only mode)\n");
+    } else {
+        vision_.load_from_roq(*roq_reader_, cfg_, 0);
+    }
     load_dfly_from_roq();
     loaded_ = true;
 
