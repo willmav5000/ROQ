@@ -104,6 +104,7 @@ public:
         return 0;
     }
     // Save a lightweight host-RAM recurrent checkpoint at current cur_pos (0 VRAM) for partial-prefix reuse
+    virtual bool needs_prefill_checkpoint() const { return false; }
     virtual void save_checkpoint() {}
 
     // Used by 256K -> 1M context stress tests to populate KV/indexer state cleanly

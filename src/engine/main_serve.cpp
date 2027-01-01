@@ -1693,7 +1693,7 @@ int main(int argc, char** argv) {
                                 engine->prefill_for_spec(suffix, *req->state, logits, cp_rel);
                                 deferred_cp = (cp_rel < 0);
                                 req->mtp_used = true;
-                            } else if (cp < P) {
+                            } else if (cp < P && req->state->needs_prefill_checkpoint()) {
                                 std::vector<int32_t> p1(req->prompt_ids.begin() + cached_len, req->prompt_ids.begin() + cp);
                                 engine->forward(p1, *req->state, logits, false);
                                 if (!engine->is_cancelled() && !logits.empty()) {
