@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace roq {
@@ -80,13 +81,28 @@ __device__ __forceinline__ float mg_fp8_to_f32(uint8_t b) {
 
 __device__ __forceinline__ float2 mg_fp8x2_to_f32x2(uint16_t packed2) {
 #if defined(__gfx1201__) || defined(__GFX12__)
-    uint32_t src = static_cast<uint32_t>(packed2);
+    // Use word_sel=true (e64/op_sel high-word form): v_cvt_pk_f32_fp8_e32 can only encode
+    // src VGPRs v0..v127 and fails assembly at >128 VGPR pressure on gfx12 (llvm#224032).
+    // e64 assembles across the full v0..v255 range with bit-identical OCP-E4M3FN->FP32 semantics.
+    const uint32_t src = static_cast<uint32_t>(packed2) << 16;
+    const auto r = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(src), true);
     float2 out;
-    asm volatile("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(out) : "v"(src));
+    out.x = r[0];
+    out.y = r[1];
     return out;
 #else
     return make_float2(mg_fp8_to_f32(packed2 & 0xFFu), mg_fp8_to_f32((packed2 >> 8) & 0xFFu));
 #endif
+}
+
+// 16-byte-aligned LDS load of 8 contiguous __bf16 into a vector (single ds_read_b128)
+__device__ __forceinline__ mg_bf16x8_t mg_lds_bf16x8(const __bf16* __restrict__ p) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __bf16* h = reinterpret_cast<const __bf16*>(&raw);
+    mg_bf16x8_t v;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = h[i];
+    return v;
 }
 
 // Collaborative load of 8 contiguous dims from a 128-dim KV head into float dst[8] (coalesced 8B/16B loads + hw FP8!)
@@ -1255,6 +1271,285 @@ void mg_gqa_prefill_wmma_kernel(const float* __restrict__ qkvg,
     }
 }
 
+// 6E. Token-Major GQA-16 Grouped BF16->FP32 WMMA FlashAttention-2 Prefill
+//     Grid: (local_kv, ceil(T / 4)), Block: 128 (4 waves = 4 Q-tokens x 16 Q-heads = 64 rows)
+//     Stages KV once per 16-head group, keeps Q resident in VGPRs, uses uint4 LDS fragment loads,
+//     and preserves exact bit-parity with mg_gqa_prefill_wmma_kernel by replicating its 16-token-block
+//     KV tile boundaries (q_tok0 & ~15) and identical WMMA/softmax reduction order.
+//     Credit: contributed by sameoldfred.
+template <bool IS_FP8, bool IS_LOCAL, bool POW2_CAP>
+__global__ __launch_bounds__(128)
+void mg_gqa_prefill_grouped_wmma_kernel(const float* __restrict__ qkvg,
+                                        const uint8_t* __restrict__ k_data,
+                                        const uint8_t* __restrict__ v_data,
+                                        const __half* __restrict__ k_scale,
+                                        const __half* __restrict__ v_scale,
+                                        int kv_cap, int kv_mask, int sliding_window,
+                                        float* __restrict__ out,
+                                        int T, int pos_start, const int32_t* __restrict__ d_pos_ptr,
+                                        int local_q, int local_kv) {
+    const int g      = blockIdx.x;       // KV head group [0 .. local_kv - 1]
+    const int q_tok0 = blockIdx.y * 4;   // 4 consecutive Q-tokens per block
+    if (g >= local_kv || q_tok0 >= T) return;
+
+    const int tid       = threadIdx.x;
+    const int wid       = tid >> 5;      // 0..3 (token offset within 4-token block)
+    const int lane      = tid & 31;
+    const int lane_row  = lane & 15;     // 0..15 (local Q-head index within group)
+    const int lane_half = lane >> 4;     // 0..1  (8-elem K-half of 16x16x16 WMMA)
+    const int stride    = (local_q * 2 + local_kv * 2) * 128;
+
+    const int base_pos  = d_pos_ptr ? d_pos_ptr[0] : pos_start;
+    const int q_tok     = q_tok0 + wid;
+    const bool valid_q  = (q_tok < T);
+    const int q_pos     = base_pos + q_tok;
+
+    // Replicate mg_gqa_prefill_wmma_kernel's 16-token-block KV tile bounds for bit-exact
+    // online-softmax tile partitioning (crucial on SWA layers where blk_k_start is not 64-aligned).
+    const int q_tok16     = q_tok0 & ~15;
+    const int pos_first   = base_pos + q_tok16;
+    const int q_cnt16     = min(16, T - q_tok16);
+    const int blk_k_start = (IS_LOCAL && sliding_window > 0 && pos_first >= sliding_window)
+                            ? (pos_first - sliding_window + 1) : 0;
+    const int blk_k_end   = pos_first + q_cnt16;
+
+    // Stride 72 (__bf16) = 144 B = 9 * 16 B -> 16-byte aligned rows + odd-bank skew (~34.75 KB LDS)
+    __shared__ __bf16 sKV[64][72];
+    __shared__ float  sS[64][64];
+    __shared__ __bf16 sP[64][72];
+    __shared__ float  s_m[64];
+    __shared__ float  s_l[64];
+    __shared__ float  s_rescale[64];
+
+    // 1. Load Q[4 tokens x 16 heads, 128] * (1/sqrt(128)) into VGPR A-fragments (32 VGPRs/lane)
+    constexpr float ATTN_SCALE = 0.08838834764831845f;
+    mg_bf16x8_t q_frag[2][4];
+    if (valid_q) {
+        const int h_global = g * 16 + lane_row;
+        const float* qp_base = qkvg + static_cast<size_t>(q_tok) * stride + h_global * 128;
+        #pragma unroll
+        for (int dq = 0; dq < 2; ++dq) {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int kd = dq * 64 + ks * 16 + lane_half * 8;
+                const float4 v0 = *reinterpret_cast<const float4*>(qp_base + kd + 0);
+                const float4 v1 = *reinterpret_cast<const float4*>(qp_base + kd + 4);
+                q_frag[dq][ks][0] = static_cast<__bf16>(v0.x * ATTN_SCALE);
+                q_frag[dq][ks][1] = static_cast<__bf16>(v0.y * ATTN_SCALE);
+                q_frag[dq][ks][2] = static_cast<__bf16>(v0.z * ATTN_SCALE);
+                q_frag[dq][ks][3] = static_cast<__bf16>(v0.w * ATTN_SCALE);
+                q_frag[dq][ks][4] = static_cast<__bf16>(v1.x * ATTN_SCALE);
+                q_frag[dq][ks][5] = static_cast<__bf16>(v1.y * ATTN_SCALE);
+                q_frag[dq][ks][6] = static_cast<__bf16>(v1.z * ATTN_SCALE);
+                q_frag[dq][ks][7] = static_cast<__bf16>(v1.w * ATTN_SCALE);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int dq = 0; dq < 2; ++dq) {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) q_frag[dq][ks][i] = static_cast<__bf16>(0.0f);
+            }
+        }
+    }
+
+    if (tid < 64) {
+        s_m[tid] = -1e30f;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    // Row-major ownership: warp w owns token w's 16 head-rows across all 8 d-tiles (64 VGPRs/lane)
+    mg_fp32x8_t o_acc[2][4];
+    #pragma unroll
+    for (int a = 0; a < 2; ++a)
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) o_acc[a][b] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int warp_q_k0 = (IS_LOCAL && sliding_window > 0 && q_pos >= sliding_window)
+                          ? (q_pos - sliding_window + 1) : 0;
+
+    for (int k0 = blk_k_start; k0 < blk_k_end; k0 += 64) {
+        const int k_cnt = min(64, blk_k_end - k0);
+
+        // A. S[64, 64] = (Q * scale) @ K^T — K staged once for all 16 Q-heads
+        mg_fp32x8_t s_acc[4];
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) s_acc[a] = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int dq = 0; dq < 2; ++dq) {
+            const int d_base = dq * 64;
+            for (int idx = tid; idx < 1024; idx += 128) {
+                const int kl = idx >> 4;
+                const int dl = (idx & 15) << 2;
+                if (kl < k_cnt) {
+                    const int p = k0 + kl;
+                    const int slot = IS_LOCAL ? (POW2_CAP ? (p & kv_mask) : (p % kv_cap)) : p;
+                    const size_t hs = static_cast<size_t>(slot) * local_kv + g;
+                    if constexpr (IS_FP8) {
+                        const float k_sc = __half2float(k_scale[hs]);
+                        const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_data + hs * 128 + d_base + dl);
+                        const float2 p0 = mg_fp8x2_to_f32x2(static_cast<uint16_t>(k4));
+                        const float2 p1 = mg_fp8x2_to_f32x2(static_cast<uint16_t>(k4 >> 16));
+                        __bf16 tmp[4];
+                        tmp[0] = static_cast<__bf16>(p0.x * k_sc);
+                        tmp[1] = static_cast<__bf16>(p0.y * k_sc);
+                        tmp[2] = static_cast<__bf16>(p1.x * k_sc);
+                        tmp[3] = static_cast<__bf16>(p1.y * k_sc);
+                        *reinterpret_cast<uint2*>(&sKV[kl][dl]) = *reinterpret_cast<const uint2*>(tmp);
+                    } else {
+                        const uint2 k4 = *reinterpret_cast<const uint2*>(
+                            reinterpret_cast<const uint16_t*>(k_data) + hs * 128 + d_base + dl);
+                        *reinterpret_cast<uint2*>(&sKV[kl][dl]) = k4;
+                    }
+                } else {
+                    *reinterpret_cast<uint2*>(&sKV[kl][dl]) = make_uint2(0, 0);
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kd = ks * 16 + lane_half * 8;
+                    mg_bf16x8_t bf = mg_lds_bf16x8(&sKV[kb * 16 + lane_row][kd]);
+#if defined(__gfx1201__) || defined(__GFX12__)
+                    s_acc[kb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(q_frag[dq][ks], bf, s_acc[kb]);
+#else
+                    (void)bf;
+#endif
+                }
+            }
+            __syncthreads();
+        }
+
+        // Scalar per-warp causal + SWA mask -> sS[64, 64]
+        const int row_base = wid * 16 + lane_half * 8;
+        #pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int kl     = kb * 16 + lane_row;
+            const int k_pos  = k0 + kl;
+            const bool k_ok  = valid_q && (kl < k_cnt) && (k_pos <= q_pos) && (!IS_LOCAL || k_pos >= warp_q_k0);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sS[row_base + i][kl] = k_ok ? s_acc[kb][i] : -1e30f;
+            }
+        }
+        __syncthreads();
+
+        // B. Exact wave32 online softmax across all 64 rows (16 rows per warp, identical reduction tree)
+        for (int r = wid; r < 64; r += 4) {
+            const float v0 = sS[r][lane];
+            const float v1 = sS[r][lane + 32];
+            const float mx = mg_wave32_max(fmaxf(v0, v1));
+            const float m_old = s_m[r];
+            const float m_new = fmaxf(m_old, mx);
+            const float rsc = (m_old > -1e29f) ? __expf(m_old - m_new) : 0.0f;
+            const float e0  = (v0 > -1e29f) ? __expf(v0 - m_new) : 0.0f;
+            const float e1  = (v1 > -1e29f) ? __expf(v1 - m_new) : 0.0f;
+            const float ls  = mg_wave32_sum(e0 + e1);
+            sP[r][lane]      = static_cast<__bf16>(e0);
+            sP[r][lane + 32] = static_cast<__bf16>(e1);
+            if (lane == 0) {
+                s_m[r] = m_new;
+                s_l[r] = s_l[r] * rsc + ls;
+                s_rescale[r] = rsc;
+            }
+        }
+        __syncthreads();
+
+        // Rescale warp's 16 rows across all 8 d-tiles
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float rsc = s_rescale[row_base + i];
+            #pragma unroll
+            for (int dq = 0; dq < 2; ++dq)
+                #pragma unroll
+                for (int db = 0; db < 4; ++db) o_acc[dq][db][i] *= rsc;
+        }
+
+        // C. O += P[64, 64] @ V[64, 128] — V staged transposed once for all 16 Q-heads
+        #pragma unroll
+        for (int dq = 0; dq < 2; ++dq) {
+            const int d_base = dq * 64;
+            for (int idx = tid; idx < 1024; idx += 128) {
+                const int kl = idx >> 4;
+                const int dl = (idx & 15) << 2;
+                if (kl < k_cnt) {
+                    const int p = k0 + kl;
+                    const int slot = IS_LOCAL ? (POW2_CAP ? (p & kv_mask) : (p % kv_cap)) : p;
+                    const size_t hs = static_cast<size_t>(slot) * local_kv + g;
+                    if constexpr (IS_FP8) {
+                        const float v_sc = __half2float(v_scale[hs]);
+                        const uint32_t v4 = *reinterpret_cast<const uint32_t*>(v_data + hs * 128 + d_base + dl);
+                        const float2 p0 = mg_fp8x2_to_f32x2(static_cast<uint16_t>(v4));
+                        const float2 p1 = mg_fp8x2_to_f32x2(static_cast<uint16_t>(v4 >> 16));
+                        sKV[dl + 0][kl] = static_cast<__bf16>(p0.x * v_sc);
+                        sKV[dl + 1][kl] = static_cast<__bf16>(p0.y * v_sc);
+                        sKV[dl + 2][kl] = static_cast<__bf16>(p1.x * v_sc);
+                        sKV[dl + 3][kl] = static_cast<__bf16>(p1.y * v_sc);
+                    } else {
+                        const __bf16* vp = reinterpret_cast<const __bf16*>(v_data) + hs * 128 + d_base + dl;
+                        sKV[dl + 0][kl] = vp[0];
+                        sKV[dl + 1][kl] = vp[1];
+                        sKV[dl + 2][kl] = vp[2];
+                        sKV[dl + 3][kl] = vp[3];
+                    }
+                } else {
+                    sKV[dl + 0][kl] = static_cast<__bf16>(0.0f);
+                    sKV[dl + 1][kl] = static_cast<__bf16>(0.0f);
+                    sKV[dl + 2][kl] = static_cast<__bf16>(0.0f);
+                    sKV[dl + 3][kl] = static_cast<__bf16>(0.0f);
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int db = 0; db < 4; ++db) {
+                #pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kk = ks * 16 + lane_half * 8;
+                    mg_bf16x8_t af = mg_lds_bf16x8(&sP[wid * 16 + lane_row][kk]);
+                    mg_bf16x8_t bf = mg_lds_bf16x8(&sKV[db * 16 + lane_row][kk]);
+#if defined(__gfx1201__) || defined(__GFX12__)
+                    o_acc[dq][db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, o_acc[dq][db]);
+#else
+                    (void)af; (void)bf;
+#endif
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // D. Normalize by 1/s_l[r] + exact BF16-rounded Sigmoid(Gate) & store
+    if (valid_q) {
+        const size_t tok_qkvg_off = static_cast<size_t>(q_tok) * stride;
+        const size_t tok_out_off  = static_cast<size_t>(q_tok) * local_q * 128;
+        #pragma unroll
+        for (int dq = 0; dq < 2; ++dq) {
+            #pragma unroll
+            for (int db = 0; db < 4; ++db) {
+                const int d = dq * 64 + db * 16 + lane_row;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int h_local  = lane_half * 8 + i;
+                    const int h_global = g * 16 + h_local;
+                    const int r        = wid * 16 + h_local;
+                    const float inv_l  = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
+                    const float g_val  = qkvg[tok_qkvg_off + (local_q + local_kv * 2 + h_global) * 128 + d];
+                    const float sig_g  = 1.0f / (1.0f + __expf(-mg_round_bf16(g_val)));
+                    out[tok_out_off + h_global * 128 + d] =
+                        mg_round_bf16(mg_round_bf16(o_acc[dq][db][i] * inv_l) * mg_round_bf16(sig_g));
+                }
+            }
+        }
+    }
+}
+
 // 7. Continuous-Batched 8-Warp Cooperative GQA Attention + Fused Sigmoid(Gate)
 //    Grid: (local_q, B), Block: 256 (8 Wave32s cooperating across KV positions -> 6-8x faster long-ctx batch decode!)
 __global__ __launch_bounds__(256)
@@ -1708,6 +2003,42 @@ void launch_mg_gqa_attn_gate(const float* d_qkvg,
         const bool is_fp8 = (kv.kv_codec == KVCodec::FP8);
         const bool pow2   = (kv.capacity > 0) && ((kv.capacity & (kv.capacity - 1)) == 0);
         const int  kmask  = pow2 ? (kv.capacity - 1) : 0;
+        // Token-major grouped GQA-16 prefill (stages KV once per 16-head group, bit-identical to legacy).
+        // Dispatch once grid saturates all 64 RDNA 4 CUs (T >= 128 for TP=1/2KV, T >= 256 for TP=2/1KV).
+        // ROQ_MG_GQA_GROUPED=0 disables grouped dispatch for A/B parity & profiling.
+        static const bool grouped_ok = [] {
+            const char* e = std::getenv("ROQ_MG_GQA_GROUPED");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (grouped_ok && local_kv > 0 && local_q == local_kv * 16 &&
+            local_kv * ((T + 3) / 4) >= 64) {
+            const dim3 grid(local_kv, (T + 3) / 4);
+            auto launch = [&](auto fp8_tag, auto loc_tag, auto p2_tag) {
+                hipLaunchKernelGGL((mg_gqa_prefill_grouped_wmma_kernel<decltype(fp8_tag)::value,
+                                                                       decltype(loc_tag)::value,
+                                                                       decltype(p2_tag)::value>),
+                                   grid, dim3(128), 0, stream,
+                                   d_qkvg, kv.d_k_data, kv.d_v_data, kv.d_k_scale, kv.d_v_scale,
+                                   kv.capacity, kmask, sliding_window,
+                                   d_out, T, pos_start, d_pos_ptr, local_q, local_kv);
+            };
+            if (is_fp8) {
+                if (kv.is_local) {
+                    if (pow2) launch(std::true_type{}, std::true_type{}, std::true_type{});
+                    else      launch(std::true_type{}, std::true_type{}, std::false_type{});
+                } else {
+                    launch(std::true_type{}, std::false_type{}, std::true_type{});
+                }
+            } else {
+                if (kv.is_local) {
+                    if (pow2) launch(std::false_type{}, std::true_type{}, std::true_type{});
+                    else      launch(std::false_type{}, std::true_type{}, std::false_type{});
+                } else {
+                    launch(std::false_type{}, std::false_type{}, std::true_type{});
+                }
+            }
+            return;
+        }
         const dim3 grid(local_q, (T + 15) / 16);
         auto launch = [&](auto fp8_tag, auto loc_tag, auto p2_tag) {
             hipLaunchKernelGGL((mg_gqa_prefill_wmma_kernel<decltype(fp8_tag)::value,

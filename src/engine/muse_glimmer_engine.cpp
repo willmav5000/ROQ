@@ -1073,7 +1073,11 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
         comm_.init(static_cast<int>(static_cast<size_t>(max_prefill_chunk_) * H));
         runner_.start();
     }
-    vision_.load_from_roq(rd, 0);
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        printf("[MuseGlimmerVision] Skipped (ROQ_SKIP_VISION=1, text-only mode, -2.00 GB VRAM)\n");
+    } else {
+        vision_.load_from_roq(rd, 0);
+    }
     load_dflash_from_roq(rd);
     loaded_ = true;
 }
@@ -1345,6 +1349,9 @@ bool MuseGlimmerEngine::load_dflash_from_safetensors(const std::string& dir, boo
     };
     if (tp_size_ == 2) runner_.run_both(load_rank);
     else load_rank(0);
+
+    // Release one-time on-the-fly quantizer staging scratch (~1.1 GB VRAM) so TP=1 + MTP fits 16 GB GPUs
+    for (int r = 0; r < tp_size_; ++r) roq_ft_release_scratch_cache(r);
 
     cfg_.dflash = dfc;
     has_dflash_ = true;

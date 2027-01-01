@@ -1201,4 +1201,18 @@ std::vector<uint8_t> quantize_matrix_ft_fast_gpu(const float* host_w_fp32,
     return out;
 }
 
+void roq_ft_release_scratch_cache(int device_id) {
+    if (device_id < 0 || device_id >= 8) device_id = 0;
+    std::lock_guard<std::mutex> lk(g_ft_enc_mtx[device_id]);
+    auto& sc = g_ft_enc_scratch[device_id];
+    if (!sc.d_bt && !sc.d_w && !sc.d_payload) return;
+    int prev_dev = 0;
+    (void)hipGetDevice(&prev_dev);
+    (void)hipSetDevice(device_id);
+    if (sc.d_bt)      { (void)hipFree(sc.d_bt);      sc.d_bt = nullptr;      sc.cap_u32 = 0; }
+    if (sc.d_w)       { (void)hipFree(sc.d_w);       sc.d_w = nullptr;       sc.cap_w = 0; }
+    if (sc.d_payload) { (void)hipFree(sc.d_payload); sc.d_payload = nullptr; sc.cap_payload = 0; }
+    (void)hipSetDevice(prev_dev);
+}
+
 } // namespace roq
