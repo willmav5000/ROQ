@@ -761,6 +761,9 @@ void roq_ft_splitk_s2_postnorm_nextnorm_quant_m1_kernel(const int32_t* __restric
     const float xsm  = centre * x_sum[0];
 
     __shared__ float   s_buf[16];
+    __shared__ float   s_inv_p;
+    __shared__ float   s_inv_n;
+    __shared__ float   s_amax;
     __shared__ int32_t s_sum[16];
 
     float sub[MAX_IT][4];
@@ -803,10 +806,10 @@ void roq_ft_splitk_s2_postnorm_nextnorm_quant_m1_kernel(const int32_t* __restric
             float tot = (lane < 16) ? s_buf[lane] : 0.0f;
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor(tot, off, 32);
-            if (lane == 0) s_buf[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+            if (lane == 0) s_inv_p = rsqrtf(tot / static_cast<float>(H) + eps);
         }
         __syncthreads();
-        inv_p = s_buf[0];
+        inv_p = s_inv_p;
     }
 
     float r_sum2 = 0.0f;
@@ -840,11 +843,11 @@ void roq_ft_splitk_s2_postnorm_nextnorm_quant_m1_kernel(const int32_t* __restric
         float tot = (lane < 16) ? s_buf[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor(tot, off, 32);
-        if (lane == 0) s_buf[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+        if (lane == 0) s_inv_n = rsqrtf(tot / static_cast<float>(H) + eps);
     }
     __syncthreads();
 
-    const float inv_n = s_buf[0];
+    const float inv_n = s_inv_n;
     float local_max = 0.0f;
     #pragma unroll
     for (int i = 0; i < MAX_IT; ++i) {
@@ -880,11 +883,11 @@ void roq_ft_splitk_s2_postnorm_nextnorm_quant_m1_kernel(const int32_t* __restric
         float m = (lane < 16) ? s_buf[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
-        if (lane == 0) s_buf[0] = (m > 1e-8f) ? m : 1e-8f;
+        if (lane == 0) s_amax = (m > 1e-8f) ? m : 1e-8f;
     }
     __syncthreads();
 
-    const float amax  = s_buf[0];
+    const float amax  = s_amax;
     const float inv_s = 127.0f / amax;
     const float sc    = amax * (1.0f / 127.0f);
     int32_t local_sum = 0;

@@ -170,11 +170,10 @@ __device__ __forceinline__ float dev_fp8_e4m3_to_float(uint8_t v) {
 
 __device__ __forceinline__ float2 dev_fp8x2_to_float2(uint16_t packed2) {
 #if defined(__gfx1201__) || defined(__GFX12__)
-    // Hardware 1-cycle RDNA 4 packed 2x FP8 E4M3FN -> 2x FP32!
-    uint32_t src = static_cast<uint32_t>(packed2);
-    float2 out;
-    asm volatile("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(out) : "v"(src));
-    return out;
+    // Hardware 1-cycle RDNA 4 packed 2x FP8 E4M3FN -> 2x FP32 (e64/op_sel form safe for v0..v255)
+    const uint32_t src = static_cast<uint32_t>(packed2) << 16;
+    const auto r = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(src), true);
+    return make_float2(r[0], r[1]);
 #else
     return make_float2(fp8_e4m3_to_float(packed2 & 0xFF),
                        fp8_e4m3_to_float((packed2 >> 8) & 0xFF));

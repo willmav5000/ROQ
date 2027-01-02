@@ -212,15 +212,16 @@ __device__ __forceinline__ void lfm_pack_reg_i8_512(float reg[8][4], const int c
     local_max = warp_max32(local_max);
     if (lane == 0) s_buf[wid] = local_max;
     __syncthreads();
+    __shared__ float s_amax;
     if (wid == 0) {
         float m = (lane < 16) ? s_buf[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 32));
-        if (lane == 0) s_buf[0] = (m > 1e-8f) ? m : 1e-8f;
+        if (lane == 0) s_amax = (m > 1e-8f) ? m : 1e-8f;
     }
     __syncthreads();
 
-    const float amax = s_buf[0];
+    const float amax = s_amax;
     const float inv_s = 127.0f / amax;
     const float sc = amax * (1.0f / 127.0f);
 
@@ -272,6 +273,7 @@ void lfm_rmsnorm_ft_quant_i8_kernel(const float* __restrict__ d_res,
     int8_t*      xi8_row  = x_i8 ? (x_i8 + static_cast<int64_t>(t) * H) : nullptr;
 
     __shared__ float   s_buf[16];
+    __shared__ float   s_inv;
     __shared__ int32_t s_sum[16];
 
     float reg[8][4];
@@ -293,11 +295,11 @@ void lfm_rmsnorm_ft_quant_i8_kernel(const float* __restrict__ d_res,
         float tot = (lane < 16) ? s_buf[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor(tot, off, 32);
-        if (lane == 0) s_buf[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+        if (lane == 0) s_inv = rsqrtf(tot / static_cast<float>(H) + eps);
     }
     __syncthreads();
 
-    const float inv = s_buf[0];
+    const float inv = s_inv;
     float local_max = 0.0f;
     for (int i = 0; i < n_it; ++i) {
         float4 w4 = *reinterpret_cast<const float4*>(d_w + cols[i]);
@@ -349,6 +351,8 @@ void lfm_postnorm_nextnorm_ft_quant_i8_kernel(float* __restrict__ d_res,
     int8_t*      xi8_row  = x_i8 ? (x_i8 + static_cast<int64_t>(t) * H) : nullptr;
 
     __shared__ float   s_buf[16];
+    __shared__ float   s_inv_p;
+    __shared__ float   s_inv_n;
     __shared__ int32_t s_sum[16];
 
     float sub[8][4];
@@ -373,10 +377,10 @@ void lfm_postnorm_nextnorm_ft_quant_i8_kernel(float* __restrict__ d_res,
             float tot = (lane < 16) ? s_buf[lane] : 0.0f;
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor(tot, off, 32);
-            if (lane == 0) s_buf[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+            if (lane == 0) s_inv_p = rsqrtf(tot / static_cast<float>(H) + eps);
         }
         __syncthreads();
-        inv_p = s_buf[0];
+        inv_p = s_inv_p;
     }
 
     float r_sum2 = 0.0f;
@@ -407,11 +411,11 @@ void lfm_postnorm_nextnorm_ft_quant_i8_kernel(float* __restrict__ d_res,
         float tot = (lane < 16) ? s_buf[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor(tot, off, 32);
-        if (lane == 0) s_buf[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+        if (lane == 0) s_inv_n = rsqrtf(tot / static_cast<float>(H) + eps);
     }
     __syncthreads();
 
-    const float inv_n = s_buf[0];
+    const float inv_n = s_inv_n;
     float local_max = 0.0f;
     for (int i = 0; i < n_it; ++i) {
         float4 nw4 = *reinterpret_cast<const float4*>(d_next_w + cols[i]);
@@ -539,28 +543,25 @@ void lfm_shortconv_decode_ft_quant_i8_m1_kernel(const float* __restrict__ d_bcx,
 
         float4 acc = d_b_conv ? *reinterpret_cast<const float4*>(d_b_conv + c0)
                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 prev[7];
-        // Coalesced float4 tap-major state reads! (S loads instead of 4*S strided scalar loads)
+        // Coalesced float4 tap-major state reads + in-place shift (zero stack/scratch array!)
         for (int k = 0; k < S; ++k) {
-            prev[k] = *reinterpret_cast<const float4*>(d_state + static_cast<int64_t>(k) * C + c0);
+            float4 pk = *reinterpret_cast<const float4*>(d_state + static_cast<int64_t>(k) * C + c0);
             const float* w0 = d_w_conv + (c0 + 0) * K + k;
             const float* w1 = d_w_conv + (c0 + 1) * K + k;
             const float* w2 = d_w_conv + (c0 + 2) * K + k;
             const float* w3 = d_w_conv + (c0 + 3) * K + k;
-            acc.x = fmaf(prev[k].x, *w0, acc.x);
-            acc.y = fmaf(prev[k].y, *w1, acc.y);
-            acc.z = fmaf(prev[k].z, *w2, acc.z);
-            acc.w = fmaf(prev[k].w, *w3, acc.w);
+            acc.x = fmaf(pk.x, *w0, acc.x);
+            acc.y = fmaf(pk.y, *w1, acc.y);
+            acc.z = fmaf(pk.z, *w2, acc.z);
+            acc.w = fmaf(pk.w, *w3, acc.w);
+            if (k > 0) {
+                *reinterpret_cast<float4*>(d_state + static_cast<int64_t>(k - 1) * C + c0) = pk;
+            }
         }
         acc.x = fmaf(bx.x, d_w_conv[(c0 + 0) * K + S], acc.x);
         acc.y = fmaf(bx.y, d_w_conv[(c0 + 1) * K + S], acc.y);
         acc.z = fmaf(bx.z, d_w_conv[(c0 + 2) * K + S], acc.z);
         acc.w = fmaf(bx.w, d_w_conv[(c0 + 3) * K + S], acc.w);
-
-        // Coalesced float4 tap-major state writes! (S stores instead of 4*S strided scalar stores)
-        for (int k = 0; k < S - 1; ++k) {
-            *reinterpret_cast<float4*>(d_state + static_cast<int64_t>(k) * C + c0) = prev[k + 1];
-        }
         if (S > 0) {
             *reinterpret_cast<float4*>(d_state + static_cast<int64_t>(S - 1) * C + c0) = bx;
         }

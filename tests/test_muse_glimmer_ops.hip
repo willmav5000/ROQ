@@ -196,6 +196,52 @@ int main() {
         }
     }
 
+    // 2C. Token-Major Grouped GQA-16 Prefill (local_q = 16 * local_kv, >= 64 CTAs) parity vs scalar reference
+    //     Covers TP=1 (32Q/2KV) & TP=2 (16Q/1KV), BF16 Global, FP8 SWA Pow2 & NonPow2, and non-64-aligned pos0!
+    {
+        struct GCase { const char* name; int lq; int lkv; int T; int pos0; KVCodec kvc; bool is_local; int cap; int swa; float rope; };
+        GCase gcases[] = {
+            {"GroupedGQA16_TP2_BF16_Global_T259",     16, 1, 259, 100, KVCodec::BF16, false,  512,  0,    0.0f},
+            {"GroupedGQA16_TP1_FP8_Global_T135",      32, 2, 135, 135, KVCodec::FP8,  false,  512,  0,    0.0f},
+            {"GroupedGQA16_TP2_FP8_SWA64_Pow2_T263",  16, 1, 263, 103, KVCodec::FP8,  true,   128, 64, 10000.0f},
+            {"GroupedGQA16_TP1_BF16_SWA64_NonP2_T131",32, 2, 131, 109, KVCodec::BF16, true,   192, 64, 10000.0f},
+        };
+        for (const auto& cs : gcases) {
+            const int stride = (cs.lq * 2 + cs.lkv * 2) * 128;
+            const int tot = cs.pos0 + cs.T;
+            std::vector<float> qkvg_all(static_cast<size_t>(tot) * stride);
+            for (auto& v : qkvg_all) v = rbf16(0.25f * dist(rng));
+
+            MuseGlimmerLayerKVCache kv;
+            kv.allocate(cs.cap, cs.cap, cs.lkv, cs.is_local, cs.kvc, 0);
+            float *dq, *dgrp, *dref;
+            ROQ_HIP_CHECK(hipMalloc(&dq, qkvg_all.size() * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dgrp, static_cast<size_t>(cs.T) * cs.lq * 128 * 4));
+            ROQ_HIP_CHECK(hipMalloc(&dref, static_cast<size_t>(cs.T) * cs.lq * 128 * 4));
+            ROQ_HIP_CHECK(hipMemcpy(dq, qkvg_all.data(), qkvg_all.size() * 4, hipMemcpyHostToDevice));
+
+            launch_mg_qkv_prep_and_kv_write(dq, kv, cs.pos0, 0, nullptr, cs.lq, cs.lkv, 1e-5f, 3.87f, cs.rope, stream);
+            launch_mg_qkv_prep_and_kv_write(dq + static_cast<size_t>(cs.pos0) * stride, kv, cs.T, cs.pos0, nullptr,
+                                            cs.lq, cs.lkv, 1e-5f, 3.87f, cs.rope, stream);
+            launch_mg_gqa_attn_gate(dq + static_cast<size_t>(cs.pos0) * stride, kv, dgrp, nullptr,
+                                    cs.T, cs.pos0, nullptr, cs.lq, cs.lkv, cs.swa, stream);
+            for (int t = 0; t < cs.T; ++t) {
+                launch_mg_gqa_attn_gate(dq + static_cast<size_t>(cs.pos0 + t) * stride, kv,
+                                        dref + static_cast<size_t>(t) * cs.lq * 128, nullptr,
+                                        1, cs.pos0 + t, nullptr, cs.lq, cs.lkv, cs.swa, stream);
+            }
+            ROQ_HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> o_grp(static_cast<size_t>(cs.T) * cs.lq * 128), o_ref(o_grp.size());
+            ROQ_HIP_CHECK(hipMemcpy(o_grp.data(), dgrp, o_grp.size() * 4, hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(o_ref.data(), dref, o_ref.size() * 4, hipMemcpyDeviceToHost));
+            float err = 0.0f;
+            for (size_t i = 0; i < o_grp.size(); ++i) err = std::max(err, std::fabs(o_grp[i] - o_ref[i]));
+            check(err < 1.5e-2f, cs.name, err);
+            kv.free_all(0);
+            (void)hipFree(dq); (void)hipFree(dgrp); (void)hipFree(dref);
+        }
+    }
+
     // 3. SwiGLU + Pre-scaled Softcap (output_multiplier=0.196116, cap=20.0) parity
     {
         const int T = 2, V = 4096;

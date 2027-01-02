@@ -1042,6 +1042,18 @@ void M5RankState::free_all() {
     stage_w1_cap = 0;
     stage_w2_cap = 0;
     stage_max_experts = 0;
+    if (comm_stream) {
+        (void)hipSetDevice(dev);
+        (void)hipStreamDestroy(comm_stream);
+        comm_stream = nullptr;
+    }
+    if (!ovl_events.empty()) {
+        (void)hipSetDevice(dev);
+        for (hipEvent_t ev : ovl_events) {
+            if (ev) (void)hipEventDestroy(ev);
+        }
+        ovl_events.clear();
+    }
     if (stream) {
         (void)hipSetDevice(dev);
         (void)hipStreamDestroy(stream);
@@ -1455,7 +1467,16 @@ void Mistral5Engine::load_bf16_reference(const std::string& model_dir, int tp_si
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         rs.device_id = r;
-        ROQ_HIP_CHECK(hipStreamCreate(&rs.stream));
+        ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
+        if (tp_size_ == 2) {
+            int least_p = 0, greatest_p = 0;
+            ROQ_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p));
+            ROQ_HIP_CHECK(hipStreamCreateWithPriority(&rs.comm_stream, hipStreamNonBlocking, greatest_p));
+            rs.ovl_events.resize(cfg_.blocks.size() * 6, nullptr);
+            for (hipEvent_t& ev : rs.ovl_events) {
+                ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+            }
+        }
         rs.codebooks.upload(host_cb, r);
 
         rs.tok_emb.d_ptr = pinned_emb;
@@ -1904,7 +1925,16 @@ void Mistral5Engine::load_roq_impl(const std::string& roq_path, int tp_size, int
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         rs.device_id = r;
-        ROQ_HIP_CHECK(hipStreamCreate(&rs.stream));
+        ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
+        if (tp_size_ == 2 && pp_size_ == 1) {
+            int least_p = 0, greatest_p = 0;
+            ROQ_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p));
+            ROQ_HIP_CHECK(hipStreamCreateWithPriority(&rs.comm_stream, hipStreamNonBlocking, greatest_p));
+            rs.ovl_events.resize(cfg_.blocks.size() * 6, nullptr);
+            for (hipEvent_t& ev : rs.ovl_events) {
+                ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+            }
+        }
         rs.codebooks.upload(rd.codebooks(), r);
         rs.codebooks.use_qt_v2 = (rd.header().flags & ROQ_FLAG_QT_V2) != 0;
         rs.vocab_count = cfg_.vocab_size / tp_size_;
@@ -2404,7 +2434,11 @@ void Mistral5Engine::load_roq_impl(const std::string& roq_path, int tp_size, int
         comm_.init(static_cast<size_t>(max_prefill_chunk_) * H);
         runner_.start();
     }
-    vision_.load_from_roq(rd, 0);
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        printf("[Mistral5Vision] Skipped (ROQ_SKIP_VISION=1, text-only mode)\n");
+    } else {
+        vision_.load_from_roq(rd, 0);
+    }
     loaded_ = true;
 }
 

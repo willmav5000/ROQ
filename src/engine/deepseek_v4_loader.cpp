@@ -506,6 +506,11 @@ void Dsv4RankState::free_all() {
     layers.clear();
     if (d_gtt_pool) { (void)hipHostFree(d_gtt_pool); d_gtt_pool = nullptr; }
     scratch.free_all(device_id);
+    if (comm_stream) { (void)hipStreamDestroy(comm_stream); comm_stream = nullptr; }
+    for (hipEvent_t ev : ovl_events) {
+        if (ev) (void)hipEventDestroy(ev);
+    }
+    ovl_events.clear();
     if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
     vram_bytes = gtt_bytes = 0;
 }
@@ -769,6 +774,15 @@ void DeepSeekV4Engine::load_bf16_reference(const std::string& model_dir, int tp_
         rk.device_id = r;
         ROQ_HIP_CHECK(hipSetDevice(r));
         ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rk.stream, hipStreamNonBlocking));
+        if (tp_size_ == 2) {
+            int least_p = 0, greatest_p = 0;
+            ROQ_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p));
+            ROQ_HIP_CHECK(hipStreamCreateWithPriority(&rk.comm_stream, hipStreamNonBlocking, greatest_p));
+            rk.ovl_events.resize(static_cast<size_t>(cfg_.num_hidden_layers) * 2, nullptr);
+            for (hipEvent_t& ev : rk.ovl_events) {
+                ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+            }
+        }
         init_rope_tables(r);
 
         // Embeddings & Head (replicated embed, TP-col 128-row-aligned head)
@@ -962,6 +976,15 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
         rk.device_id = r;
         ROQ_HIP_CHECK(hipSetDevice(r));
         ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rk.stream, hipStreamNonBlocking));
+        if (tp_size_ == 2) {
+            int least_p = 0, greatest_p = 0;
+            ROQ_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p));
+            ROQ_HIP_CHECK(hipStreamCreateWithPriority(&rk.comm_stream, hipStreamNonBlocking, greatest_p));
+            rk.ovl_events.resize(static_cast<size_t>(cfg_.num_hidden_layers) * 2, nullptr);
+            for (hipEvent_t& ev : rk.ovl_events) {
+                ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+            }
+        }
         init_rope_tables(r);
 
         auto emb_mat = upload_roq_linear(rr, "embed.weight", 0, cfg_.vocab_size, 0, H, r, rk.vram_bytes);
@@ -1207,7 +1230,11 @@ void DeepSeekV4Engine::load_roq(const std::string& roq_path, int tp_size,
     }
     const char* env_g = std::getenv("ROQ_GRAPH");
     graph_enabled_ = (!env_g || std::strcmp(env_g, "0") != 0);
-    vision_.load_from_roq(rr, 0);
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        fprintf(stderr, "[DeepSeekV4Vision] Skipped (ROQ_SKIP_VISION=1, text-only mode)\n");
+    } else {
+        vision_.load_from_roq(rr, 0);
+    }
 }
 
 bool DeepSeekV4Engine::attach_vision_from_dir(const std::string& model_dir) {

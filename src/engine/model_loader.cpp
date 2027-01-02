@@ -512,9 +512,13 @@ void RoqEngine::load_roq(const std::string& roq_path, int tp_size, KVCodec kv_co
     }
 
     // Load Qwen4 27-layer Vision Encoder if embedded in .roq (~0.47 GB on GPU 0)
-    vision_ = std::make_unique<VisionEncoder>();
-    if (!vision_->load_from_roq(*roq_reader_, 0)) {
-        vision_.reset();
+    if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
+        printf("[Qwen4Vision] Skipped (ROQ_SKIP_VISION=1, text-only mode)\n");
+    } else {
+        vision_ = std::make_unique<VisionEncoder>();
+        if (!vision_->load_from_roq(*roq_reader_, 0)) {
+            vision_.reset();
+        }
     }
 
     // Pre-warm persistent kernel code objects so token 1 incurs zero fatbin cold-load latency

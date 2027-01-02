@@ -7,6 +7,7 @@
 #include "roq/tokenizer.h"
 #include "roq/vision.h"
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -126,7 +127,12 @@ int main(int argc, char** argv) {
         int ref_ctx = std::min(max_ctx, 8192);
         engine = ModelRegistry::instance().open_bf16_reference(bf16_ref_dir, tp, ref_ctx, 256, force_arch);
     } else {
-        engine = ModelRegistry::instance().open_roq(model_path, tp, kvc, max_ctx, 2048, force_arch, pp);
+        int prefill_chunk = 2048;
+        if (const char* e = std::getenv("ROQ_PREFILL_CHUNK")) {
+            const int v = std::atoi(e);
+            if (v >= 64) prefill_chunk = v;
+        }
+        engine = ModelRegistry::instance().open_roq(model_path, tp, kvc, max_ctx, prefill_chunk, force_arch, pp);
     }
     if ((!engine->has_vision() || !engine->has_audio()) && !no_vision &&
         (!image_paths.empty() || !video_paths.empty() || !audio_paths.empty() || !audio_out_path.empty() || !vision_from_dir.empty())) {

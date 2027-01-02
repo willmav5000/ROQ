@@ -527,7 +527,9 @@ struct DualR9700Comm {
     void destroy();
 
     // Launch all-reduce sum on rank r (0 or 1): inout[count] = buf0 + buf1
-    void allreduce_sum(int rank, float* d_inout, int count, hipStream_t stream);
+    // Optional push_blocks_max / read_blocks_max cap CU occupancy for compute/comm overlap (0 = default 64).
+    void allreduce_sum(int rank, float* d_inout, int count, hipStream_t stream,
+                       int push_blocks_max = 0, int read_blocks_max = 0);
 
     // Fused All-Reduce + HC inject add (+ optional next HC RMSNorm + FWHT-128 for T=1 -> cuts 79 launches/tok!)
     void allreduce_sum_hc_inject(int rank, float* d_inout, float* d_hyper,
@@ -536,12 +538,12 @@ struct DualR9700Comm {
                                  float* next_rot = nullptr, float eps = 1e-6f, uint32_t next_fwht_seed = 0);
 
     // Fused BF16-Push P2P All-Reduce + Centered PostNorm + ResidualAdd + Optional Next Centered PreNorm
-    // (Muse-Glimmer T=1 decode & T=16 DFlash-2 verify: 2x less PCIe traffic + eliminates 104 launches/step!)
+    // (Muse-Glimmer T=1 decode, T=16 DFlash-2 verify, & overlapped prefill with optional CU-budget caps)
     void allreduce_sum_mg_postnorm_prenorm(int rank, float* d_res, const float* d_sub,
                                            const float* d_post_w, float post_eps,
                                            const float* d_next_w, float next_eps,
                                            float* d_next_out, int H, hipStream_t stream,
-                                           int T = 1);
+                                           int T = 1, int push_blocks_max = 0, int read_blocks_max = 0);
 
     // Fused BF16-Push P2P All-Reduce + RMSNorm (e.g. Mistral-5 MoE latent allreduce + latent_rmsnorm!)
     void allreduce_sum_bf16_rmsnorm(int rank, const float* d_sub, const float* d_norm_w,

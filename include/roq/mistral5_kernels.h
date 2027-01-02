@@ -50,7 +50,8 @@ void launch_m5_wide_write_read(float* d_streams,
                                const float ww[3], const float rt[3],
                                bool has_r1, const float rd1[3], const float* d_norm_w1, float* d_out1,
                                bool has_r2, const float rd2[3], const float* d_norm_w2, float* d_out2,
-                               int T, int H, float eps, hipStream_t stream);
+                               int T, int H, float eps, hipStream_t stream,
+                               int max_blocks = 0);
 
 // Standard LayerNorm with weight + bias (used by DSA indexer q_input_norm [H], eps=1e-6)
 void launch_m5_layernorm(const float* d_x, const float* d_w, const float* d_b,
@@ -253,7 +254,7 @@ void launch_m5_latent_moe_experts(const float* d_z,              // [T, L] (raw 
 // (Used when y_out was reduced across TP=2 before applying routed_expert_norm)
 void launch_m5_latent_rmsnorm(const float* d_y, const float* d_expert_norm_w,
                               float* d_y_norm_out, int T, int L, float eps,
-                              hipStream_t stream);
+                              hipStream_t stream, int max_blocks = 0);
 
 // ============================================================================
 // 5. Native MTP Helpers & Fast Argmax

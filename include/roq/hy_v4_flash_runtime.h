@@ -368,6 +368,8 @@ struct Hy4ScratchGPU {
 struct Hy4RankState {
     int device_id = 0;
     hipStream_t stream = nullptr;
+    hipStream_t comm_stream = nullptr;       // High-priority stream for TP=2 compute/comm overlap
+    std::vector<hipEvent_t> ovl_events;      // Dedicated per-layer overlap events (4/layer, zero intra-chunk reuse)
 
     DeviceMatrix tok_emb;             // [120832, 3072]
     float*       d_hc_head_fn    = nullptr; // [4, 12288] FP32

@@ -166,18 +166,19 @@ void ple_gate_kernel(const float* __restrict__ hidden_states,
         ksq += __shfl_down(ksq, off, 32);
         qsq += __shfl_down(qsq, off, 32);
     }
-    __shared__ float s_k[8], s_q[8], s_dot[8];
+    __shared__ float s_k[8], s_q[8], s_dot[8], s_v[8];
+    __shared__ float s_inv_k, s_inv_q, s_sig, s_inv_gv;
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (lane == 0) { s_k[wid] = ksq; s_q[wid] = qsq; }
     __syncthreads();
     if (wid == 0 && lane == 0) {
         float tk = 0.0f, tq = 0.0f;
         for (int i = 0; i < 8; ++i) { tk += s_k[i]; tq += s_q[i]; }
-        s_k[0] = rsqrtf(tk / static_cast<float>(hidden_size) + eps);
-        s_q[0] = rsqrtf(tq / static_cast<float>(hidden_size) + eps);
+        s_inv_k = rsqrtf(tk / static_cast<float>(hidden_size) + eps);
+        s_inv_q = rsqrtf(tq / static_cast<float>(hidden_size) + eps);
     }
     __syncthreads();
-    const float inv_k = s_k[0], inv_q = s_q[0];
+    const float inv_k = s_inv_k, inv_q = s_inv_q;
 
     // 2. Dot product of normalized key and query + RMS of value
     float dot = 0.0f, vsq = 0.0f;
@@ -193,21 +194,21 @@ void ple_gate_kernel(const float* __restrict__ hidden_states,
         dot += __shfl_down(dot, off, 32);
         vsq += __shfl_down(vsq, off, 32);
     }
-    if (lane == 0) { s_dot[wid] = dot; s_k[wid] = vsq; }
+    if (lane == 0) { s_dot[wid] = dot; s_v[wid] = vsq; }
     __syncthreads();
     if (wid == 0 && lane == 0) {
         float td = 0.0f, tv = 0.0f;
-        for (int i = 0; i < 8; ++i) { td += s_dot[i]; tv += s_k[i]; }
+        for (int i = 0; i < 8; ++i) { td += s_dot[i]; tv += s_v[i]; }
         float g = td * rsqrtf(static_cast<float>(hidden_size));
         float signed_sqrt = sqrtf(fmaxf(fabsf(g), 1e-6f)) * (g < 0.0f ? -1.0f : (g > 0.0f ? 1.0f : 0.0f));
         float sig = 1.0f / (1.0f + __expf(-signed_sqrt));
-        s_dot[0] = sig;
+        s_sig = sig;
         // norm_conv RMS of (sig * val)
-        s_k[0] = rsqrtf((tv * sig * sig) / static_cast<float>(hidden_size) + eps);
+        s_inv_gv = rsqrtf((tv * sig * sig) / static_cast<float>(hidden_size) + eps);
     }
     __syncthreads();
-    const float sig = s_dot[0];
-    const float inv_gv = s_k[0];
+    const float sig = s_sig;
+    const float inv_gv = s_inv_gv;
 
     for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
         float gv = sig * ple_val[vbase + d];

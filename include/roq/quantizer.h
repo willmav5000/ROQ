@@ -323,6 +323,10 @@ std::vector<uint8_t> quantize_matrix_ft_gpu(
     Codec codec, uint32_t in_fwht_seed, uint32_t out_fwht_seed,
     int device_id = 0);
 
+// Release cached per-device encoder scratch (FP32 staging, payload, backtrack buffers)
+// after one-time on-the-fly quantization (e.g. SafeTensors DFlash-2 attach on 16 GB GPUs).
+void roq_ft_release_scratch_cache(int device_id = 0);
+
 // Ultra-fast AMD RDNA 4 Wave32-per-tile zero-barrier K=32 beam trellis quantizer for 500B+ MoE experts
 std::vector<uint8_t> quantize_matrix_ft_fast_gpu(
     const float* host_w_fp32, int rows, int cols,
