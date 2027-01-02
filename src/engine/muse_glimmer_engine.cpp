@@ -424,6 +424,14 @@ void MgRankState::free_all() {
     free_ptr_on(device_id, d_final_norm);
     free_dm(lm_head);
     codebooks.free(device_id);
+    if (comm_stream) { (void)hipSetDevice(device_id); (void)hipStreamDestroy(comm_stream); comm_stream = nullptr; }
+    if (!ovl_events.empty()) {
+        (void)hipSetDevice(device_id);
+        for (hipEvent_t& ev : ovl_events) {
+            if (ev) { (void)hipEventDestroy(ev); ev = nullptr; }
+        }
+        ovl_events.clear();
+    }
     if (stream) { (void)hipSetDevice(device_id); (void)hipStreamDestroy(stream); stream = nullptr; }
     vram_bytes = 0;
 }
@@ -616,7 +624,7 @@ void MuseGlimmerEngine::load_bf16_reference(const std::string& model_dir, int tp
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         rs.device_id = r;
-        ROQ_HIP_CHECK(hipStreamCreate(&rs.stream));
+        ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
         rs.codebooks.upload(host_cb, r);
 
         rs.tok_emb = load_bf16_rows_mg(st, "model.language_model.embed_tokens.weight", 0, cfg_.vocab_size, H, r, rs.vram_bytes);
@@ -666,6 +674,7 @@ void MuseGlimmerEngine::load_bf16_reference(const std::string& model_dir, int tp
 
     if (tp_size_ == 2) {
         comm_.init(static_cast<int>(static_cast<size_t>(max_prefill_chunk_) * H));
+        init_tp2_overlap(H);
         runner_.start();
     }
     vision_.load_from_safetensors(st, 0, true);
@@ -699,7 +708,7 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
         ROQ_HIP_CHECK(hipSetDevice(r));
         auto& rs = ranks_[r];
         rs.device_id = r;
-        ROQ_HIP_CHECK(hipStreamCreate(&rs.stream));
+        ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
         rs.codebooks.upload(rd.codebooks(), r);
         rs.codebooks.use_qt_v2 = (rd.header().flags & ROQ_FLAG_QT_V2) != 0;
         const int v_split = (tp_size_ == 2) ? ((cfg_.vocab_size / 2) & ~127) : cfg_.vocab_size;
@@ -1071,6 +1080,7 @@ void MuseGlimmerEngine::load_roq(const std::string& roq_path, int tp_size,
 
     if (tp_size_ == 2) {
         comm_.init(static_cast<int>(static_cast<size_t>(max_prefill_chunk_) * H));
+        init_tp2_overlap(H);
         runner_.start();
     }
     if (const char* sv = std::getenv("ROQ_SKIP_VISION"); sv && sv[0] == '1') {
@@ -1412,6 +1422,8 @@ void MuseGlimmerEngine::free_all() {
     if (tp_size_ == 2) {
         runner_.stop();
         comm_.destroy();
+        comm_b_.destroy();
+        tp2_overlap_ = false;
     }
     for (int r = 0; r < tp_size_; ++r) ranks_[r].free_all();
     has_dflash_ = false;
@@ -1809,9 +1821,66 @@ void MuseGlimmerEngine::destroy_decode_graphs() {
 }
 
 // ============================================================================
+// TP=2 Prefill Compute/Comm Overlap Init (High-Priority ACE Stream + Bounded-CU P2P)
+// ============================================================================
+void MuseGlimmerEngine::init_tp2_overlap(int H) {
+    tp2_overlap_ = false;
+    if (tp_size_ != 2) return;
+    if (const char* env = std::getenv("ROQ_TP2_OVERLAP"); env && env[0] == '0') {
+        printf("[MuseGlimmer] TP=2 prefill overlap DISABLED (ROQ_TP2_OVERLAP=0)\n");
+        return;
+    }
+    tp2_ovl_min_t_ = 640;
+    tp2_ovl_pb_    = 2;
+    tp2_ovl_rb_    = 16;
+    if (const char* e = std::getenv("ROQ_TP2_OVL_MIN_T")) tp2_ovl_min_t_ = std::max(128, std::atoi(e));
+    if (const char* e = std::getenv("ROQ_TP2_OVL_PB"))    tp2_ovl_pb_    = std::max(1, std::atoi(e));
+    if (const char* e = std::getenv("ROQ_TP2_OVL_RB"))    tp2_ovl_rb_    = std::max(0, std::atoi(e));
+
+    const int b_max = max_prefill_chunk_ / 2 + 64;
+    comm_b_.init(static_cast<int>(static_cast<size_t>(b_max) * H));
+
+    auto cleanup = [&]() {
+        for (int q = 0; q < 2; ++q) {
+            auto& rq = ranks_[q];
+            (void)hipSetDevice(rq.device_id);
+            if (rq.comm_stream) { (void)hipStreamDestroy(rq.comm_stream); rq.comm_stream = nullptr; }
+            for (hipEvent_t& ev : rq.ovl_events) {
+                if (ev) { (void)hipEventDestroy(ev); ev = nullptr; }
+            }
+            rq.ovl_events.clear();
+        }
+        comm_b_.destroy();
+    };
+
+    const size_t n_ev = static_cast<size_t>(cfg_.num_hidden_layers) * MG_EV_PER_LAYER;
+    for (int r = 0; r < 2; ++r) {
+        auto& rs = ranks_[r];
+        ROQ_HIP_CHECK(hipSetDevice(rs.device_id));
+        int least_p = 0, greatest_p = 0;
+        (void)hipDeviceGetStreamPriorityRange(&least_p, &greatest_p);
+        bool ok = (hipStreamCreateWithPriority(&rs.comm_stream, hipStreamNonBlocking, greatest_p) == hipSuccess);
+        rs.ovl_events.assign(n_ev, nullptr);
+        for (size_t i = 0; ok && i < n_ev; ++i) {
+            ok = (hipEventCreateWithFlags(&rs.ovl_events[i], hipEventDisableTiming) == hipSuccess);
+        }
+        if (!ok) {
+            fprintf(stderr, "[MuseGlimmer] TP=2 overlap stream/event init failed on rank %d; using serial prefill\n", r);
+            cleanup();
+            return;
+        }
+    }
+    tp2_overlap_ = true;
+    printf("[MuseGlimmer] TP=2 prefill overlap ENABLED (hi-prio comm stream, pb=%d, rb=%d, min_T=%d, %zu events/rank, comm_b=%.1f MiB/GPU)\n",
+           tp2_ovl_pb_, tp2_ovl_rb_, tp2_ovl_min_t_, n_ev,
+           2.0 * static_cast<double>(b_max) * H * sizeof(float) / (1024.0 * 1024.0));
+}
+
+// ============================================================================
 // DFlash-2 Block-16 Speculative Drafting & Static-Graph Verification
 // ============================================================================
-void MuseGlimmerEngine::capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T) {
+void MuseGlimmerEngine::capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T,
+                                                int row_off, hipStream_t stream_override) {
     int feat_idx = -1;
     const auto& tids = cfg_.dflash.target_layer_ids;
     for (int i = 0; i < static_cast<int>(tids.size()); ++i) {
@@ -1826,9 +1895,11 @@ void MuseGlimmerEngine::capture_aux_hidden_rank(int r, int layer_idx, const floa
     const int ov_lo = std::max(f0, df.fc_col_start);
     const int ov_hi = std::min(f1, df.fc_col_start + df.fc_col_count);
     if (ov_lo < ov_hi) {
-        launch_mg_copy_rows_strided(d_res + (ov_lo - f0), df_sc.d_aux_cat,
+        float* d_dst = df_sc.d_aux_cat + static_cast<size_t>(row_off) * df.fc_col_count;
+        hipStream_t st_use = stream_override ? stream_override : ranks_[r].stream;
+        launch_mg_copy_rows_strided(d_res + (ov_lo - f0), d_dst,
                                     T, ov_hi - ov_lo, df.fc_col_count,
-                                    ov_lo - df.fc_col_start, ranks_[r].stream, H);
+                                    ov_lo - df.fc_col_start, st_use, H);
     }
 }
 
@@ -2658,45 +2729,157 @@ void MuseGlimmerEngine::forward_chunk(const std::vector<int32_t>& tokens, MuseGl
         }
         launch_mg_centered_rmsnorm(sc.d_res, rs.layers[0].d_in_norm, sc.d_norm, T, H, cfg_.rms_norm_eps, stream);
 
-        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-            const auto& ly = rs.layers[l];
-            auto& kv = st.ranks[r].kv[l];
+        // Clean zero-whitelist TP=2 prefill compute/comm overlap:
+        //   - Splits tokens A=[0, T_a), B=[T_a, T) with 64-aligned T_a (preserves 16-token GQA blocks!)
+        //   - Main stream runs A/B GEMMs + Attention serialized (bit-exact with serial prefill!)
+        //   - High-priority comm_stream runs bounded-CU P2P push/sync/postnorm (pb=2, rb=16) so 75-97%
+        //     of R9700 CUs stay dedicated to main-stream WMMA while PCIe 5.0 x16 P2P runs at line rate!
+        //   - Dedicated per-layer event pool (zero intra-chunk handle reuse) + hardened fine-grained P2P
+        //     + WAR-free s_rstd1/s_rstd2 LDS slots in p2p_large_mg_postnorm_prenorm_kernel.
+        const bool use_overlap = tp2_overlap_ && (tp_size_ == 2) &&
+                                 (T >= tp2_ovl_min_t_) && (rs.comm_stream != nullptr);
+        if (use_overlap) {
+            const int T_a = (T / 2) & ~63;
+            const int T_b = T - T_a;
+            const int sq_stride = (2 * local_q + 2 * local_kv) * 128;
+            const int sa_stride = local_q * 128;
+            const int pos_b = pos_start + T_a;
+            hipStream_t cs = rs.comm_stream;
 
-            run_qkvg(r, sc.d_norm, ly, sc.d_qkvg, T);
-            launch_mg_qkv_prep_and_kv_write(sc.d_qkvg, kv, T, pos_start, nullptr,
-                                            local_q, local_kv, cfg_.rms_norm_eps, cfg_.qk_scale_factor, ly.rope_theta, stream);
-            launch_mg_gqa_attn_gate(sc.d_qkvg, kv, sc.d_attn_out, sc.d_attn_split,
-                                    T, pos_start, nullptr, local_q, local_kv,
-                                    ly.is_local ? cfg_.sliding_window : 0, stream);
-            run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, T, false);
-            if (tp_size_ == 2) {
+            float* d_res_b  = sc.d_res      + static_cast<size_t>(T_a) * H;
+            float* d_norm_b = sc.d_norm     + static_cast<size_t>(T_a) * H;
+            float* d_sub_b  = sc.d_sub_out  + static_cast<size_t>(T_a) * H;
+            float* d_qkvg_b = sc.d_qkvg     + static_cast<size_t>(T_a) * sq_stride;
+            float* d_attn_b = sc.d_attn_out + static_cast<size_t>(T_a) * sa_stride;
+            float* d_gu_b   = sc.d_mlp_gu   + static_cast<size_t>(T_a) * 2 * I_local;
+            float* d_act_b  = sc.d_mlp_act  + static_cast<size_t>(T_a) * I_local;
+
+            for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+                const auto& ly = rs.layers[l];
+                auto& kv = st.ranks[r].kv[l];
+                const bool has_next = (l + 1 < cfg_.num_hidden_layers);
+
+                const hipEvent_t ev_a_wo  = rs.ovl_ev(l, MG_EV_A_WO);
+                const hipEvent_t ev_b_wo  = rs.ovl_ev(l, MG_EV_B_WO);
+                const hipEvent_t ev_a_ffn = rs.ovl_ev(l, MG_EV_A_FFN);
+                const hipEvent_t ev_b_ffn = rs.ovl_ev(l, MG_EV_B_FFN);
+                const hipEvent_t ev_a_ar1 = rs.ovl_ev(l, MG_EV_A_AR1);
+                const hipEvent_t ev_b_ar1 = rs.ovl_ev(l, MG_EV_B_AR1);
+                const hipEvent_t ev_a_ar2 = rs.ovl_ev(l, MG_EV_A_AR2);
+                const hipEvent_t ev_b_ar2 = rs.ovl_ev(l, MG_EV_B_AR2);
+
+                // A-half attention (main stream)
+                if (l > 0) ROQ_HIP_CHECK(hipStreamWaitEvent(stream, rs.ovl_ev(l - 1, MG_EV_A_AR2), 0));
+                run_qkvg(r, sc.d_norm, ly, sc.d_qkvg, T_a);
+                launch_mg_qkv_prep_and_kv_write(sc.d_qkvg, kv, T_a, pos_start, nullptr,
+                                                local_q, local_kv, cfg_.rms_norm_eps, cfg_.qk_scale_factor, ly.rope_theta, stream);
+                launch_mg_gqa_attn_gate(sc.d_qkvg, kv, sc.d_attn_out, sc.d_attn_split,
+                                        T_a, pos_start, nullptr, local_q, local_kv,
+                                        ly.is_local ? cfg_.sliding_window : 0, stream);
+                run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, T_a, false);
+                ROQ_HIP_CHECK(hipEventRecord(ev_a_wo, stream));
+
+                // B-half attention (main stream, overlaps ar1(A) on comm_stream)
+                if (l > 0) ROQ_HIP_CHECK(hipStreamWaitEvent(stream, rs.ovl_ev(l - 1, MG_EV_B_AR2), 0));
+                run_qkvg(r, d_norm_b, ly, d_qkvg_b, T_b);
+                launch_mg_qkv_prep_and_kv_write(d_qkvg_b, kv, T_b, pos_b, nullptr,
+                                                local_q, local_kv, cfg_.rms_norm_eps, cfg_.qk_scale_factor, ly.rope_theta, stream);
+                launch_mg_gqa_attn_gate(d_qkvg_b, kv, d_attn_b, sc.d_attn_split,
+                                        T_b, pos_b, nullptr, local_q, local_kv,
+                                        ly.is_local ? cfg_.sliding_window : 0, stream);
+                run_linear(r, d_attn_b, ly.wo, d_sub_b, T_b, false);
+                ROQ_HIP_CHECK(hipEventRecord(ev_b_wo, stream));
+
+                // ar1(A) & ar1(B) on high-priority comm_stream
+                ROQ_HIP_CHECK(hipStreamWaitEvent(cs, ev_a_wo, 0));
                 comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
                                                         ly.d_post_attn_n, cfg_.post_norm_eps,
                                                         ly.d_pre_ffn_n, cfg_.rms_norm_eps,
-                                                        sc.d_norm, H, stream, T);
-            } else {
-                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
-                                               ly.d_post_attn_n, cfg_.post_norm_eps,
-                                               ly.d_pre_ffn_n, cfg_.rms_norm_eps,
-                                               sc.d_norm, T, H, stream);
-            }
+                                                        sc.d_norm, H, cs, T_a, tp2_ovl_pb_, tp2_ovl_rb_);
+                ROQ_HIP_CHECK(hipEventRecord(ev_a_ar1, cs));
 
-            run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, T);
-            launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, T, I_local, stream);
-            run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, T, false);
-            bool has_next = (l + 1 < cfg_.num_hidden_layers);
-            if (tp_size_ == 2) {
+                ROQ_HIP_CHECK(hipStreamWaitEvent(cs, ev_b_wo, 0));
+                comm_b_.allreduce_sum_mg_postnorm_prenorm(r, d_res_b, d_sub_b,
+                                                          ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                          ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                          d_norm_b, H, cs, T_b, tp2_ovl_pb_, tp2_ovl_rb_);
+                ROQ_HIP_CHECK(hipEventRecord(ev_b_ar1, cs));
+
+                // A-half FFN (main stream, overlaps ar1(B) on comm_stream)
+                ROQ_HIP_CHECK(hipStreamWaitEvent(stream, ev_a_ar1, 0));
+                run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, T_a);
+                launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, T_a, I_local, stream);
+                run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, T_a, false);
+                ROQ_HIP_CHECK(hipEventRecord(ev_a_ffn, stream));
+
+                // B-half FFN (main stream, overlaps ar2(A) on comm_stream)
+                ROQ_HIP_CHECK(hipStreamWaitEvent(stream, ev_b_ar1, 0));
+                run_mlp_gu(r, d_norm_b, ly, d_gu_b, T_b);
+                launch_mg_swiglu(d_gu_b, d_act_b, T_b, I_local, stream);
+                run_linear(r, d_act_b, ly.mlp_down, d_sub_b, T_b, false);
+                ROQ_HIP_CHECK(hipEventRecord(ev_b_ffn, stream));
+
+                // ar2(A) & ar2(B) (+ optional DFlash aux capture directly on comm_stream, zero main stalls!)
+                ROQ_HIP_CHECK(hipStreamWaitEvent(cs, ev_a_ffn, 0));
                 comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
                                                         ly.d_post_ffn_n, cfg_.post_norm_eps,
                                                         has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
-                                                        has_next ? sc.d_norm : nullptr, H, stream, T);
-            } else {
-                launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
-                                               ly.d_post_ffn_n, cfg_.post_norm_eps,
-                                               has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
-                                               has_next ? sc.d_norm : nullptr, T, H, stream);
+                                                        has_next ? sc.d_norm : nullptr, H, cs, T_a, tp2_ovl_pb_, tp2_ovl_rb_);
+                if (do_dflash_ctx) capture_aux_hidden_rank(r, l, sc.d_res, T_a, 0, cs);
+                ROQ_HIP_CHECK(hipEventRecord(ev_a_ar2, cs));
+
+                ROQ_HIP_CHECK(hipStreamWaitEvent(cs, ev_b_ffn, 0));
+                comm_b_.allreduce_sum_mg_postnorm_prenorm(r, d_res_b, d_sub_b,
+                                                          ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                          has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                          has_next ? d_norm_b : nullptr, H, cs, T_b, tp2_ovl_pb_, tp2_ovl_rb_);
+                if (do_dflash_ctx) capture_aux_hidden_rank(r, l, d_res_b, T_b, T_a, cs);
+                ROQ_HIP_CHECK(hipEventRecord(ev_b_ar2, cs));
             }
-            if (do_dflash_ctx) capture_aux_hidden_rank(r, l, sc.d_res, T);
+            // Drain both comm halves onto main stream before DFlash commit / final norm / epilogue.
+            ROQ_HIP_CHECK(hipStreamWaitEvent(stream, rs.ovl_ev(cfg_.num_hidden_layers - 1, MG_EV_A_AR2), 0));
+            ROQ_HIP_CHECK(hipStreamWaitEvent(stream, rs.ovl_ev(cfg_.num_hidden_layers - 1, MG_EV_B_AR2), 0));
+        } else {
+            for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+                const auto& ly = rs.layers[l];
+                auto& kv = st.ranks[r].kv[l];
+
+                run_qkvg(r, sc.d_norm, ly, sc.d_qkvg, T);
+                launch_mg_qkv_prep_and_kv_write(sc.d_qkvg, kv, T, pos_start, nullptr,
+                                                local_q, local_kv, cfg_.rms_norm_eps, cfg_.qk_scale_factor, ly.rope_theta, stream);
+                launch_mg_gqa_attn_gate(sc.d_qkvg, kv, sc.d_attn_out, sc.d_attn_split,
+                                        T, pos_start, nullptr, local_q, local_kv,
+                                        ly.is_local ? cfg_.sliding_window : 0, stream);
+                run_linear(r, sc.d_attn_out, ly.wo, sc.d_sub_out, T, false);
+                if (tp_size_ == 2) {
+                    comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                            ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                            ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                            sc.d_norm, H, stream, T);
+                } else {
+                    launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                                   ly.d_post_attn_n, cfg_.post_norm_eps,
+                                                   ly.d_pre_ffn_n, cfg_.rms_norm_eps,
+                                                   sc.d_norm, T, H, stream);
+                }
+
+                run_mlp_gu(r, sc.d_norm, ly, sc.d_mlp_gu, T);
+                launch_mg_swiglu(sc.d_mlp_gu, sc.d_mlp_act, T, I_local, stream);
+                run_linear(r, sc.d_mlp_act, ly.mlp_down, sc.d_sub_out, T, false);
+                bool has_next = (l + 1 < cfg_.num_hidden_layers);
+                if (tp_size_ == 2) {
+                    comm_.allreduce_sum_mg_postnorm_prenorm(r, sc.d_res, sc.d_sub_out,
+                                                            ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                            has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                            has_next ? sc.d_norm : nullptr, H, stream, T);
+                } else {
+                    launch_mg_postnorm_add_prenorm(sc.d_res, sc.d_sub_out,
+                                                   ly.d_post_ffn_n, cfg_.post_norm_eps,
+                                                   has_next ? rs.layers[l + 1].d_in_norm : nullptr, cfg_.rms_norm_eps,
+                                                   has_next ? sc.d_norm : nullptr, T, H, stream);
+                }
+                if (do_dflash_ctx) capture_aux_hidden_rank(r, l, sc.d_res, T);
+            }
         }
 
         if (do_dflash_ctx) {

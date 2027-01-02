@@ -557,6 +557,8 @@ void p2p_allreduce_mg_postnorm_prenorm_kernel(float* __restrict__ res,
                                               float* __restrict__ next_out) {
     __shared__ uint32_t s_seq;
     __shared__ float s_wave[16];
+    __shared__ float s_rstd1;
+    __shared__ float s_rstd2;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -625,10 +627,10 @@ void p2p_allreduce_mg_postnorm_prenorm_kernel(float* __restrict__ res,
         float t = (lane < 16) ? s_wave[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) t += __shfl_down(t, off, 32);
-        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(H) + post_eps);
+        if (lane == 0) s_rstd1 = rsqrtf(t / static_cast<float>(H) + post_eps);
     }
     __syncthreads();
-    const float rstd1 = s_wave[0];
+    const float rstd1 = s_rstd1;
 
     // 3. Apply PostNorm + Residual Add + write res + compute Next PreNorm RMS!
     float4* res4 = reinterpret_cast<float4*>(res);
@@ -663,10 +665,10 @@ void p2p_allreduce_mg_postnorm_prenorm_kernel(float* __restrict__ res,
         float t = (lane < 16) ? s_wave[lane] : 0.0f;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) t += __shfl_down(t, off, 32);
-        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(H) + next_eps);
+        if (lane == 0) s_rstd2 = rsqrtf(t / static_cast<float>(H) + next_eps);
     }
     __syncthreads();
-    const float rstd2 = s_wave[0];
+    const float rstd2 = s_rstd2;
 
     float4* no4 = reinterpret_cast<float4*>(next_out);
     const float4* nw4 = reinterpret_cast<const float4*>(next_w);
@@ -699,9 +701,11 @@ void p2p_large_mg_postnorm_prenorm_kernel(float* __restrict__ res,
                                           const float* __restrict__ post_w, float post_eps,
                                           const float* __restrict__ next_w, float next_eps,
                                           float* __restrict__ next_out) {
+    // Dedicated s_rstd1/s_rstd2 prevent a WAR LDS race when Wave 0 writes s_wave[0] = ss2
+    // before delayed waves on the peer CU of the WGP finish reading rstd1 under dual-stream contention!
     __shared__ float s_wave[16];
-    const int tok = blockIdx.x;
-    if (tok >= T) return;
+    __shared__ float s_rstd1;
+    __shared__ float s_rstd2;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -716,93 +720,100 @@ void p2p_large_mg_postnorm_prenorm_kernel(float* __restrict__ res,
     }
     __syncthreads();
     const size_t slot_off = static_cast<size_t>(seq & 1u) * static_cast<size_t>(slot_stride);
-    const uint64_t* r_tok = reinterpret_cast<const uint64_t*>(read_buf_base + slot_off) + static_cast<size_t>(tok) * H4;
-    const float4* s_tok = reinterpret_cast<const float4*>(sub) + static_cast<size_t>(tok) * H4;
-    float4* res_tok = reinterpret_cast<float4*>(res) + static_cast<size_t>(tok) * H4;
+    const uint64_t* r_base = reinterpret_cast<const uint64_t*>(read_buf_base + slot_off);
     const float4* pw4 = reinterpret_cast<const float4*>(post_w);
+    const float4* nw4 = next_w ? reinterpret_cast<const float4*>(next_w) : nullptr;
 
-    // 1. Coalesced single-pass read of peer BF16 from fine-grained local VRAM + sum + PostNorm RMS (SCR=0B!)
-    //    Uses identical tid + k*512 reduction order as T=1 p2p_allreduce_mg_postnorm_prenorm_kernel (100% bit-exact!)
-    float4 s_loc[4];
-    float ss1 = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int i = tid + k * 512;
-        if (i < H4) {
-            float4 a = s_tok[i];
-            uint64_t pk = __hip_atomic_load(&r_tok[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            float4 sv = make_float4(
-                p2p_round_bf16(a.x + p2p_bf16_to_f32(static_cast<uint16_t>(pk))),
-                p2p_round_bf16(a.y + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 16))),
-                p2p_round_bf16(a.z + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 32))),
-                p2p_round_bf16(a.w + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 48))));
-            s_loc[k] = sv;
-            ss1 = fmaf(sv.x, sv.x, fmaf(sv.y, sv.y, fmaf(sv.z, sv.z, fmaf(sv.w, sv.w, ss1))));
-        }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) ss1 += __shfl_down(ss1, off, 32);
-    if (lane == 0) s_wave[wid] = ss1;
-    __syncthreads();
-    if (wid == 0) {
-        float t = (lane < 16) ? s_wave[lane] : 0.0f;
+    // Grid-stride persistent token loop: when gridDim.x == T (serial) each block processes 1 token;
+    // when gridDim.x < T (TP=2 compute/comm overlap) caps CU footprint so main-stream GEMMs never stall!
+    for (int tok = blockIdx.x; tok < T; tok += gridDim.x) {
+        const uint64_t* r_tok = r_base + static_cast<size_t>(tok) * H4;
+        const float4* s_tok = reinterpret_cast<const float4*>(sub) + static_cast<size_t>(tok) * H4;
+        float4* res_tok = reinterpret_cast<float4*>(res) + static_cast<size_t>(tok) * H4;
+
+        // 1. Coalesced single-pass read of peer BF16 from fine-grained local VRAM + sum + PostNorm RMS (SCR=0B!)
+        //    Uses identical tid + k*512 reduction order as T=1 p2p_allreduce_mg_postnorm_prenorm_kernel (100% bit-exact!)
+        float4 s_loc[4];
+        float ss1 = 0.0f;
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) t += __shfl_down(t, off, 32);
-        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(H) + post_eps);
-    }
-    __syncthreads();
-    const float rstd1 = s_wave[0];
-
-    // 2. PostNorm + ResidualAdd + store res + Next PreNorm RMS
-    float ss2 = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int i = tid + k * 512;
-        if (i < H4) {
-            float4 sv = s_loc[k];
-            float4 pw = pw4[i];
-            float4 rv0 = res_tok[i];
-            float4 rv = make_float4(
-                p2p_round_bf16(p2p_round_bf16(rv0.x) + p2p_round_bf16(sv.x * rstd1 * (1.0f + pw.x))),
-                p2p_round_bf16(p2p_round_bf16(rv0.y) + p2p_round_bf16(sv.y * rstd1 * (1.0f + pw.y))),
-                p2p_round_bf16(p2p_round_bf16(rv0.z) + p2p_round_bf16(sv.z * rstd1 * (1.0f + pw.z))),
-                p2p_round_bf16(p2p_round_bf16(rv0.w) + p2p_round_bf16(sv.w * rstd1 * (1.0f + pw.w))));
-            res_tok[i] = rv;
-            s_loc[k] = rv;
-            if (next_out != nullptr) {
-                ss2 = fmaf(rv.x, rv.x, fmaf(rv.y, rv.y, fmaf(rv.z, rv.z, fmaf(rv.w, rv.w, ss2))));
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 512;
+            if (i < H4) {
+                float4 a = s_tok[i];
+                uint64_t pk = __hip_atomic_load(&r_tok[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                float4 sv = make_float4(
+                    p2p_round_bf16(a.x + p2p_bf16_to_f32(static_cast<uint16_t>(pk))),
+                    p2p_round_bf16(a.y + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 16))),
+                    p2p_round_bf16(a.z + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 32))),
+                    p2p_round_bf16(a.w + p2p_bf16_to_f32(static_cast<uint16_t>(pk >> 48))));
+                s_loc[k] = sv;
+                ss1 = fmaf(sv.x, sv.x, fmaf(sv.y, sv.y, fmaf(sv.z, sv.z, fmaf(sv.w, sv.w, ss1))));
             }
         }
-    }
-    if (next_out == nullptr) return;
-
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) ss2 += __shfl_down(ss2, off, 32);
-    if (lane == 0) s_wave[wid] = ss2;
-    __syncthreads();
-    if (wid == 0) {
-        float t = (lane < 16) ? s_wave[lane] : 0.0f;
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) t += __shfl_down(t, off, 32);
-        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(H) + next_eps);
-    }
-    __syncthreads();
-    const float rstd2 = s_wave[0];
-
-    float4* no_tok = reinterpret_cast<float4*>(next_out) + static_cast<size_t>(tok) * H4;
-    const float4* nw4 = reinterpret_cast<const float4*>(next_w);
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int i = tid + k * 512;
-        if (i < H4) {
-            float4 rv = s_loc[k];
-            float4 nw = nw4[i];
-            no_tok[i] = make_float4(
-                p2p_round_bf16(rv.x * rstd2 * (1.0f + nw.x)),
-                p2p_round_bf16(rv.y * rstd2 * (1.0f + nw.y)),
-                p2p_round_bf16(rv.z * rstd2 * (1.0f + nw.z)),
-                p2p_round_bf16(rv.w * rstd2 * (1.0f + nw.w)));
+        for (int off = 16; off > 0; off >>= 1) ss1 += __shfl_down(ss1, off, 32);
+        if (lane == 0) s_wave[wid] = ss1;
+        __syncthreads();
+        if (wid == 0) {
+            float t = (lane < 16) ? s_wave[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) t += __shfl_down(t, off, 32);
+            if (lane == 0) s_rstd1 = rsqrtf(t / static_cast<float>(H) + post_eps);
         }
+        __syncthreads();
+        const float rstd1 = s_rstd1;
+
+        // 2. PostNorm + ResidualAdd + store res + Next PreNorm RMS
+        float ss2 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 512;
+            if (i < H4) {
+                float4 sv = s_loc[k];
+                float4 pw = pw4[i];
+                float4 rv0 = res_tok[i];
+                float4 rv = make_float4(
+                    p2p_round_bf16(p2p_round_bf16(rv0.x) + p2p_round_bf16(sv.x * rstd1 * (1.0f + pw.x))),
+                    p2p_round_bf16(p2p_round_bf16(rv0.y) + p2p_round_bf16(sv.y * rstd1 * (1.0f + pw.y))),
+                    p2p_round_bf16(p2p_round_bf16(rv0.z) + p2p_round_bf16(sv.z * rstd1 * (1.0f + pw.z))),
+                    p2p_round_bf16(p2p_round_bf16(rv0.w) + p2p_round_bf16(sv.w * rstd1 * (1.0f + pw.w))));
+                res_tok[i] = rv;
+                s_loc[k] = rv;
+                if (next_out != nullptr) {
+                    ss2 = fmaf(rv.x, rv.x, fmaf(rv.y, rv.y, fmaf(rv.z, rv.z, fmaf(rv.w, rv.w, ss2))));
+                }
+            }
+        }
+        if (next_out != nullptr) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ss2 += __shfl_down(ss2, off, 32);
+            if (lane == 0) s_wave[wid] = ss2;
+            __syncthreads();
+            if (wid == 0) {
+                float t = (lane < 16) ? s_wave[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) t += __shfl_down(t, off, 32);
+                if (lane == 0) s_rstd2 = rsqrtf(t / static_cast<float>(H) + next_eps);
+            }
+            __syncthreads();
+            const float rstd2 = s_rstd2;
+
+            float4* no_tok = reinterpret_cast<float4*>(next_out) + static_cast<size_t>(tok) * H4;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = tid + k * 512;
+                if (i < H4) {
+                    float4 rv = s_loc[k];
+                    float4 nw = nw4[i];
+                    no_tok[i] = make_float4(
+                        p2p_round_bf16(rv.x * rstd2 * (1.0f + nw.x)),
+                        p2p_round_bf16(rv.y * rstd2 * (1.0f + nw.y)),
+                        p2p_round_bf16(rv.z * rstd2 * (1.0f + nw.z)),
+                        p2p_round_bf16(rv.w * rstd2 * (1.0f + nw.w)));
+                }
+            }
+        }
+        if (tok + static_cast<int>(gridDim.x) < T) __syncthreads();
     }
 }
 
@@ -810,7 +821,7 @@ void DualR9700Comm::allreduce_sum_mg_postnorm_prenorm(int rank, float* d_res, co
                                                       const float* d_post_w, float post_eps,
                                                       const float* d_next_w, float next_eps,
                                                       float* d_next_out, int H, hipStream_t stream,
-                                                      int T) {
+                                                      int T, int push_blocks_max, int read_blocks_max) {
     const int peer = rank ^ 1;
     float*    wbuf = p2p_direct ? buf[peer] : buf[rank];
     float*    rbuf = p2p_direct ? buf[rank] : buf[peer];
@@ -824,12 +835,15 @@ void DualR9700Comm::allreduce_sum_mg_postnorm_prenorm(int rank, float* d_res, co
         const int count = T * H;
         const int elems = ((count & 7) == 0) ? (count / 8) : (count / 4);
         int blocks = (elems + 255) / 256;
-        if (blocks > 64) blocks = 64;
+        const int pb_cap = (push_blocks_max > 0) ? push_blocks_max : 64;
+        if (blocks > pb_cap) blocks = pb_cap;
+        if (blocks < 1) blocks = 1;
+        const int rblocks = (read_blocks_max > 0 && read_blocks_max < T) ? read_blocks_max : T;
         hipLaunchKernelGGL(p2p_large_push_bf16_kernel, dim3(blocks), dim3(256), 0, stream,
                            d_sub, wbuf, gpu_seq[rank], pflg, count, max_elems);
         hipLaunchKernelGGL(p2p_large_sync_kernel, dim3(1), dim3(32), 0, stream,
                            lflg, gpu_seq[rank]);
-        hipLaunchKernelGGL(p2p_large_mg_postnorm_prenorm_kernel, dim3(T), dim3(512), 0, stream,
+        hipLaunchKernelGGL(p2p_large_mg_postnorm_prenorm_kernel, dim3(rblocks), dim3(512), 0, stream,
                            d_res, d_sub, rbuf, lflg, gpu_seq[rank],
                            T, H, max_elems, d_post_w, post_eps, d_next_w, next_eps, d_next_out);
     }

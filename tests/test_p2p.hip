@@ -213,6 +213,112 @@ int main() {
             ROQ_HIP_CHECK(hipSetDevice(1)); (void)hipFree(res1); (void)hipFree(sub1); (void)hipFree(pw1); (void)hipFree(nw1); (void)hipFree(no1);
             if (derr != 0.0f) { lcomm.destroy(); return 1; }
         }
+
+        // Concurrent dual-stream TP=2 overlap regression test (exercises high-prio comm_stream +
+        // bounded-CU pb=2, rb=16 under concurrent main-stream BF16 GEMM WGP contention; specifically
+        // guards against the WGP cross-CU LDS WAR hazard on s_rstd1/s_wave[0] at L2-hot T=128!).
+        {
+            const int T_ov = 128, H_ov = 6656, K_ov = 1024;
+            const int N_ov = T_ov * H_ov;
+            float *res[2]{}, *sub[2]{}, *pw[2]{}, *nw[2]{}, *no[2]{}, *gemm_in[2]{}, *gemm_out[2]{};
+            uint16_t* gemm_w[2]{};
+            hipStream_t sm[2]{}, sc[2]{};
+            hipEvent_t ev_w[2][20]{}, ev_a[2][20]{};
+            std::vector<float> hres(N_ov), hsub0(N_ov), hsub1(N_ov), hpw(H_ov), hnw(H_ov);
+            std::vector<float> hgin(static_cast<size_t>(T_ov) * K_ov, 0.25f);
+            std::vector<uint16_t> hgw(static_cast<size_t>(H_ov) * K_ov, 0x3C00);
+            for (int i = 0; i < N_ov; ++i) {
+                hres[i]  = rbf16(static_cast<float>((i * 13) % 127 - 63) * 0.25f);
+                hsub0[i] = rbf16(static_cast<float>((i * 17) % 131 - 65) * 0.03125f);
+                hsub1[i] = rbf16(static_cast<float>((i * 23) % 137 - 68) * 0.03125f);
+            }
+            for (int i = 0; i < H_ov; ++i) { hpw[i] = rbf16(0.05f); hnw[i] = rbf16(-0.03f); }
+            for (int r = 0; r < 2; ++r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                int lo_p = 0, hi_p = 0;
+                (void)hipDeviceGetStreamPriorityRange(&lo_p, &hi_p);
+                ROQ_HIP_CHECK(hipStreamCreateWithFlags(&sm[r], hipStreamNonBlocking));
+                ROQ_HIP_CHECK(hipStreamCreateWithPriority(&sc[r], hipStreamNonBlocking, hi_p));
+                for (int k = 0; k < 20; ++k) {
+                    ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev_w[r][k], hipEventDisableTiming));
+                    ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev_a[r][k], hipEventDisableTiming));
+                }
+                ROQ_HIP_CHECK(hipMalloc(&res[r], N_ov * 4));
+                ROQ_HIP_CHECK(hipMalloc(&sub[r], N_ov * 4));
+                ROQ_HIP_CHECK(hipMalloc(&pw[r], H_ov * 4));
+                ROQ_HIP_CHECK(hipMalloc(&nw[r], H_ov * 4));
+                ROQ_HIP_CHECK(hipMalloc(&no[r], N_ov * 4));
+                ROQ_HIP_CHECK(hipMalloc(&gemm_in[r], hgin.size() * 4));
+                ROQ_HIP_CHECK(hipMalloc(&gemm_w[r],  hgw.size() * 2));
+                ROQ_HIP_CHECK(hipMalloc(&gemm_out[r], N_ov * 4));
+                ROQ_HIP_CHECK(hipMemcpy(pw[r], hpw.data(), H_ov * 4, hipMemcpyHostToDevice));
+                ROQ_HIP_CHECK(hipMemcpy(nw[r], hnw.data(), H_ov * 4, hipMemcpyHostToDevice));
+                ROQ_HIP_CHECK(hipMemcpy(sub[r], (r == 0 ? hsub0 : hsub1).data(), N_ov * 4, hipMemcpyHostToDevice));
+                ROQ_HIP_CHECK(hipMemcpy(gemm_in[r], hgin.data(), hgin.size() * 4, hipMemcpyHostToDevice));
+                ROQ_HIP_CHECK(hipMemcpy(gemm_w[r],  hgw.data(),  hgw.size() * 2,  hipMemcpyHostToDevice));
+            }
+            // Serial single-stream reference (20 iterations)
+            for (int r = 0; r < 2; ++r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                ROQ_HIP_CHECK(hipMemcpy(res[r], hres.data(), N_ov * 4, hipMemcpyHostToDevice));
+            }
+            for (int k = 0; k < 20; ++k) {
+                for (int r = 0; r < 2; ++r) {
+                    ROQ_HIP_CHECK(hipSetDevice(r));
+                    lcomm.allreduce_sum_mg_postnorm_prenorm(r, res[r], sub[r], pw[r], 1e-8f, nw[r], 1e-6f, no[r], H_ov, sm[r], T_ov);
+                }
+            }
+            std::vector<float> ref_res(N_ov), ref_no(N_ov);
+            ROQ_HIP_CHECK(hipSetDevice(0)); ROQ_HIP_CHECK(hipStreamSynchronize(sm[0]));
+            ROQ_HIP_CHECK(hipMemcpy(ref_res.data(), res[0], N_ov * 4, hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipMemcpy(ref_no.data(),  no[0],  N_ov * 4, hipMemcpyDeviceToHost));
+            ROQ_HIP_CHECK(hipSetDevice(1)); ROQ_HIP_CHECK(hipStreamSynchronize(sm[1]));
+
+            // Overlapped dual-stream under concurrent BF16 WMMA contention (pb=2, rb=16)
+            for (int r = 0; r < 2; ++r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                ROQ_HIP_CHECK(hipMemcpy(res[r], hres.data(), N_ov * 4, hipMemcpyHostToDevice));
+            }
+            for (int k = 0; k < 20; ++k) {
+                for (int r = 0; r < 2; ++r) {
+                    ROQ_HIP_CHECK(hipSetDevice(r));
+                    if (k > 0) ROQ_HIP_CHECK(hipStreamWaitEvent(sm[r], ev_a[r][k - 1], 0));
+                    launch_bf16_linear(gemm_in[r], gemm_w[r], gemm_out[r], T_ov, H_ov, K_ov, sm[r], false);
+                    ROQ_HIP_CHECK(hipEventRecord(ev_w[r][k], sm[r]));
+                    ROQ_HIP_CHECK(hipStreamWaitEvent(sc[r], ev_w[r][k], 0));
+                    lcomm.allreduce_sum_mg_postnorm_prenorm(r, res[r], sub[r], pw[r], 1e-8f, nw[r], 1e-6f, no[r], H_ov, sc[r], T_ov, 2, 16);
+                    ROQ_HIP_CHECK(hipEventRecord(ev_a[r][k], sc[r]));
+                    // Hammer WGP concurrently with AR on comm_stream!
+                    launch_bf16_linear(gemm_in[r], gemm_w[r], gemm_out[r], T_ov, H_ov, K_ov, sm[r], false);
+                }
+            }
+            std::vector<float> got_res[2], got_no[2];
+            for (int r = 0; r < 2; ++r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                ROQ_HIP_CHECK(hipStreamWaitEvent(sm[r], ev_a[r][19], 0));
+                ROQ_HIP_CHECK(hipStreamSynchronize(sm[r]));
+                got_res[r].resize(N_ov); got_no[r].resize(N_ov);
+                ROQ_HIP_CHECK(hipMemcpy(got_res[r].data(), res[r], N_ov * 4, hipMemcpyDeviceToHost));
+                ROQ_HIP_CHECK(hipMemcpy(got_no[r].data(),  no[r],  N_ov * 4, hipMemcpyDeviceToHost));
+            }
+            float ov_err = 0.0f;
+            for (int r = 0; r < 2; ++r) {
+                for (int i = 0; i < N_ov; ++i) {
+                    ov_err = std::max(ov_err, std::fabs(got_res[r][i] - ref_res[i]));
+                    ov_err = std::max(ov_err, std::fabs(got_no[r][i]  - ref_no[i]));
+                }
+            }
+            printf("[%s] Dual-Stream Contended P2P MG PostNorm+PreNorm [T=%d, pb=2, rb=16, 20 iters] max_err = %.2e\n",
+                   (ov_err == 0.0f) ? "PASS" : "FAIL", T_ov, ov_err);
+            for (int r = 0; r < 2; ++r) {
+                ROQ_HIP_CHECK(hipSetDevice(r));
+                for (int k = 0; k < 20; ++k) { (void)hipEventDestroy(ev_w[r][k]); (void)hipEventDestroy(ev_a[r][k]); }
+                (void)hipStreamDestroy(sm[r]); (void)hipStreamDestroy(sc[r]);
+                (void)hipFree(res[r]); (void)hipFree(sub[r]); (void)hipFree(pw[r]); (void)hipFree(nw[r]); (void)hipFree(no[r]);
+                (void)hipFree(gemm_in[r]); (void)hipFree(gemm_w[r]); (void)hipFree(gemm_out[r]);
+            }
+            if (ov_err != 0.0f) { lcomm.destroy(); return 1; }
+        }
         lcomm.destroy();
     }
 

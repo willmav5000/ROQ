@@ -170,9 +170,27 @@ struct MgScratchGPU {
     void free_all(int dev);
 };
 
+// Dedicated per-layer event slots for TP=2 compute/comm overlap (zero intra-chunk handle reuse).
+enum MgOverlapEventSlot : int {
+    MG_EV_A_WO      = 0,
+    MG_EV_B_WO      = 1,
+    MG_EV_A_FFN     = 2,
+    MG_EV_B_FFN     = 3,
+    MG_EV_A_AR1     = 4,
+    MG_EV_B_AR1     = 5,
+    MG_EV_A_AR2     = 6,
+    MG_EV_B_AR2     = 7,
+    MG_EV_PER_LAYER = 8
+};
+
 struct MgRankState {
     int device_id = 0;
     hipStream_t stream = nullptr;
+    hipStream_t comm_stream = nullptr;
+    std::vector<hipEvent_t> ovl_events; // num_hidden_layers * MG_EV_PER_LAYER
+    hipEvent_t ovl_ev(int layer, int slot) const {
+        return ovl_events[static_cast<size_t>(layer) * MG_EV_PER_LAYER + slot];
+    }
     DeviceCodebooks codebooks;
     DeviceMatrix tok_emb;
     float* d_final_norm = nullptr;
@@ -358,7 +376,9 @@ private:
     // DFlash-2 Block-16 Speculative Drafting & Static-Graph Verify helpers
     bool load_dflash_from_roq(const RoqReader& rd);
     bool load_dflash_from_safetensors(const std::string& dir, bool quantize_ft);
-    void capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T);
+    void init_tp2_overlap(int H);
+    void capture_aux_hidden_rank(int r, int layer_idx, const float* d_res, int T,
+                                 int row_off = 0, hipStream_t stream_override = nullptr);
     void commit_dflash_ctx_kv_rank(int r, MuseGlimmerSequenceState& st, int pos_start, int n_tok);
     void commit_dflash_ctx_kv(MuseGlimmerSequenceState& st, int pos_start, int n_tok, bool sync = false);
     void launch_dflash_draft_rank(int r, MuseGlimmerSequenceState& st, int B_eff);
@@ -388,6 +408,11 @@ private:
     bool capture_dflash_on_prefill_ = false;
     MgRankState ranks_[2];
     DualR9700Comm comm_;
+    DualR9700Comm comm_b_;
+    bool tp2_overlap_   = false;
+    int  tp2_ovl_min_t_ = 640;
+    int  tp2_ovl_pb_    = 2;
+    int  tp2_ovl_rb_    = 16;
     DualRankRunner runner_;
     MuseGlimmerVisionEncoder vision_;
 

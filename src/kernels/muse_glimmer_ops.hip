@@ -329,7 +329,8 @@ __global__ void mg_postnorm_add_prenorm_kernel(float* __restrict__ res,
                                                const float* __restrict__ next_w, float next_eps,
                                                float* __restrict__ next_out,
                                                int T, int H) {
-    __shared__ float part[8];
+    __shared__ float part1[8];
+    __shared__ float part2[8];
     int r = blockIdx.x;
     if (r >= T) return;
     int t = threadIdx.x;
@@ -345,9 +346,9 @@ __global__ void mg_postnorm_add_prenorm_kernel(float* __restrict__ res,
         ss1 = fmaf(v, v, ss1);
     }
     ss1 = mg_wave32_sum(ss1);
-    if (lane == 0) part[sg] = ss1;
+    if (lane == 0) part1[sg] = ss1;
     __syncthreads();
-    float rstd1 = rsqrtf((part[0] + part[1] + part[2] + part[3] + part[4] + part[5] + part[6] + part[7]) / static_cast<float>(H) + post_eps);
+    float rstd1 = rsqrtf((part1[0] + part1[1] + part1[2] + part1[3] + part1[4] + part1[5] + part1[6] + part1[7]) / static_cast<float>(H) + post_eps);
 
     float ss2 = 0.0f;
     for (int d = t; d < H; d += 256) {
@@ -360,9 +361,9 @@ __global__ void mg_postnorm_add_prenorm_kernel(float* __restrict__ res,
     if (next_out == nullptr) return;
 
     ss2 = mg_wave32_sum(ss2);
-    if (lane == 0) part[sg] = ss2;
+    if (lane == 0) part2[sg] = ss2;
     __syncthreads();
-    float rstd2 = rsqrtf((part[0] + part[1] + part[2] + part[3] + part[4] + part[5] + part[6] + part[7]) / static_cast<float>(H) + next_eps);
+    float rstd2 = rsqrtf((part2[0] + part2[1] + part2[2] + part2[3] + part2[4] + part2[5] + part2[6] + part2[7]) / static_cast<float>(H) + next_eps);
 
     float* nr = next_out + static_cast<size_t>(r) * H;
     for (int d = t; d < H; d += 256) {
