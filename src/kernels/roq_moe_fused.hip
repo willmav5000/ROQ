@@ -810,6 +810,8 @@ void moe_router_topk_kernel(const float* __restrict__ router_logits,
 
     __shared__ float s_val[256];
     __shared__ float s_wred[8];
+    __shared__ float s_gmax;
+    __shared__ float s_inv_sm;
     __shared__ int32_t s_widx[8];
 
     float v = (tid < num_experts) ? router_logits[static_cast<size_t>(tok) * num_experts + tid] : -FLT_MAX;
@@ -825,10 +827,10 @@ void moe_router_topk_kernel(const float* __restrict__ router_logits,
         float bm = (lane < 8) ? s_wred[lane] : -FLT_MAX;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) bm = fmaxf(bm, __shfl_xor(bm, off, 32));
-        if (lane == 0) s_wred[0] = bm;
+        if (lane == 0) s_gmax = bm;
     }
     __syncthreads();
-    const float global_max = s_wred[0];
+    const float global_max = s_gmax;
 
     // 2. Parallel exp & sum
     float p = (tid < num_experts) ? __expf(v - global_max) : 0.0f;
@@ -841,10 +843,10 @@ void moe_router_topk_kernel(const float* __restrict__ router_logits,
         float bs = (lane < 8) ? s_wred[lane] : 0.0f;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) bs += __shfl_xor(bs, off, 32);
-        if (lane == 0) s_wred[0] = 1.0f / bs;
+        if (lane == 0) s_inv_sm = 1.0f / bs;
     }
     __syncthreads();
-    p *= s_wred[0];
+    p *= s_inv_sm;
     s_val[tid] = p;
     __syncthreads();
 
@@ -1350,6 +1352,8 @@ void moe_router_fused_m1_kernel(const float* __restrict__ hidden,
 
     // 128 threads = 4 warps: each thread holds 2 experts (tid and tid + 128)!
     __shared__ float s_val[256];
+    __shared__ float s_wmax[4];
+    __shared__ float s_wsum[4];
     __shared__ float s_wred[4];
     __shared__ int32_t s_widx[4];
     const int tid = threadIdx.x;
@@ -1365,18 +1369,18 @@ void moe_router_fused_m1_kernel(const float* __restrict__ hidden,
     float mx = fmaxf(v0, v1);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 32));
-    if (lane == 0) s_wred[wid] = mx;
+    if (lane == 0) s_wmax[wid] = mx;
     __syncthreads();
-    const float gmax = fmaxf(fmaxf(s_wred[0], s_wred[1]), fmaxf(s_wred[2], s_wred[3]));
+    const float gmax = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
 
     float p0 = (tid < num_experts) ? __expf(v0 - gmax) : 0.0f;
     float p1 = (tid + 128 < num_experts) ? __expf(v1 - gmax) : 0.0f;
     float sm = p0 + p1;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor(sm, off, 32);
-    if (lane == 0) s_wred[wid] = sm;
+    if (lane == 0) s_wsum[wid] = sm;
     __syncthreads();
-    const float inv_sm = 1.0f / (s_wred[0] + s_wred[1] + s_wred[2] + s_wred[3]);
+    const float inv_sm = 1.0f / (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]);
     s_val[tid] = p0 * inv_sm;
     s_val[tid + 128] = p1 * inv_sm;
     __syncthreads();

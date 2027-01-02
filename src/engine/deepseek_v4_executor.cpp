@@ -19,12 +19,13 @@ namespace roq {
 
 namespace {
 
-void allreduce_chunked(DualR9700Comm& comm, int r, float* d_ptr, int64_t total_elems, hipStream_t s) {
+void allreduce_chunked(DualR9700Comm& comm, int r, float* d_ptr, int64_t total_elems, hipStream_t s,
+                       int pb = 0, int rb = 0) {
     int64_t off = 0;
     int64_t max_c = comm.max_elems;
     while (off < total_elems) {
         int chunk = static_cast<int>(std::min<int64_t>(max_c, total_elems - off));
-        comm.allreduce_sum(r, d_ptr + off, chunk, s);
+        comm.allreduce_sum(r, d_ptr + off, chunk, s, pb, rb);
         off += chunk;
     }
 }
@@ -254,6 +255,16 @@ void DeepSeekV4Engine::forward_chunk(const std::vector<int32_t>& tokens, int off
         float* next_pre = sc.d_hc_next_pre;
 
         // 2. 40 Transformer Layers
+        const char* ovl_env = std::getenv("ROQ_TP2_OVERLAP");
+        const bool ovl_enabled = !(ovl_env && ovl_env[0] == '0');
+        const bool use_dsv4_ovl = (ovl_enabled && tp_size_ == 2 && !do_profile && T >= 32 &&
+                                   rk.comm_stream != nullptr &&
+                                   rk.ovl_events.size() >= static_cast<size_t>(cfg_.num_hidden_layers) * 2);
+        int ovl_pb = 2, ovl_rb = 16;
+        if (use_dsv4_ovl) {
+            if (const char* ps = std::getenv("ROQ_TP2_OVL_PB")) { int v = std::atoi(ps); if (v > 0) ovl_pb = v; }
+            if (const char* rs = std::getenv("ROQ_TP2_OVL_RB")) { int v = std::atoi(rs); if (v > 0) ovl_rb = v; }
+        }
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             const auto& lw = rk.layers[l];
 
@@ -675,40 +686,76 @@ void DeepSeekV4Engine::forward_chunk(const std::vector<int32_t>& tokens, int off
             }
 
             toc(tp_moe, lw.experts_w13.is_host_pinned ? prof_moe_gtt : prof_moe_vram);
-            auto tp_ar2 = tic();
-            if (tp_size_ == 2) {
-                allreduce_chunked(comm_, r, sc.d_sub_out, static_cast<int64_t>(T) * H, s);
-            }
-            toc(tp_ar2, prof_ar);
-            if (T > 1 && (l < 4 || l == 14 || l == 19 || l == 20 || l == 39)) {
-                trace_vec("moe_routed", l, sc.d_sub_out + static_cast<size_t>(T - 1) * H, H);
-            }
 
-            // Shared Expert (replicated on both ranks): silu(min(w1(x), 10)) * clamp(w3(x), -10, 10) -> w2 + add!
-            auto tp_sh = tic();
-            if (is_ft_codec(lw.shared_w1.mat.codec) && is_ft_codec(lw.shared_w3.mat.codec) &&
-                lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed &&
-                lw.shared_w1.mat.lora == nullptr && lw.shared_w3.mat.lora == nullptr) {
-                const void* ws[2] = {lw.shared_w1.mat.d_ptr, lw.shared_w3.mat.d_ptr};
-                float* ys[2]      = {sc.d_shared_g, sc.d_shared_u};
-                const int ns[2]   = {lw.shared_w1.mat.rows, lw.shared_w3.mat.rows};
-                const Codec cs[2] = {lw.shared_w1.mat.codec, lw.shared_w3.mat.codec};
-                const uint32_t os[2] = {lw.shared_w1.mat.out_fwht_seed, lw.shared_w3.mat.out_fwht_seed};
-                launch_roq_ft_linear_reuse(sc.d_x_sub, T, H, lw.shared_w1.mat.hadamard_seed,
-                                           2, ws, ys, ns, cs, os, s, 0);
-            } else {
-                run_linear(r, sc.d_x_sub, lw.shared_w1, sc.d_shared_g, T, false);
-                run_linear(r, sc.d_x_sub, lw.shared_w3, sc.d_shared_u, T, false);
-            }
-            launch_dsv4_swiglu_clamp(sc.d_shared_g, sc.d_shared_u, sc.d_shared_act,
-                                     static_cast<int64_t>(T) * I, cfg_.swiglu_limit, s);
-            if (lw.shared_w2.is_native_fp8()) {
+            // Zero-split branch-parallel TP=2 overlap across all 40 layers (T >= 32):
+            //   AR(sc.d_sub_out, T*H) on high-priority comm_stream  ||  Replicated Shared Expert on main stream!
+            // Runs at FULL batch T (zero duplicate 384E expert reads, zero extra VRAM)!
+            if (use_dsv4_ovl) {
+                hipStream_t cstream = rk.comm_stream;
+                hipEvent_t ev_moe_ready = rk.ovl_events[static_cast<size_t>(l) * 2 + 0];
+                hipEvent_t ev_moe_done  = rk.ovl_events[static_cast<size_t>(l) * 2 + 1];
+
+                ROQ_HIP_CHECK(hipEventRecord(ev_moe_ready, s));
+                ROQ_HIP_CHECK(hipStreamWaitEvent(cstream, ev_moe_ready, 0));
+                allreduce_chunked(comm_, r, sc.d_sub_out, static_cast<int64_t>(T) * H, cstream, ovl_pb, ovl_rb);
+                ROQ_HIP_CHECK(hipEventRecord(ev_moe_done, cstream));
+
+                if (is_ft_codec(lw.shared_w1.mat.codec) && is_ft_codec(lw.shared_w3.mat.codec) &&
+                    lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed &&
+                    lw.shared_w1.mat.lora == nullptr && lw.shared_w3.mat.lora == nullptr) {
+                    const void* ws[2] = {lw.shared_w1.mat.d_ptr, lw.shared_w3.mat.d_ptr};
+                    float* ys[2]      = {sc.d_shared_g, sc.d_shared_u};
+                    const int ns[2]   = {lw.shared_w1.mat.rows, lw.shared_w3.mat.rows};
+                    const Codec cs[2] = {lw.shared_w1.mat.codec, lw.shared_w3.mat.codec};
+                    const uint32_t os[2] = {lw.shared_w1.mat.out_fwht_seed, lw.shared_w3.mat.out_fwht_seed};
+                    launch_roq_ft_linear_reuse(sc.d_x_sub, T, H, lw.shared_w1.mat.hadamard_seed,
+                                               2, ws, ys, ns, cs, os, s, 0);
+                } else {
+                    run_linear(r, sc.d_x_sub, lw.shared_w1, sc.d_shared_g, T, false);
+                    run_linear(r, sc.d_x_sub, lw.shared_w3, sc.d_shared_u, T, false);
+                }
+                launch_dsv4_swiglu_clamp(sc.d_shared_g, sc.d_shared_u, sc.d_shared_act,
+                                         static_cast<int64_t>(T) * I, cfg_.swiglu_limit, s);
+                // Write shared_w2 into sc.d_x_sub (no longer needed after w1/w3), then add after AR finishes!
                 run_linear(r, sc.d_shared_act, lw.shared_w2, sc.d_x_sub, T, false);
+                ROQ_HIP_CHECK(hipStreamWaitEvent(s, ev_moe_done, 0));
                 launch_dsv4_vec_add_inplace(sc.d_sub_out, sc.d_x_sub, static_cast<int64_t>(T) * H, s);
             } else {
-                run_linear(r, sc.d_shared_act, lw.shared_w2, sc.d_sub_out, T, true);
+                auto tp_ar2 = tic();
+                if (tp_size_ == 2) {
+                    allreduce_chunked(comm_, r, sc.d_sub_out, static_cast<int64_t>(T) * H, s);
+                }
+                toc(tp_ar2, prof_ar);
+                if (T > 1 && (l < 4 || l == 14 || l == 19 || l == 20 || l == 39)) {
+                    trace_vec("moe_routed", l, sc.d_sub_out + static_cast<size_t>(T - 1) * H, H);
+                }
+
+                // Shared Expert (replicated on both ranks): silu(min(w1(x), 10)) * clamp(w3(x), -10, 10) -> w2 + add!
+                auto tp_sh = tic();
+                if (is_ft_codec(lw.shared_w1.mat.codec) && is_ft_codec(lw.shared_w3.mat.codec) &&
+                    lw.shared_w1.mat.hadamard_seed == lw.shared_w3.mat.hadamard_seed &&
+                    lw.shared_w1.mat.lora == nullptr && lw.shared_w3.mat.lora == nullptr) {
+                    const void* ws[2] = {lw.shared_w1.mat.d_ptr, lw.shared_w3.mat.d_ptr};
+                    float* ys[2]      = {sc.d_shared_g, sc.d_shared_u};
+                    const int ns[2]   = {lw.shared_w1.mat.rows, lw.shared_w3.mat.rows};
+                    const Codec cs[2] = {lw.shared_w1.mat.codec, lw.shared_w3.mat.codec};
+                    const uint32_t os[2] = {lw.shared_w1.mat.out_fwht_seed, lw.shared_w3.mat.out_fwht_seed};
+                    launch_roq_ft_linear_reuse(sc.d_x_sub, T, H, lw.shared_w1.mat.hadamard_seed,
+                                               2, ws, ys, ns, cs, os, s, 0);
+                } else {
+                    run_linear(r, sc.d_x_sub, lw.shared_w1, sc.d_shared_g, T, false);
+                    run_linear(r, sc.d_x_sub, lw.shared_w3, sc.d_shared_u, T, false);
+                }
+                launch_dsv4_swiglu_clamp(sc.d_shared_g, sc.d_shared_u, sc.d_shared_act,
+                                         static_cast<int64_t>(T) * I, cfg_.swiglu_limit, s);
+                if (lw.shared_w2.is_native_fp8()) {
+                    run_linear(r, sc.d_shared_act, lw.shared_w2, sc.d_x_sub, T, false);
+                    launch_dsv4_vec_add_inplace(sc.d_sub_out, sc.d_x_sub, static_cast<int64_t>(T) * H, s);
+                } else {
+                    run_linear(r, sc.d_shared_act, lw.shared_w2, sc.d_sub_out, T, true);
+                }
+                toc(tp_sh, prof_shared);
             }
-            toc(tp_sh, prof_shared);
             if (T > 1 && (l < 4 || l == 14 || l == 19 || l == 20 || l == 39)) {
                 trace_vec("ffn_total", l, sc.d_sub_out + static_cast<size_t>(T - 1) * H, H);
             }

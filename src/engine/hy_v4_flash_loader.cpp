@@ -728,6 +728,11 @@ void Hy4RankState::free_all() {
     dfly.free_on(device_id);
     scratch.free_all(device_id);
     if (d_gtt_pool) { (void)hipHostFree(d_gtt_pool); d_gtt_pool = nullptr; }
+    if (comm_stream) { (void)hipStreamDestroy(comm_stream); comm_stream = nullptr; }
+    for (hipEvent_t ev : ovl_events) {
+        if (ev) (void)hipEventDestroy(ev);
+    }
+    ovl_events.clear();
     if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
     vram_bytes = gtt_bytes = 0;
 }
@@ -1773,6 +1778,15 @@ void HyV4FlashEngine::load_roq(const std::string& roq_path, int tp_size,
         auto& rs = ranks_[r];
         rs.device_id = r;
         ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
+        if (tp_size_ == 2) {
+            int least_p = 0, greatest_p = 0;
+            ROQ_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p));
+            ROQ_HIP_CHECK(hipStreamCreateWithPriority(&rs.comm_stream, hipStreamNonBlocking, greatest_p));
+            rs.ovl_events.resize(static_cast<size_t>(cfg_.num_hidden_layers) * 4, nullptr);
+            for (hipEvent_t& ev : rs.ovl_events) {
+                ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+            }
+        }
         CodebookBundle hcb = build_universal_codebooks();
         dev_cb_[r].upload(hcb, r);
         int v_half = align_up(cfg_.vocab_size / tp_size_, 128);
@@ -2403,6 +2417,15 @@ void HyV4FlashEngine::load_bf16_reference(const std::string& model_dir, int tp_s
         auto& rs = ranks_[r];
         rs.device_id = r;
         ROQ_HIP_CHECK(hipStreamCreateWithFlags(&rs.stream, hipStreamNonBlocking));
+        if (tp_size_ == 2) {
+            int least_p = 0, greatest_p = 0;
+            ROQ_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least_p, &greatest_p));
+            ROQ_HIP_CHECK(hipStreamCreateWithPriority(&rs.comm_stream, hipStreamNonBlocking, greatest_p));
+            rs.ovl_events.resize(static_cast<size_t>(cfg_.num_hidden_layers) * 4, nullptr);
+            for (hipEvent_t& ev : rs.ovl_events) {
+                ROQ_HIP_CHECK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+            }
+        }
 
         CodebookBundle hcb = build_universal_codebooks();
         dev_cb_[r].upload(hcb, r);

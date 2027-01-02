@@ -310,6 +310,40 @@ int main() {
             }
             printf("[%s] Dual-Stream Contended P2P MG PostNorm+PreNorm [T=%d, pb=2, rb=16, 20 iters] max_err = %.2e\n",
                    (ov_err == 0.0f) ? "PASS" : "FAIL", T_ov, ov_err);
+
+            // Also verify contended bounded-CU allreduce_sum (BF16 large multi-chunk path, pb=2, rb=16)
+            // used by Mistral-5, Hy4.1-flash, and DeepSeek-V4.1 branch-parallel TP=2 prefill overlap.
+            float ar_err = 0.0f;
+            if (ov_err == 0.0f) {
+                for (int k = 0; k < 20; ++k) {
+                    for (int r = 0; r < 2; ++r) {
+                        ROQ_HIP_CHECK(hipSetDevice(r));
+                        if (k > 0) ROQ_HIP_CHECK(hipStreamWaitEvent(sm[r], ev_a[r][k - 1], 0));
+                        ROQ_HIP_CHECK(hipMemcpyAsync(res[r], sub[r], N_ov * 4, hipMemcpyDeviceToDevice, sm[r]));
+                        ROQ_HIP_CHECK(hipEventRecord(ev_w[r][k], sm[r]));
+                        ROQ_HIP_CHECK(hipStreamWaitEvent(sc[r], ev_w[r][k], 0));
+                        lcomm.allreduce_sum(r, res[r], N_ov, sc[r], 2, 16);
+                        ROQ_HIP_CHECK(hipEventRecord(ev_a[r][k], sc[r]));
+                        // Hammer WGP concurrently with bounded-CU allreduce_sum on comm_stream!
+                        launch_bf16_linear(gemm_in[r], gemm_w[r], gemm_out[r], T_ov, H_ov, K_ov, sm[r], false);
+                    }
+                }
+                for (int r = 0; r < 2; ++r) {
+                    ROQ_HIP_CHECK(hipSetDevice(r));
+                    ROQ_HIP_CHECK(hipStreamWaitEvent(sm[r], ev_a[r][19], 0));
+                    ROQ_HIP_CHECK(hipStreamSynchronize(sm[r]));
+                    ROQ_HIP_CHECK(hipMemcpy(got_res[r].data(), res[r], N_ov * 4, hipMemcpyDeviceToHost));
+                }
+                for (int i = 0; i < N_ov; ++i) {
+                    float ref = hsub0[i] + hsub1[i];
+                    ar_err = std::max(ar_err, std::fabs(got_res[0][i] - ref));
+                    ar_err = std::max(ar_err, std::fabs(got_res[1][i] - ref));
+                    ar_err = std::max(ar_err, std::fabs(got_res[0][i] - got_res[1][i]));
+                }
+                printf("[%s] Dual-Stream Contended Bounded-CU All-Reduce [%d elems, pb=2, rb=16, 20 iters] max_err = %.2e\n",
+                       (ar_err == 0.0f) ? "PASS" : "FAIL", N_ov, ar_err);
+            }
+
             for (int r = 0; r < 2; ++r) {
                 ROQ_HIP_CHECK(hipSetDevice(r));
                 for (int k = 0; k < 20; ++k) { (void)hipEventDestroy(ev_w[r][k]); (void)hipEventDestroy(ev_a[r][k]); }
@@ -317,7 +351,7 @@ int main() {
                 (void)hipFree(res[r]); (void)hipFree(sub[r]); (void)hipFree(pw[r]); (void)hipFree(nw[r]); (void)hipFree(no[r]);
                 (void)hipFree(gemm_in[r]); (void)hipFree(gemm_w[r]); (void)hipFree(gemm_out[r]);
             }
-            if (ov_err != 0.0f) { lcomm.destroy(); return 1; }
+            if (ov_err != 0.0f || ar_err != 0.0f) { lcomm.destroy(); return 1; }
         }
         lcomm.destroy();
     }

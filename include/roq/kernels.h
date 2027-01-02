@@ -527,7 +527,9 @@ struct DualR9700Comm {
     void destroy();
 
     // Launch all-reduce sum on rank r (0 or 1): inout[count] = buf0 + buf1
-    void allreduce_sum(int rank, float* d_inout, int count, hipStream_t stream);
+    // Optional push_blocks_max / read_blocks_max cap CU occupancy for compute/comm overlap (0 = default 64).
+    void allreduce_sum(int rank, float* d_inout, int count, hipStream_t stream,
+                       int push_blocks_max = 0, int read_blocks_max = 0);
 
     // Fused All-Reduce + HC inject add (+ optional next HC RMSNorm + FWHT-128 for T=1 -> cuts 79 launches/tok!)
     void allreduce_sum_hc_inject(int rank, float* d_inout, float* d_hyper,

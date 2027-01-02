@@ -471,35 +471,42 @@ void p2p_large_add_fp32_kernel(float* __restrict__ inout,
     }
 }
 
-void DualR9700Comm::allreduce_sum(int rank, float* d_inout, int count, hipStream_t stream) {
+void DualR9700Comm::allreduce_sum(int rank, float* d_inout, int count, hipStream_t stream,
+                                  int push_blocks_max, int read_blocks_max) {
     const int peer = rank ^ 1;
     // When p2p_direct: PUSH to buf[peer] & gpu_flag[peer], READ from local buf[rank] & gpu_flag[rank]!
     float*    wbuf = p2p_direct ? buf[peer] : buf[rank];
     float*    rbuf = p2p_direct ? buf[rank] : buf[peer];
     uint32_t* pflg = p2p_direct ? gpu_flag[peer] : &flags[rank];
     uint32_t* lflg = p2p_direct ? gpu_flag[rank] : &flags[peer];
+    const int pb_cap = (push_blocks_max > 0) ? push_blocks_max : 64;
+    const int rb_cap = (read_blocks_max > 0) ? read_blocks_max : 64;
     const int max_chunk = (max_elems > 0) ? (max_elems & ~3) : count;
     for (int off = 0; off < count; off += max_chunk) {
         int sub = (count - off > max_chunk) ? max_chunk : (count - off);
         float* ptr = d_inout + off;
         if (sub > 16384 && (sub & 3) == 0) {
             int elems = ((sub & 7) == 0) ? (sub / 8) : (sub / 4);
-            int blocks = (elems + 255) / 256;
-            if (blocks > 64) blocks = 64;
-            hipLaunchKernelGGL(p2p_large_push_bf16_kernel, dim3(blocks), dim3(256), 0, stream,
+            int pblocks = (elems + 255) / 256;
+            int rblocks = pblocks;
+            if (pblocks > pb_cap) pblocks = pb_cap;
+            if (rblocks > rb_cap) rblocks = rb_cap;
+            hipLaunchKernelGGL(p2p_large_push_bf16_kernel, dim3(pblocks), dim3(256), 0, stream,
                                ptr, wbuf, gpu_seq[rank], pflg, sub, max_elems);
             hipLaunchKernelGGL(p2p_large_sync_kernel, dim3(1), dim3(32), 0, stream,
                                lflg, gpu_seq[rank]);
-            hipLaunchKernelGGL(p2p_large_add_bf16_kernel, dim3(blocks), dim3(256), 0, stream,
+            hipLaunchKernelGGL(p2p_large_add_bf16_kernel, dim3(rblocks), dim3(256), 0, stream,
                                ptr, rbuf, lflg, gpu_seq[rank], sub, max_elems);
         } else if (sub > 16384 && (sub & 1) == 0) {
-            int blocks = (sub / 2 + 255) / 256;
-            if (blocks > 64) blocks = 64;
-            hipLaunchKernelGGL(p2p_large_push_fp32_kernel, dim3(blocks), dim3(256), 0, stream,
+            int pblocks = (sub / 2 + 255) / 256;
+            int rblocks = pblocks;
+            if (pblocks > pb_cap) pblocks = pb_cap;
+            if (rblocks > rb_cap) rblocks = rb_cap;
+            hipLaunchKernelGGL(p2p_large_push_fp32_kernel, dim3(pblocks), dim3(256), 0, stream,
                                ptr, wbuf, gpu_seq[rank], pflg, sub, max_elems);
             hipLaunchKernelGGL(p2p_large_sync_kernel, dim3(1), dim3(32), 0, stream,
                                lflg, gpu_seq[rank]);
-            hipLaunchKernelGGL(p2p_large_add_fp32_kernel, dim3(blocks), dim3(256), 0, stream,
+            hipLaunchKernelGGL(p2p_large_add_fp32_kernel, dim3(rblocks), dim3(256), 0, stream,
                                ptr, rbuf, lflg, gpu_seq[rank], sub, max_elems);
         } else {
             hipLaunchKernelGGL(p2p_allreduce_oneshot_kernel, dim3(1), dim3(512), 0, stream,

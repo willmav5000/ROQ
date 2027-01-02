@@ -202,6 +202,8 @@ struct M5ScratchGPU {
 struct M5RankState {
     int device_id = 0;
     hipStream_t stream = nullptr;
+    hipStream_t comm_stream = nullptr;       // High-priority stream for TP=2 compute/comm overlap
+    std::vector<hipEvent_t> ovl_events;      // Dedicated per-block overlap events (6/block, zero intra-chunk reuse)
     DeviceCodebooks codebooks;
     DeviceMatrix tok_emb;            // [V, H] (host-pinned or VRAM)
     float final_rd[3] = {0.5f, 0.5f, 0.5f};

@@ -20,12 +20,13 @@ namespace roq {
 
 namespace {
 
-void allreduce_chunked(DualR9700Comm& comm, int r, float* d_ptr, int64_t total_elems, hipStream_t s) {
+void allreduce_chunked(DualR9700Comm& comm, int r, float* d_ptr, int64_t total_elems, hipStream_t s,
+                       int pb = 0, int rb = 0) {
     int64_t off = 0;
     int64_t max_c = comm.max_elems;
     while (off < total_elems) {
         int chunk = static_cast<int>(std::min<int64_t>(max_c, total_elems - off));
-        comm.allreduce_sum(r, d_ptr + off, chunk, s);
+        comm.allreduce_sum(r, d_ptr + off, chunk, s, pb, rb);
         off += chunk;
     }
 }
@@ -257,6 +258,15 @@ void HyV4FlashEngine::run_prefill_chunk(const std::vector<int32_t>& tokens,
         }
 
         // 2. 42 Decoder Layers
+        const char* ovl_env = std::getenv("ROQ_TP2_OVERLAP");
+        const bool ovl_enabled = !(ovl_env && ovl_env[0] == '0');
+        const bool use_hy4_ovl = (ovl_enabled && tp_size_ == 2 && T >= 32 && rk.comm_stream != nullptr &&
+                                  rk.ovl_events.size() >= static_cast<size_t>(cfg_.num_hidden_layers) * 4);
+        int ovl_pb = 2, ovl_rb = 16;
+        if (use_hy4_ovl) {
+            if (const char* ps = std::getenv("ROQ_TP2_OVL_PB")) { int v = std::atoi(ps); if (v > 0) ovl_pb = v; }
+            if (const char* rs = std::getenv("ROQ_TP2_OVL_RB")) { int v = std::atoi(rs); if (v > 0) ovl_rb = v; }
+        }
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             const auto& lw = rk.layers[l];
 
@@ -481,22 +491,71 @@ void HyV4FlashEngine::run_prefill_chunk(const std::vector<int32_t>& tokens,
                                               FtMoeAct::SWIGLU_CLAMP, cfg_.swiglu_limit, 0.0f, false, s);
                 }
 
-                // Project local routed latent [T, 1536] -> [T, 3072], add local TP shared expert, then ONE AllReduce!
-                run_linear(r, lw.post_expert_proj, sc.d_routed_out, sc.d_sub_out, T, false);
+                // Zero-split branch-parallel TP=2 overlap on LatentMoE layers (T >= 32):
+                //   1) AR(d_routed_out, T*1536) on comm_stream  ||  Shared Expert (SwiGLU + shared_down -> d_shared_out) on main
+                //   2) AR(d_shared_out, T*3072) on comm_stream  ||  post_expert_proj(d_routed_out -> d_sub_out) on main
+                // Runs at FULL batch T (zero duplicate 512E expert reads, zero extra VRAM)!
+                bool did_moe_ar = false;
+                if (use_hy4_ovl && !lw.is_bf16_staged) {
+                    hipStream_t cstream = rk.comm_stream;
+                    hipEvent_t ev_rt_ready = rk.ovl_events[static_cast<size_t>(l) * 4 + 0];
+                    hipEvent_t ev_rt_done  = rk.ovl_events[static_cast<size_t>(l) * 4 + 1];
+                    hipEvent_t ev_sh_ready = rk.ovl_events[static_cast<size_t>(l) * 4 + 2];
+                    hipEvent_t ev_sh_done  = rk.ovl_events[static_cast<size_t>(l) * 4 + 3];
 
-                launch_hy4_swiglu(sc.d_dense_g, sc.d_dense_u, sc.d_dense_g,
-                                  static_cast<int64_t>(T) * lw.shared_gate.rows, s);
-                run_linear(r, lw.shared_down, sc.d_dense_g, sc.d_sub_out, T, true); // accumulate!
+                    ROQ_HIP_CHECK(hipEventRecord(ev_rt_ready, s));
+                    ROQ_HIP_CHECK(hipStreamWaitEvent(cstream, ev_rt_ready, 0));
+                    allreduce_chunked(comm_, r, sc.d_routed_out, static_cast<int64_t>(T) * H_lat, cstream, ovl_pb, ovl_rb);
+                    ROQ_HIP_CHECK(hipEventRecord(ev_rt_done, cstream));
+
+                    launch_hy4_swiglu(sc.d_dense_g, sc.d_dense_u, sc.d_dense_g,
+                                      static_cast<int64_t>(T) * lw.shared_gate.rows, s);
+                    run_linear(r, lw.shared_down, sc.d_dense_g, sc.d_shared_out, T, false);
+
+                    ROQ_HIP_CHECK(hipEventRecord(ev_sh_ready, s));
+                    ROQ_HIP_CHECK(hipStreamWaitEvent(cstream, ev_sh_ready, 0));
+                    allreduce_chunked(comm_, r, sc.d_shared_out, static_cast<int64_t>(T) * H, cstream, ovl_pb, ovl_rb);
+                    ROQ_HIP_CHECK(hipEventRecord(ev_sh_done, cstream));
+
+                    ROQ_HIP_CHECK(hipStreamWaitEvent(s, ev_rt_done, 0));
+                    run_linear(r, lw.post_expert_proj, sc.d_routed_out, sc.d_sub_out, T, false);
+
+                    ROQ_HIP_CHECK(hipStreamWaitEvent(s, ev_sh_done, 0));
+                    launch_hy4_vec_add_inplace(sc.d_sub_out, sc.d_shared_out, static_cast<int64_t>(T) * H, s);
+                    did_moe_ar = true;
+                } else {
+                    // Project local routed latent [T, 1536] -> [T, 3072], add local TP shared expert, then ONE AllReduce!
+                    run_linear(r, lw.post_expert_proj, sc.d_routed_out, sc.d_sub_out, T, false);
+
+                    launch_hy4_swiglu(sc.d_dense_g, sc.d_dense_u, sc.d_dense_g,
+                                      static_cast<int64_t>(T) * lw.shared_gate.rows, s);
+                    run_linear(r, lw.shared_down, sc.d_dense_g, sc.d_sub_out, T, true); // accumulate!
+                }
+
+                // MLP Sandwich Norm (`post_fc2_norm` / `combine_output_norm`) + iHC Post Residual Add
+                if (did_moe_ar) {
+                    launch_hy4_ihc_post_add(sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
+                                            T, H, hc, cfg_.rms_norm_eps, s);
+                } else if (tp_size_ == 2 && T <= 8) {
+                    comm_.allreduce_sum_hy4_post(r, sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
+                                                 T, H, hc, cfg_.rms_norm_eps, s);
+                } else {
+                    if (tp_size_ == 2) allreduce_chunked(comm_, r, sc.d_sub_out, static_cast<int64_t>(T) * H, s);
+                    launch_hy4_ihc_post_add(sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
+                                            T, H, hc, cfg_.rms_norm_eps, s);
+                }
             }
 
-            // MLP Sandwich Norm (`post_fc2_norm` / `combine_output_norm`) + iHC Post Residual Add
-            if (tp_size_ == 2 && T <= 8) {
-                comm_.allreduce_sum_hy4_post(r, sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
-                                             T, H, hc, cfg_.rms_norm_eps, s);
-            } else {
-                if (tp_size_ == 2) allreduce_chunked(comm_, r, sc.d_sub_out, static_cast<int64_t>(T) * H, s);
-                launch_hy4_ihc_post_add(sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
-                                        T, H, hc, cfg_.rms_norm_eps, s);
+            if (!lw.is_moe) {
+                // Dense Layer 0 Sandwich Norm + iHC Post Residual Add
+                if (tp_size_ == 2 && T <= 8) {
+                    comm_.allreduce_sum_hy4_post(r, sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
+                                                 T, H, hc, cfg_.rms_norm_eps, s);
+                } else {
+                    if (tp_size_ == 2) allreduce_chunked(comm_, r, sc.d_sub_out, static_cast<int64_t>(T) * H, s);
+                    launch_hy4_ihc_post_add(sc.d_hc_streams, sc.d_sub_out, sc.d_hc_post, lw.d_post_mlp_norm,
+                                            T, H, hc, cfg_.rms_norm_eps, s);
+                }
             }
 
             if (do_trace && r == 0 && (l < 3 || l == 11 || l == 41)) {

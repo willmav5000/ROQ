@@ -233,6 +233,8 @@ struct Dsv4ScratchGPU {
 struct Dsv4RankState {
     int device_id = 0;
     hipStream_t stream = nullptr;
+    hipStream_t comm_stream = nullptr;       // High-priority stream for TP=2 compute/comm overlap
+    std::vector<hipEvent_t> ovl_events;      // Dedicated per-layer overlap events (2/layer, zero intra-chunk reuse)
 
     // RoPE cos/sin tables: [0] = base (theta=10000, no YaRN), [1] = compressed (theta=160000, YaRN)
     float* d_rope_cos_base = nullptr;

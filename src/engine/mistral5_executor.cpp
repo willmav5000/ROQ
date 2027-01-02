@@ -462,8 +462,26 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
 
     // 3. Hybrid Decoder Blocks owned by this stage/rank
     const bool fuse_m5_ar = (tp_size_ == 2 && !distill_cap_ && T <= 5 && H <= 8192);
+    // Zero-split branch-parallel TP=2 prefill overlap on shortcut-MoE blocks:
+    //   1) AR(d_m_out) + wide_write_read(-> d_x_ffn)  ||  Routed MoE(d_x_shortcut -> d_moe_y)
+    //   2) AR(d_moe_y) + latent_rmsnorm(-> d_moe_ynorm) || Shared FFN(d_x_ffn -> d_s_out)
+    //   3) AR(d_s_out)                                ||  up_proj(d_moe_ynorm -> d_f_out)
+    // Runs at FULL batch T (zero duplicate 512E expert reads, 100% bit-exact vs serial)!
+    const char* ovl_env = std::getenv("ROQ_TP2_OVERLAP");
+    const bool ovl_enabled = !(ovl_env && ovl_env[0] == '0');
+    const bool use_m5_ovl = (ovl_enabled && tp_size_ == 2 && pp_size_ == 1 && !distill_cap_ &&
+                             !calib_active_ && !has_host_staged_layers_ && d_pos_ptr == nullptr &&
+                             T >= 32 && rs.comm_stream != nullptr &&
+                             rs.ovl_events.size() >= rs.blocks.size() * 6);
+    int ovl_pb = 2, ovl_rb = 16;
+    if (use_m5_ovl) {
+        if (const char* s = std::getenv("ROQ_TP2_OVL_PB")) { int v = std::atoi(s); if (v > 0) ovl_pb = v; }
+        if (const char* s = std::getenv("ROQ_TP2_OVL_RB")) { int v = std::atoi(s); if (v > 0) ovl_rb = v; }
+    }
+
     for (size_t bi = bi_start; bi < bi_end; ++bi) {
         const auto& blk = rs.blocks[bi];
+        const bool blk_ovl = (use_m5_ovl && blk.spec.ffn == M5FfnKind::MOE && blk.moe.has_shortcut);
 
         // --- Mixer: GDP or DSA ---
         bool m_out_needs_ar = false;
@@ -506,7 +524,7 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
             run_linear(r, sc.d_gdp_y, blk.gdp.wo, sc.d_m_out, T);
             if (fuse_m5_ar) {
                 m_out_needs_ar = true;
-            } else {
+            } else if (!blk_ovl) {
                 if (tp_size_ == 2) comm_.allreduce_sum(r, sc.d_m_out, T * H, stream);
                 if (distill_cap_ && r == 0 && (*distill_cap_->d_save_m)[bi]) {
                     ROQ_HIP_CHECK(hipMemcpyAsync((*distill_cap_->d_save_m)[bi],
@@ -560,7 +578,7 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
             run_linear(r, sc.d_dsa_y, blk.dsa.wo, sc.d_m_out, T);
             if (fuse_m5_ar) {
                 m_out_needs_ar = true;
-            } else {
+            } else if (!blk_ovl) {
                 if (tp_size_ == 2) comm_.allreduce_sum(r, sc.d_m_out, T * H, stream);
                 if (distill_cap_ && r == 0 && (*distill_cap_->d_save_m)[bi]) {
                     ROQ_HIP_CHECK(hipMemcpyAsync((*distill_cap_->d_save_m)[bi],
@@ -611,6 +629,62 @@ void Mistral5Engine::record_target_body_on_rank(int r, Mistral5SequenceState& st
             }
             last_upd = sc.d_f_out;
             last_extra = nullptr;
+            last_ws = &blk.ffn_ws;
+        } else if (blk.spec.ffn == M5FfnKind::MOE && blk_ovl) {
+            hipStream_t cstream = rs.comm_stream;
+            hipEvent_t ev_m_ready     = rs.ovl_events[bi * 6 + 0];
+            hipEvent_t ev_m_done      = rs.ovl_events[bi * 6 + 1];
+            hipEvent_t ev_moe_y_ready = rs.ovl_events[bi * 6 + 2];
+            hipEvent_t ev_moe_y_done  = rs.ovl_events[bi * 6 + 3];
+            hipEvent_t ev_s_ready     = rs.ovl_events[bi * 6 + 4];
+            hipEvent_t ev_s_done      = rs.ovl_events[bi * 6 + 5];
+
+            // Overlap 1: comm_stream runs AR(d_m_out) + wide_write_read(-> d_x_ffn) while main runs FULL-T Routed MoE!
+            ROQ_HIP_CHECK(hipEventRecord(ev_m_ready, stream));
+            ROQ_HIP_CHECK(hipStreamWaitEvent(cstream, ev_m_ready, 0));
+            comm_.allreduce_sum(r, sc.d_m_out, T * H, cstream, ovl_pb, ovl_rb);
+            launch_m5_wide_write_read(sc.d_streams, sc.d_m_out, nullptr,
+                                      blk.attn_ws.ww, blk.attn_ws.rt,
+                                      true, blk.ffn_ws.rd, blk.d_ffn_norm, sc.d_x_ffn,
+                                      false, blk.ffn_ws.rd, nullptr, nullptr,
+                                      T, H, cfg_.norm_eps, cstream, ovl_rb);
+            ROQ_HIP_CHECK(hipEventRecord(ev_m_done, cstream));
+
+            const float* x_routed = sc.d_x_shortcut;
+            run_linear(r, x_routed, blk.moe.gate, sc.d_router_logits, T);
+            launch_m5_router_topk(sc.d_router_logits, blk.moe.d_router_biases,
+                                  sc.d_topk_ids, sc.d_topk_w, T, cfg_.num_experts, cfg_.top_k,
+                                  cfg_.routed_scale, cfg_.router_bias_on_logits, stream);
+            run_linear(r, x_routed, blk.moe.down_proj, sc.d_moe_z, T);
+            run_moe_experts(r, blk.moe, sc.d_moe_z, sc.d_topk_ids, sc.d_topk_w, sc.d_moe_y, T, -1);
+
+            // Overlap 2: comm_stream runs AR(d_moe_y) + latent_rmsnorm while main runs FULL-T Shared FFN!
+            ROQ_HIP_CHECK(hipEventRecord(ev_moe_y_ready, stream));
+            ROQ_HIP_CHECK(hipStreamWaitEvent(cstream, ev_moe_y_ready, 0));
+            comm_.allreduce_sum(r, sc.d_moe_y, T * L, cstream, ovl_pb, ovl_rb);
+            launch_m5_latent_rmsnorm(sc.d_moe_y, blk.moe.d_expert_norm, sc.d_moe_ynorm,
+                                     T, L, cfg_.norm_eps, cstream, ovl_rb);
+            ROQ_HIP_CHECK(hipEventRecord(ev_moe_y_done, cstream));
+
+            // Ensure sc.d_streams & sc.d_x_ffn are finished before Shared FFN / end-of-block wide write!
+            ROQ_HIP_CHECK(hipStreamWaitEvent(stream, ev_m_done, 0));
+            last_upd_needs_ar = false;
+            if (blk.moe.has_shared) {
+                run_linear(r, sc.d_x_ffn, blk.moe.shared_w1, sc.d_shared_act, T, false, cfg_.clamp_scale);
+                run_linear(r, sc.d_shared_act, blk.moe.shared_w2, sc.d_s_out, T);
+                // Overlap 3: comm_stream runs AR(d_s_out) while main runs up_proj(d_moe_ynorm -> d_f_out)!
+                ROQ_HIP_CHECK(hipEventRecord(ev_s_ready, stream));
+                ROQ_HIP_CHECK(hipStreamWaitEvent(cstream, ev_s_ready, 0));
+                comm_.allreduce_sum(r, sc.d_s_out, T * H, cstream, ovl_pb, ovl_rb);
+                ROQ_HIP_CHECK(hipEventRecord(ev_s_done, cstream));
+                last_extra = sc.d_s_out;
+            }
+            ROQ_HIP_CHECK(hipStreamWaitEvent(stream, ev_moe_y_done, 0));
+            run_linear(r, sc.d_moe_ynorm, blk.moe.up_proj, sc.d_f_out, T);
+            if (blk.moe.has_shared) {
+                ROQ_HIP_CHECK(hipStreamWaitEvent(stream, ev_s_done, 0));
+            }
+            last_upd = sc.d_f_out;
             last_ws = &blk.ffn_ws;
         } else if (blk.spec.ffn == M5FfnKind::MOE) {
             if (m_out_needs_ar) {
